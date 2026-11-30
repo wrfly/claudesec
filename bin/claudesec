@@ -151,6 +151,8 @@ DEFAULT_CONFIG = {
                                       # starts one (`claudesec review`); 1: every day the user shows up; 0: never
     "idle_ask_minutes": [5, 15, 30],  # the secretary idle this long with something for the user: woken to ask;
                                       # each next wait is the next number, until the user speaks. []: never
+    "ask_overdue_minutes": 30,        # a 待问 item not asked this long: [漏问] at the secretary's next turn,
+                                      # again each such interval until asked; the panel marks it. 0: never
     "cursor_max_running": None,       # local Cursor workers at work at once; spawn / wake / delegate past it
                                       # refuse. None: half the CPU cores (at least 1); 0: no limit
     "cursor_nice": 10,                # their CPU priority (`nice -n`): they yield to the rest of the machine
@@ -910,14 +912,164 @@ def forget_number_state(num):
                 os.replace(tmp, idle_path)
 
 
+def write_queue_meta(meta):
+    tmp = HOME / f".queue-meta.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(meta, indent=1) + "\n")
+    os.replace(tmp, HOME / "queue-meta.json")
+
+
 def note_added(num):
     meta = queue_meta()
     now = dt.datetime.now().astimezone()
     meta[str(num)] = {"added": now.date().isoformat(), "at": now.isoformat(timespec="seconds")}
-    tmp = HOME / f".queue-meta.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(meta, indent=1) + "\n")
-    os.replace(tmp, HOME / "queue-meta.json")
+    write_queue_meta(meta)
     forget_number_state(num)
+
+
+def note_to_ask(num):
+    """#num just went into 待问 (added there, or moved back): its wait to be asked starts now."""
+    meta = queue_meta()
+    meta.setdefault(str(num), {})["todo_at"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    write_queue_meta(meta)
+
+
+# ---------- 待问 nobody asked ----------
+# 11-30 17:4x #992 went into 待问 while the user was answering other items; the secretary meant to
+# ask it once those were done, a run of worker reports pushed it out of mind, and the [闲置] nudges
+# that came meanwhile let it pick 待答 or a to-do each time. The user had to ask "992 为什么不问我".
+# So nothing here relies on the secretary remembering: every 待问 item knows when it went in
+# (queue-meta "todo_at"), the panel shows how long it has waited, the nudges name the item to ask,
+# moving an answer out of 待答 says which one is next, and one waiting past ask_overdue_minutes is
+# put in front of the secretary as [漏问] at its next turn, again each such interval until asked.
+
+OVERDUE_ASKS = "overdue-asks.json"   # {number: {"since": todo_at, "at": epoch of the last [漏问]}}
+
+
+def ask_overdue_minutes():
+    with contextlib.suppress(TypeError, ValueError):
+        return max(0.0, float(config().get("ask_overdue_minutes", 30) or 0))
+    return 30.0
+
+
+def todo_since(num, meta=None):
+    """When #num went into 待问: moved / added there (todo_at), else when it was added (items from
+    before todo_at was kept), else the start of the day it was added; None if unknown."""
+    m = (meta if meta is not None else queue_meta()).get(str(num)) or {}
+    for key in ("todo_at", "at"):
+        with contextlib.suppress(TypeError, ValueError):
+            t = dt.datetime.fromisoformat(m.get(key))
+            return t if t.tzinfo else t.astimezone()
+    with contextlib.suppress(TypeError, ValueError):
+        return dt.datetime.combine(dt.date.fromisoformat(m.get("added")), dt.time()).astimezone()
+    return None
+
+
+def to_ask(text=None, meta=None, now_t=None):
+    """The 待问 items in queue order (most important first): (number, tag, body, minutes waited or None)."""
+    meta = queue_meta() if meta is None else meta
+    now_t = dt.datetime.now().astimezone() if now_t is None else now_t
+    out = []
+    for section, num, tag, body, _ in queue_items(queue_text() if text is None else text):
+        if section == "todo" and num:
+            since = todo_since(num, meta)
+            out.append((num, tag, body, (now_t - since).total_seconds() / 60 if since else None))
+    return out
+
+
+def overdue_to_ask(items):
+    """Those of items (to_ask) waiting past ask_overdue_minutes, longest first."""
+    limit = ask_overdue_minutes()
+    late = [i for i in items if limit and i[3] is not None and i[3] >= limit]
+    return sorted(late, key=lambda i: -i[3])
+
+
+def next_to_ask(items):
+    """The 待问 item to ask next: the longest overdue, else the top (most important) one."""
+    late = overdue_to_ask(items)
+    return late[0] if late else (items[0] if items else None)
+
+
+def wait_text(minutes):
+    minutes = int(minutes)
+    if minutes < 60:
+        return tr(f"{minutes} 分钟", f"{minutes} min")
+    if minutes < 24 * 60:
+        h, m = divmod(minutes, 60)
+        return tr(f"{h} 小时" + (f" {m} 分" if m else ""), f"{h} h" + (f" {m} min" if m else ""))
+    return tr(f"{minutes // (24 * 60)} 天", f"{minutes // (24 * 60)} days")
+
+
+def short_wait(minutes):
+    minutes = int(minutes)
+    return f"{minutes}m" if minutes < 60 else f"{minutes // 60}h" if minutes < 24 * 60 else f"{minutes // (24 * 60)}d"
+
+
+def to_ask_line(item):
+    num, tag, body, minutes = item
+    text = " ".join(body.split())
+    line = f"#{num} " + (f"[{tag}] " if tag else "") + (text[:120] + "…" if len(text) > 120 else text)
+    return line + (paren(tr(f"待问，已等 {wait_text(minutes)}", f"to ask, waiting {wait_text(minutes)}"))
+                   if minutes is not None else "")
+
+
+def waiting_answers(text=None):
+    """Numbers in 待答 (asked, waiting for the user's answer)."""
+    return [n for section, n, *_ in queue_items(queue_text() if text is None else text) if section == "doing" and n]
+
+
+def next_ask_hint(text=None):
+    """After an item left 待答 / 待问: which one to ask now, or None when 待问 is empty."""
+    item = next_to_ask(to_ask(text))
+    if not item:
+        return None
+    waiting = waiting_answers(text)
+    return (tr(f"接着问用户：{to_ask_line(item)}", f"Ask the user next: {to_ask_line(item)}")
+            + (tr(f"（「待答」还有 {' '.join(f'#{n}' for n in waiting)}：用户没回应它就等用户回应了再问。）",
+                  f" (Still waiting for an answer: {' '.join(f'#{n}' for n in waiting)}; if the user hasn't "
+                  "responded to it, ask once they have.)") if waiting else ""))
+
+
+def overdue_ask_note(now_t=None):
+    """[漏问] for the secretary's next turn: the 待问 item waiting longest past ask_overdue_minutes,
+    once per such interval; None when nothing is overdue, already said lately, or under dnd."""
+    limit = ask_overdue_minutes()
+    if not limit or (HOME / DND).exists():
+        return None
+    now_t = time.time() if now_t is None else now_t
+    meta = queue_meta()
+    items = to_ask(meta=meta, now_t=dt.datetime.fromtimestamp(now_t).astimezone())
+    late = overdue_to_ask(items)
+    state = {}
+    with contextlib.suppress(OSError, ValueError):
+        state = json.loads((HOME / OVERDUE_ASKS).read_text())
+    keep = {str(i[0]) for i in items}
+    state = {k: v for k, v in state.items() if k in keep and isinstance(v, dict)}
+    note = None
+    if late:
+        num = late[0][0]
+        since = (todo_since(num, meta) or dt.datetime.fromtimestamp(0).astimezone()).isoformat()
+        told = state.get(str(num)) or {}
+        if told.get("since") != since or now_t - float(told.get("at") or 0) >= limit * 60:
+            state[str(num)] = {"since": since, "at": now_t}
+            waiting = waiting_answers()
+            more = len(late) - 1
+            note = tr(
+                f"[漏问] {to_ask_line(late[0])}，还没问用户。"
+                + ("「待答」空着：现在就用文字问它，这条消息只问这一件。" if not waiting else
+                   f"「待答」还有 {' '.join(f'#{n}' for n in waiting)}：用户回应了那件（答了，或说一时答不了）就紧接着问这件，别再让它被汇报冲掉。")
+                + f"不用问了的给个去处：`claudesec queue move {num} done --note \"原因\"` 或 `backlog`。"
+                + (f"另有 {more} 件也等了超过 {int(limit)} 分钟，问完这件按同样办。" if more else ""),
+                f"[unasked] {to_ask_line(late[0])}: the user hasn't been asked yet. "
+                + ("Nothing is waiting for an answer: ask it now, in text, this one alone in the message. " if not waiting else
+                   f"Still waiting for an answer: {' '.join(f'#{n}' for n in waiting)}; as soon as the user responds to "
+                   "that one (answers, or says they can't yet), ask this one; don't let reports push it aside again. ")
+                + f"If it no longer needs asking, move it: `claudesec queue move {num} done --note \"why\"` or `backlog`."
+                + (f" {more} more have waited over {int(limit)} minutes too; same for each after this one." if more else ""))
+    tmp = HOME / f".{OVERDUE_ASKS}.{os.getpid()}.tmp"
+    with contextlib.suppress(OSError):
+        tmp.write_text(json.dumps(state))
+        os.replace(tmp, HOME / OVERDUE_ASKS)
+    return note
 
 
 def item_age(num, section, note, meta=None):
@@ -978,11 +1130,20 @@ def queue_blocks(cols):
             name = [(CYAN, tag), ("", " ")] if tag else []
             lines = wrap(name + [("", text), (DIM, tail)], cols - num_w - 1)
             full = [head + lines[0]] + [[("", " " * (num_w + 1))] + line for line in lines[1:]]
-            age = item_age(num, section, note, meta)
-            age = f"{age}d" if age else ""  # how long it has waited; nothing on its first day
+            age_color = DIM
+            if section == "todo":  # waiting to be asked: from the first minute, louder once overdue
+                since = todo_since(num, meta)
+                waited = (dt.datetime.now().astimezone() - since).total_seconds() / 60 if since else None
+                age = short_wait(waited) if waited is not None else ""
+                limit = ask_overdue_minutes()
+                if waited is not None and limit and waited >= limit:
+                    age_color = YELLOW
+            else:
+                age = item_age(num, section, note, meta)
+                age = f"{age}d" if age else ""  # how long it has waited; nothing on its first day
             short = fit(head + name + [("", text)], cols - (len(age) + 1 if age else 0))
             if age:
-                short += [("", " " * (cols - sum(width(t) for _, t in short) - len(age))), (DIM, age)]
+                short += [("", " " * (cols - sum(width(t) for _, t in short) - len(age))), (age_color, age)]
             # with an age the folded line differs from the full one even when the item fits on one
             blocks.append((("q", num, tag, text), [short], full) if age else foldable(("q", num, tag, text), full, short))
     for key, group in (("backlog", later), ("ideas", ideas)):  # not questions: one line each until opened
@@ -1691,6 +1852,8 @@ def cmd_queue(args):
         key = "doing" if args.asked else "backlog" if args.later else "ideas" if getattr(args, "idea", False) else "todo"
         n = take_queue_number("\n".join(lines))
         claim_reused_number(n, queue_lines=lines)
+        if key == "todo":
+            note_to_ask(n)
         queue_append(lines, key, f"- #{n} {with_asked_date(text) if key == 'doing' else text}")
         print(f"#{n}")
     elif args.action == "move":
@@ -1731,6 +1894,12 @@ def cmd_queue(args):
             retire_closed_lines(lines, num, queue_section)
         queue_append(lines, key, f"- #{num} {text}")
         print(f"#{num} {section_name(frm)} → {section_name(key)}")
+        if key == "todo" and frm != "todo":
+            note_to_ask(num)
+        if frm in ("doing", "todo") and key not in ("doing", "todo"):
+            hint = next_ask_hint("\n".join(lines))  # answered or put away: say which one is next
+            if hint:
+                print(hint)
     else:
         section, done = False, []
         for i, line in enumerate(lines):
@@ -6056,13 +6225,39 @@ def check_idle():
         return
     (HOME / IDLE_NUDGES).write_text(json.dumps({"items": items, "sent": sent + 1}))
     last = sent + 1 >= len(waits)
-    raise_alert(tr(f"[闲置] 窗口闲置 {waits[sent]} 分钟，还有 {len(items)} 件要用户处理（{' '.join(f'#{n}' for n in items)}）：挑一件问用户"
-                   "（「待答」有的先提那件，没有就问「待问」最上面的，或提醒一件待办），用文字问，一条消息只问一件。"
+    raise_alert(tr(f"[闲置] 窗口闲置 {waits[sent]} 分钟，还有 {len(items)} 件要用户处理（{' '.join(f'#{n}' for n in items)}）。"
+                   f"{idle_target()}用文字问，一条消息只问一件。"
                    + ("用户再不回应就不再叫你了，等用户说话。" if last else ""),
                    f"[idle] The window has been idle {waits[sent]} minutes, with {len(items)} items for the user "
-                   f"({' '.join(f'#{n}' for n in items)}): ask the user about one (the one waiting for an answer "
-                   "if there is one, else the top one to ask, or remind them of a to-do), in text, one per message."
+                   f"({' '.join(f'#{n}' for n in items)}). {idle_target()}Ask in text, one per message."
                    + (" If the user still doesn't answer, you won't be woken again until they speak." if last else "")))
+
+
+def idle_target():
+    """Which one an idle nudge has the secretary ask, named, so it doesn't pick: what waits for an
+    answer, then the 待问 item next_to_ask gives (overdue ones first; named alongside a 待答 too, to
+    ask once that is settled), else a to-do. Picking was left to the secretary until 11-30: each
+    nudge went to a 待答 item or a to-do, and #992 in 待问 never came up."""
+    text = queue_text()
+    meta = queue_meta()
+    asked = [(n, tag, body) for section, n, tag, body, _ in queue_items(text) if section == "doing" and n]
+    items = to_ask(text, meta)
+    nxt = next_to_ask(items)
+    if asked:
+        n, tag, body = asked[0]
+        what = f"#{n} " + (f"[{tag}] " if tag else "") + " ".join(body.split())[:80]
+        late = nxt if nxt and nxt in overdue_to_ask(items) else None
+        return (tr(f"这次再提一下「待答」{what}；用户一时答不了就留在「待答」，接着问下一件", f"This time, bring up {what}, "
+                   "which is waiting for an answer; if the user can't answer yet, leave it there and ask the next one")
+                + (tr(f"：{to_ask_line(late)}。", f": {to_ask_line(late)}. ") if late else tr("。", ". ")))
+    if nxt:
+        return tr(f"这次问：{to_ask_line(nxt)}。", f"Ask this one now: {to_ask_line(nxt)}. ")
+    notices = open_notices()
+    if notices:
+        n, tag, body = notices[0]
+        return tr(f"这次提醒待办 #{n} " + (f"[{tag}] " if tag else "") + f"{' '.join(body.split())[:80]}。",
+                  f"This time, remind them of to-do #{n} " + (f"[{tag}] " if tag else "") + f"{' '.join(body.split())[:80]}. ")
+    return ""
 
 
 def cmd_dnd(args):
@@ -7267,6 +7462,11 @@ def hook_secretary_prompt():
                 context.insert(0, daily)
         except OSError as e:
             context.append(f"[claudesec watchdog] Could not record user activity: {e}")
+    # Every turn, the user's or a worker's: 11-30 the reports were what pushed #992 out of mind.
+    with contextlib.suppress(Exception):  # a broken queue mustn't hold up the message
+        overdue = overdue_ask_note()
+        if overdue:
+            context.append(overdue)
     if context:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                                  "additionalContext": "\n\n".join(context)}}, ensure_ascii=False))
@@ -7479,6 +7679,11 @@ def hook_secretary_answered():
         lines.append(tr(f"[claudesec] 还在待答：{'，'.join(left)}：用户打了字、加了备注或没答完，按文字回答的规矩办。",
                         f"[claudesec] Still waiting: {', '.join(left)}: typed text, a note or not all answered; "
                         f"handle it as an answer in words."))
+    if done:
+        with contextlib.suppress(Exception):
+            hint = next_ask_hint()
+            if hint:
+                lines.append("[claudesec] " + hint)
     if lines:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(lines)}},
                          ensure_ascii=False))

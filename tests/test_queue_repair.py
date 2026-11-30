@@ -103,7 +103,8 @@ class QueueRepair(unittest.TestCase):
     def test_a_command_repairs_the_file_and_keeps_the_damaged_one(self):
         self.path.write_text(damaged())
         out, err = self.queue("move", "77", to="done", note="用户答：A")
-        self.assertEqual(out, "#77 待问 → 已处理")
+        self.assertEqual(out.splitlines()[0], "#77 待问 → 已处理")
+        self.assertTrue(out.splitlines()[1].startswith("接着问用户：#74"), out)
         self.assertIn("queue.md 坏了", err)
         backups = list((self.home / "backups").glob("queue-*.md"))
         self.assertEqual(len(backups), 1)
@@ -151,7 +152,8 @@ class QueueRepair(unittest.TestCase):
         self.path.write_text(CLEAN)
         self.queue("add", "[w] 新的")
         meta = json.loads((self.home / "queue-meta.json").read_text())
-        meta["84"]["added"] = (dt.date.today() - dt.timedelta(days=9)).isoformat()
+        nine = dt.datetime.now().astimezone() - dt.timedelta(days=9)
+        meta["84"].update(added=nine.date().isoformat(), at=nine.isoformat(), todo_at=nine.isoformat())
         (self.home / "queue-meta.json").write_text(json.dumps(meta))
         out, _ = self.queue("list")
         rows = {l.split()[0]: l for l in out.splitlines()[1:] if l.startswith("#")}

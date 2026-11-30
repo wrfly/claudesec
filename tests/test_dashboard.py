@@ -538,7 +538,9 @@ class English(Dashboard):
         items = self.cs.queue_items(text)
         self.assertEqual([(sec, n, note) for sec, n, _, _, note in items],
                          [("backlog", 3, None), ("todo", 1, "high"), ("doing", 2, today)])
-        self.assertEqual(self.queue("move", "2", to="done", note="answered: A"), "#2 Waiting → Done")
+        moved = self.queue("move", "2", to="done", note="answered: A").splitlines()
+        self.assertEqual(moved[0], "#2 Waiting → Done")
+        self.assertTrue(moved[1].startswith("Ask the user next: #1 [a] first"), moved)  # what is next
         title, blocks = self.cs.queue_blocks(40)
         body = [plain(l) for l in self.cs.unfold(blocks, set())[0]]
         self.assertEqual(body[-1][:9], "Backlog 1")

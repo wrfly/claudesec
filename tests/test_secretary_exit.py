@@ -168,15 +168,15 @@ class Run(Base):
         self.cs.claude_sessions = lambda: live
         events = []
 
-        def wait(pid, secs):
-            events.append(("wait", pid))
+        def wait(identities, secs):
+            events.append(("wait", identities))
             live.clear()
             return True
 
         Child, started = self.child(on_wait=lambda: events.append(("child", None)))
-        with mock.patch.object(self.cs, "wait_exit", wait):
+        with mock.patch.object(self.cs, "wait_secretary_exit", wait):
             self.run_secretary(Child, wait_pid=[1234])
-        self.assertEqual(events[0], ("wait", 1234))
+        self.assertEqual(events[0], ("wait", [1234]))
         self.assertEqual(len(started), 1)
 
     def test_restart_waits_for_a_real_process_and_its_reap(self):
@@ -203,8 +203,8 @@ class Run(Base):
 
     def test_restart_timeout_does_not_launch_a_second_secretary_or_wake_workers(self):
         Child, started = self.child()
-        with mock.patch.object(self.cs, "wait_exit", return_value=False), \
-                self.assertRaisesRegex(SystemExit, "previous secretary pid 1234 has not exited"):
+        with mock.patch.object(self.cs, "wait_secretary_exit", return_value=False), \
+                self.assertRaisesRegex(SystemExit, "previous secretary pid\\(s\\) 1234 have not exited"):
             self.run_secretary(Child, wait_pid=[1234])
         self.assertEqual((started, self.detached), ([], []))
         self.assertFalse((self.home / "run.pid").exists())
@@ -488,6 +488,14 @@ class SecretaryIdentity(Base):
                 self.assert_identity(session)
         self.live[:] = [self.entry("other", name="worker")]
         self.assert_identity(None)
+
+    def test_a_single_foreign_named_session_is_not_the_secretary(self):
+        self.live[:] = [self.entry("foreign", pane="%8")]
+        self.assert_identity(None)
+        self.live[0]["tmux"] = "invalid-pane"
+        self.assert_identity(None)
+        self.live[0].pop("tmux")
+        self.assert_identity(self.live[0])  # legacy no-pane metadata only
 
     def test_duplicates_prefer_the_real_pane_not_an_arbitrary_uuid(self):
         real, other = self.entry("fresh"), self.entry("recorded", pane="%8")

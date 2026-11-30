@@ -35,6 +35,7 @@ class WatchLost(unittest.TestCase):
         self.session = {"sessionId": "sec", "status": "idle", "statusUpdatedAt": (NOW - 3600) * 1000,
                         "tmux": "claudesec:@0.%0"}
         self.cs.claude_sessions = lambda: [self.session]
+        self.cs.secretary_pane = lambda sess: "%0"
         self.cs.claude_dir = lambda: self.home / "cc"
         self.conv = self.home / "cc" / "projects" / "-x" / "sec.jsonl"
         self.conv.parent.mkdir(parents=True)

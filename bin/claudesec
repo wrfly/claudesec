@@ -436,8 +436,18 @@ def cmd_start(args):
             # The replacement waits for these old processes in cmd_run: this caller may be a Bash
             # of the old secretary and die on respawn, so waiting after respawn here is too late.
             holders = secretary_holders()
-            wait_for = [str(s["pid"]) for s in holders if s.get("pid") and claude_session_pane(s) == pane]
-            restart_run = run + "".join(f" --wait-pid {pid}" for pid in wait_for)
+            wait_for = []
+            for s in holders:
+                if s.get("pid") and claude_session_pane(s) == pane:
+                    stat = process_stat(s["pid"])
+                    start = s.get("procStart") or (stat[1] if stat else None)
+                    wait_for.append(f"{s['pid']}:{start}" if start else str(s["pid"]))
+            # A rapid second restart may precede the new Claude's sessions file.
+            old_run = current_run() if wrapped else None
+            if old_run and old_run != os.getpid():
+                stat = process_stat(old_run)
+                wait_for.append(f"{old_run}:{stat[1]}" if stat else str(old_run))
+            restart_run = run + "".join(f" --wait-pid {identity}" for identity in dict.fromkeys(wait_for))
             # --restart: same conversation, freshly loaded prompt and hooks. Not wrapped: a restored
             # tmux layout left a shell or a bare `claude --resume` in the window; take it over.
             if wrapped:  # the exiting `claudesec run` sees this and leaves the workers running
@@ -1923,7 +1933,27 @@ def notices_blocks(cols):
     return title, blocks
 
 
+def secretary_start_failed(message):
+    """Keep a refused/failed startup visible and logged instead of closing its tmux window."""
+    print(message, file=sys.stderr)
+    with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
+        log.write(f"{now()} {message}\n")
+    with contextlib.suppress(EOFError, OSError):
+        if sys.stdin.isatty():
+            input("Enter closes this window. ")
+    raise SystemExit(message)
+
+
 def cmd_run(args):
+    try:
+        run_secretary(args)
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            secretary_start_failed(e.code)
+        raise
+
+
+def run_secretary(args):
     """Runs inside the secretary's tmux window: the secretary's Claude Code process itself."""
     cfg = config()
     if not in_secretary_pane(cfg["tmux_session"]):
@@ -1937,9 +1967,11 @@ def cmd_run(args):
                  f"`claudesec --restart`. Nothing was started.")
     # tmux respawn kills the old pane, not necessarily every old Claude process immediately.
     # Run the wait here, including for a restart requested by the secretary's own Bash.
-    for pid in getattr(args, "wait_pid", None) or []:
-        if not wait_exit(pid, 30):
-            sys.exit(f"claudesec: previous secretary pid {pid} has not exited; no replacement was started.")
+    identities = getattr(args, "wait_pid", None) or []
+    if not wait_secretary_exit(identities, 30):
+        sys.exit(f"claudesec: previous secretary pid(s) {', '.join(map(str, identities))} have not exited after "
+                 "30 seconds; no replacement was started. Check these old processes, stop the old secretary "
+                 "when safe, then run claudesec again.")
     refuse_secretary_conflicts(os.environ.get("TMUX_PANE"), include_here=True)
     HOME.mkdir(parents=True, exist_ok=True)
     if not (HOME / "queue.md").exists():
@@ -2121,7 +2153,8 @@ def secretary_resume_id(name):
         conversation = has_conversation(recorded)
         if conversation is None:
             sys.exit(f"claudesec: cannot read secretary transcript {recorded} under {claude_dir()}/projects; "
-                     "check CLAUDE_CONFIG_DIR / claude_config_dir. The session marker was kept; nothing was started.")
+                     "check CLAUDE_CONFIG_DIR / claude_config_dir. The session marker was kept; nothing was started. "
+                     "If you confirm the old conversation is abandoned, use claudesec --new.")
         if conversation:
             return recorded, None
     def mtime(p):
@@ -2175,7 +2208,8 @@ def secretary_holders():
     name, sid = config()["secretary_name"], None
     with contextlib.suppress(OSError):
         sid = (HOME / "secretary.session").read_text().strip() or None
-    return [s for s in claude_sessions() if s.get("name") == name or sid and s.get("sessionId") == sid]
+    return [s for s in claude_sessions() if s.get("pid") != os.getpid()
+            and (s.get("name") == name or sid and s.get("sessionId") == sid)]
 
 
 def refuse_secretary_conflicts(pane, include_here=False):
@@ -2228,7 +2262,8 @@ def current_run():
     """pid of the live `claudesec run` the secretary is in, from run.pid, or None."""
     try:
         pid = int((HOME / "run.pid").read_text())
-        os.kill(pid, 0)
+        if not process_alive(pid):
+            return None
     except (OSError, ValueError):
         return None
     return pid if is_claudesec_run(pid) else None  # after a reboot the pid may be someone else's
@@ -2361,6 +2396,8 @@ def cmd_spawn(args):
     name = args.name
     if not NAME_RE.match(name):
         sys.exit(f"bad worker name {name!r}: use lowercase letters, digits, dashes")
+    if name == cfg["secretary_name"]:
+        sys.exit(f"worker name {name!r} is reserved for the secretary; pick another name")
     if name in renamed_aliases():
         sys.exit(f"{name} was {renamed_aliases()[name]}'s name, and {renamed_aliases()[name]}'s process still calls "
                  f"its hooks with it until it is restarted; pick another name")
@@ -3201,14 +3238,41 @@ Then stop; don't start any new work on your own.
 """
 
 
+def process_stat(pid):
+    """Linux process state and start ticks; start ticks distinguish a reused PID."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text()
+        fields = raw[raw.rfind(")") + 2:].split()
+        return fields[0], fields[19]  # state (field 3), starttime (field 22)
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def process_alive(pid, proc_start=None):
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        stat = process_stat(pid)
+        if stat is not None:
+            return stat[0] not in ("Z", "X", "x") and (proc_start is None or str(proc_start) == stat[1])
+        if Path("/proc/self").exists():
+            return False  # disappeared/unverifiable; never signal a PID we cannot identify
+        os.kill(pid, 0)  # non-Linux compatibility
+        return proc_start is None
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def claude_sessions():
-    """Live Claude Code sessions on this machine, from Claude Code's own sessions/<pid>.json."""
+    """Live Claude Code sessions; ignore zombies, this process, and reused session-file PIDs."""
     out = []
     for f in (claude_dir() / "sessions").glob("*.json"):
         try:
             s = json.loads(f.read_text())
-            os.kill(s["pid"], 0)
-        except (OSError, ValueError, KeyError):
+            if s["pid"] == os.getpid() or not process_alive(s["pid"], s.get("procStart")):
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
             continue
         out.append(s)
     return out
@@ -3702,14 +3766,35 @@ def exited_session(key):
     return {"sessionId": sid, "cwd": cwd, "kind": "exited", "status": "idle"}
 
 
-def wait_exit(pid, secs):
-    for _ in range(int(secs * 2)):
-        try:
-            os.kill(pid, 0)
-        except OSError:
+def wait_exit(pid, secs, proc_start=None):
+    if pid == os.getpid():
+        return True  # never wait for ourselves
+    if proc_start is None:
+        stat = process_stat(pid)
+        proc_start = stat[1] if stat else None
+    for _ in range(max(1, int(secs * 2))):
+        if not process_alive(pid, proc_start):
             return True
-        time.sleep(0.5)
-    return False
+        time.sleep(min(0.5, secs))
+    return not process_alive(pid, proc_start)
+
+
+def wait_secretary_exit(identities, secs=30):
+    """One timeout for all old process identities, without waiting on reused PIDs or zombies."""
+    pending = {}
+    for item in identities:
+        pid, _, start = str(item).partition(":")
+        pid = int(pid)
+        if pid == os.getpid():
+            continue
+        stat = process_stat(pid)
+        pending[pid] = start or (stat[1] if stat else None)
+    for _ in range(max(1, int(secs * 2))):
+        pending = {pid: start for pid, start in pending.items() if process_alive(pid, start)}
+        if not pending:
+            return True
+        time.sleep(min(0.5, secs))
+    return not any(process_alive(pid, start) for pid, start in pending.items())
 
 
 def find_external(key):
@@ -3726,6 +3811,8 @@ def worker_name_for(s, conv, as_name):
     name = as_name or re.sub(r"-[0-9a-f]{2}$", "", (s.get("name") or conv.get("jobId")
                                                     or Path(conv["cwd"]).name).lower())
     name = re.sub(r"[^a-z0-9-]+", "-", name).strip("-")[:32].strip("-")
+    if name == config()["secretary_name"]:
+        sys.exit(f"worker name {name!r} is reserved for the secretary; pass --as NAME")
     if not NAME_RE.match(name) or name in read_registry()[1] or name in renamed_aliases():
         sys.exit(f"can't use {name!r} as the worker name; pass --as NAME")
     return name
@@ -7898,13 +7985,13 @@ def secretary_session():
     A duplicate must not make idle/watchdog actions target an arbitrary process: prefer the
     secretary's actual pane, else accept only a single holder."""
     holders = secretary_holders()
-    if len(holders) == 1:
-        return holders[0]
     if holders:
         pane = secretary_pane(config()["tmux_session"])
         here = [s for s in holders if pane and claude_session_pane(s) == pane]
         if len(here) == 1:
             return here[0]
+        if len(holders) == 1 and not holders[0].get("tmux"):
+            return holders[0]  # legacy metadata with no pane, but never a known foreign pane
     return None
 
 
@@ -8035,7 +8122,7 @@ def main():
     s.add_argument("--restart", action="store_true")
     s.add_argument("-d", "--detach", action="store_true"); s.set_defaults(fn=cmd_start)
     s = sub.add_parser("run"); s.add_argument("--new", action="store_true")
-    s.add_argument("--wait-pid", action="append", type=int, help=argparse.SUPPRESS); s.set_defaults(fn=cmd_run)
+    s.add_argument("--wait-pid", action="append", help=argparse.SUPPRESS); s.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn"); s.add_argument("name"); s.add_argument("--dir")
     s.add_argument("--model"); s.add_argument("--discuss", action="store_true")
     s.add_argument("--agent", choices=list(AGENTS))  # named: delegate_model if listed in delegate_agent

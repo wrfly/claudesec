@@ -30,6 +30,8 @@ class StartLandsOnSecretary(unittest.TestCase):
         self.cs.extended_keys = lambda: None
         self.live = []
         self.cs.claude_sessions = lambda: self.live
+        self.cs.current_run = lambda: None
+        self.cs.process_stat = lambda pid: None
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -82,6 +84,16 @@ class StartLandsOnSecretary(unittest.TestCase):
         self.start(restart=True, detach=True)
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
         self.assertTrue(respawn[-1].endswith(" run --wait-pid 1234"), respawn)
+
+    def test_restart_captures_start_ticks_and_an_old_wrapper_without_session_metadata(self):
+        self.live = [{"pid": 1234, "procStart": "111", "name": "secretary", "sessionId": "s",
+                      "tmux": "claudesec:@1.%286"}]
+        self.cs.current_run = lambda: 5678
+        self.cs.process_stat = lambda pid: ("S", "222")
+        self.start(restart=True, detach=True)
+        respawn = next(c for c in self.calls if c[0] == "respawn-pane")
+        self.assertIn("--wait-pid 1234:111", respawn[-1])
+        self.assertIn("--wait-pid 5678:222", respawn[-1])
 
     def test_a_same_name_secretary_elsewhere_refuses_start_before_tmux_changes(self):
         self.live = [{"pid": 1234, "name": "secretary", "sessionId": "s", "tmux": "claudesec:@1.%8"}]

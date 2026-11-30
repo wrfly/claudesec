@@ -57,6 +57,24 @@ class StartLandsOnSecretary(unittest.TestCase):
         self.assertIn(("select-window", "-t", "%286"), self.calls)
         execvp.assert_called_once_with("tmux", ["tmux", "attach-session", "-t", "=claudesec"])
 
+    def test_restart_respawns_the_wrapper_without_requesting_a_new_conversation(self):
+        self.start(restart=True, detach=True)
+        respawn = next(c for c in self.calls if c[0] == "respawn-pane")
+        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run")
+        self.assertTrue((self.home / "restarting").exists())
+
+    def test_a_restored_bare_pane_is_wrapped_without_requesting_a_new_conversation(self):
+        self.cs.secretary_runs_claudesec = lambda sess, pane: False
+        self.start(detach=True)
+        respawn = next(c for c in self.calls if c[0] == "respawn-pane")
+        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run")
+        self.assertFalse((self.home / "restarting").exists())
+
+    def test_an_explicit_new_start_requests_a_new_conversation(self):
+        self.start(new=True, detach=True)
+        respawn = next(c for c in self.calls if c[0] == "respawn-pane")
+        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --new")
+
     def test_detached_start_leaves_the_users_view(self):
         with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1/default,1,0"}):
             self.start(detach=True)

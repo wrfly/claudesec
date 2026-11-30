@@ -84,6 +84,7 @@ class English(unittest.TestCase):
         (self.home / "queue.md").write_text(self.cs.queue_template())
         with contextlib.redirect_stdout(io.StringIO()):
             self.cs.cmd_queue(SimpleNamespace(action="add", words=["[w] which one? (medium)"], asked=False, later=False))
+        self.cs.in_secretary_pane = lambda sess: True
         out = self.run_hook(self.cs.hook_secretary_session_start, stdin={"session_id": "s"})
         self.assertIn("undecided", out)
         self.assertIn("#1 [w] which one?", out)

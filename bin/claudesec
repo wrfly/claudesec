@@ -1979,11 +1979,10 @@ def cmd_run(args):
             print(note, file=sys.stderr)
             with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
                 log.write(f"{now()} {note}\n")
-            if sid:
-                (HOME / "secretary.session").write_text(sid + "\n")
-            else:
+            if not sid:
                 (HOME / "secretary.session").unlink(missing_ok=True)
         if sid:
+            record_secretary_session(sid)  # restore a missing/blank marker before workers wake
             argv += ["--resume", sid]
     # Fixed cwd: the secretary is cross-project, and Claude Code's auto memory is keyed by cwd,
     # so a fixed cwd gives it one stable memory directory.
@@ -2069,22 +2068,36 @@ def named_in_transcript(path, name, size=4 << 20):
     return False
 
 
+def record_secretary_session(sid):
+    """Publish the resume/routing marker whole: a partial write mustn't look like a lost session."""
+    path = HOME / "secretary.session"
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(sid + "\n")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def secretary_resume_id(name):
     """(the session `claudesec run` resumes, the recorded one if that has no conversation).
-    secretary.session when it has one; otherwise the newest transcript in the secretary's directory
-    named `name` that has one; (None, …): nothing to resume, the secretary starts fresh."""
+    A missing/blank marker recovers too: only transcripts named `name`, never the last arbitrary
+    session in HOME. Claude keys the directory by resolved cwd; older unresolved ones count too.
+    (None, …): no secretary conversation to resume, so the secretary starts fresh."""
     try:
         recorded = (HOME / "secretary.session").read_text().strip() or None
     except OSError:
         recorded = None
-    if recorded is None or has_conversation(recorded):
+    if recorded and has_conversation(recorded):
         return recorded, None
     def mtime(p):
         try:
             return p.stat().st_mtime
         except OSError:
             return 0
-    for p in sorted(claude_project(HOME).glob("*.jsonl"), key=mtime, reverse=True):
+    projects = {claude_project(HOME.resolve()), claude_project(HOME)}
+    candidates = {p for project in projects for p in project.glob("*.jsonl")}
+    for p in sorted(candidates, key=mtime, reverse=True):
         if p.stem != recorded and named_in_transcript(p, name) and has_conversation(p.stem):
             return p.stem, recorded
     return None, recorded
@@ -6973,11 +6986,15 @@ def hook_worker_stop(name):
 
 
 def hook_secretary_session_start():
+    # A copied --settings in another window must not become the secretary or start its checker.
+    # The real pane may legitimately change UUID on /clear; compact/resume also run this hook.
+    if not in_secretary_pane(config()["tmux_session"]):
+        return
     data = hook_input()
     watchdog_note = ensure_reminder_checker()
     if data.get("session_id"):
         try:
-            (HOME / "secretary.session").write_text(data["session_id"] + "\n")
+            record_secretary_session(data["session_id"])
         except OSError as e:
             watchdog_note = (watchdog_note or "") + f"\n[claudesec watchdog] Could not record secretary session: {e}"
     focus, workers = read_registry()

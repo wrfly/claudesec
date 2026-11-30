@@ -111,7 +111,7 @@ class Run(Base):
         self.cs.arrange_dashboard = lambda sess: None
         self.detached = []
 
-    def run_secretary(self, popen=None, pane=True, which="/x/claude"):
+    def run_secretary(self, popen=None, pane=True, which="/x/claude", new=False):
         patches = [mock.patch.object(self.cs, "detach", self.detached.append),
                    mock.patch.object(self.cs, "in_secretary_pane", lambda sess: pane),
                    mock.patch.object(self.cs.signal, "signal", lambda *a: None),
@@ -125,7 +125,7 @@ class Run(Base):
             for p in patches:
                 stack.enter_context(p)
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            self.cs.cmd_run(argparse.Namespace(new=False))
+            self.cs.cmd_run(argparse.Namespace(new=new))
 
     def child(self, on_wait=None):
         started = []
@@ -199,14 +199,15 @@ class Resume(Run):
         if mtime:
             os.utime(p, (mtime, mtime))
 
-    def resumed(self):
+    def resumed(self, new=False):
         Child, started = self.child()
-        self.run_secretary(Child)
+        self.run_secretary(Child, new=new)
         argv = started[0]
         return argv[argv.index("--resume") + 1] if "--resume" in argv else None
 
     def test_a_session_with_a_conversation_is_resumed(self):
-        self.transcript("good")
+        self.transcript("good", mtime=1000)
+        self.transcript("newer", mtime=2000)
         (self.home / "secretary.session").write_text("good\n")
         self.assertEqual(self.resumed(), "good")
 
@@ -225,9 +226,121 @@ class Resume(Run):
         self.assertIsNone(self.resumed())
         self.assertFalse((self.home / "secretary.session").exists())
 
-    def test_no_session_recorded_starts_fresh(self):
+    def test_no_session_recorded_resumes_only_the_latest_secretary(self):
+        self.transcript("old", mtime=1000)
+        self.transcript("real", mtime=2000)
+        self.transcript("worker", name="other", mtime=3000)
+        self.transcript("empty", messages=False, mtime=4000)
+        self.assertEqual(self.resumed(), "real")
+        self.assertEqual((self.home / "secretary.session").read_text().strip(), "real")
+
+    def test_blank_session_record_resumes_the_secretary(self):
         self.transcript("real")
+        (self.home / "secretary.session").write_text(" \n")
+        self.assertEqual(self.resumed(), "real")
+        self.assertEqual((self.home / "secretary.session").read_text().strip(), "real")
+
+    def test_a_first_start_without_a_secretary_conversation_starts_fresh(self):
+        self.transcript("worker", name="other")
+        self.transcript("empty", messages=False)
         self.assertIsNone(self.resumed())
+        self.assertFalse((self.home / "secretary.session").exists())
+
+    def test_new_explicitly_skips_a_recorded_or_recoverable_conversation(self):
+        self.transcript("real")
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                if recorded:
+                    (self.home / "secretary.session").write_text("real\n")
+                else:
+                    (self.home / "secretary.session").unlink(missing_ok=True)
+                self.assertIsNone(self.resumed(new=True))
+
+    def test_linked_home_recovers_from_the_resolved_project(self):
+        self.transcript("real")
+        alias = self.home / "home-link"
+        alias.symlink_to(self.home, target_is_directory=True)
+        self.cs.HOME = alias
+        for recorded in (None, "empty"):
+            with self.subTest(recorded=recorded):
+                if recorded:
+                    (self.home / "secretary.session").write_text(recorded + "\n")
+                else:
+                    (self.home / "secretary.session").unlink(missing_ok=True)
+                self.assertEqual(self.resumed(), "real")
+                self.assertEqual((self.home / "secretary.session").read_text().strip(), "real")
+
+    def test_linked_home_still_recovers_legacy_unresolved_transcripts(self):
+        alias = self.home / "home-link"
+        alias.symlink_to(self.home, target_is_directory=True)
+        self.cs.HOME = alias
+        self.project = self.cs.claude_project(alias)
+        self.project.mkdir(parents=True)
+        self.transcript("legacy")
+        (self.home / "secretary.session").write_text("empty\n")
+        self.assertEqual(self.resumed(), "legacy")
+
+
+class SessionMarker(Base):
+    def test_publish_keeps_the_old_marker_until_the_replacement_is_whole(self):
+        marker = self.home / "secretary.session"
+        marker.write_text("original\n")
+        replace = Path.replace
+
+        def publish(tmp, target):
+            self.assertEqual(marker.read_text(), "original\n")
+            self.assertEqual(tmp.read_text(), "replacement\n")
+            return replace(tmp, target)
+
+        with mock.patch.object(Path, "replace", publish):
+            self.cs.record_secretary_session("replacement")
+        self.assertEqual(marker.read_text(), "replacement\n")
+        self.assertEqual(list(self.home.glob("secretary.*.tmp")), [])
+
+    def test_a_failed_publish_preserves_the_marker_and_removes_the_temporary_file(self):
+        marker = self.home / "secretary.session"
+        marker.write_text("original\n")
+        with mock.patch.object(Path, "replace", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            self.cs.record_secretary_session("replacement")
+        self.assertEqual(marker.read_text(), "original\n")
+        self.assertEqual(list(self.home.glob("secretary.*.tmp")), [])
+
+
+class SecretarySessionStart(Base):
+    """A copied secretary --settings must not steal the secretary's session marker."""
+
+    def setUp(self):
+        super().setUp()
+        (self.home / "secretary.session").write_text("original\n")
+        self.cs.ensure_reminder_checker = mock.Mock(return_value=None)
+        self.cs.cmd_status = mock.Mock()
+
+    def start_hook(self, source, sid, pane=True):
+        with mock.patch.object(self.cs, "in_secretary_pane", return_value=pane), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"source": source, "session_id": sid}))), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.cs.hook_secretary_session_start()
+        return out.getvalue()
+
+    def test_the_secretarys_start_resume_clear_and_compact_can_record_its_session(self):
+        for source in ("startup", "resume", "clear", "compact"):
+            with self.subTest(source=source):
+                sid = f"secretary-{source}"
+                self.start_hook(source, sid)
+                self.assertEqual((self.home / "secretary.session").read_text().strip(), sid)
+
+    def test_a_hook_in_another_pane_leaves_the_secretary_and_checker_alone(self):
+        for source in ("startup", "resume", "clear", "compact"):
+            with self.subTest(source=source):
+                self.start_hook(source, "foreign", pane=False)
+                self.assertEqual((self.home / "secretary.session").read_text().strip(), "original")
+        self.cs.ensure_reminder_checker.assert_not_called()
+        self.cs.cmd_status.assert_not_called()
+
+    def test_no_session_id_does_not_clear_the_record(self):
+        self.start_hook("compact", None)
+        self.assertEqual((self.home / "secretary.session").read_text().strip(), "original")
 
 
 class SecretaryPane(unittest.TestCase):
@@ -265,6 +378,24 @@ class SecretaryPane(unittest.TestCase):
     def test_no_session(self):
         with mock.patch.dict(os.environ, {"TMUX_PANE": "%1"}):
             self.assertFalse(self.cs.in_secretary_pane(SESS))
+
+    def test_session_start_in_scratch_or_worker_panes_cannot_replace_the_secretary(self):
+        sec = self.pane("new-session", "-d", "-s", SESS, "-n", "secretary")
+        worker = self.pane("new-window", "-d", "-t", f"={SESS}:", "-n", "worker")
+        scratch = self.pane("new-session", "-d", "-s", "cs-debug", "-n", "secretary")
+        marker = self.cs.HOME / "secretary.session"
+        marker.write_text("original\n")
+        self.cs.ensure_reminder_checker = mock.Mock(return_value=None)
+        self.cs.cmd_status = mock.Mock()
+        for pane in (worker, scratch, "", sec):
+            marker.write_text("original\n")
+            with self.subTest(pane=pane), \
+                    mock.patch.dict(os.environ, {"TMUX_PANE": pane}), \
+                    mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"session_id": "replacement"}))), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.cs.hook_secretary_session_start()
+                self.assertEqual(marker.read_text().strip(), "replacement" if pane == sec else "original")
+        self.cs.ensure_reminder_checker.assert_called_once()
 
 
 if __name__ == "__main__":

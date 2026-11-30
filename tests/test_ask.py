@@ -25,6 +25,7 @@ class Ask(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.cs = load(self.home)
+        self.cs.in_secretary_pane = lambda sess: True
         (self.home / "queue.md").write_text(self.cs.queue_template())
         self.nums = [self.queue("add", "[w] 现在开 PR 吗？"), self.queue("add", "[w] 两件事")]
 

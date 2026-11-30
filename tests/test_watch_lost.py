@@ -171,6 +171,7 @@ class WatchLost(unittest.TestCase):
 
     def test_the_watcher_says_where_it_is(self):
         load_real = load(self.home)  # the real watcher_armed
+        load_real.in_secretary_pane = lambda sess: True
         load_real.claude_sessions = lambda: []
         self.alert("a", NOW)
         saved, err = sys.stdin, io.StringIO()

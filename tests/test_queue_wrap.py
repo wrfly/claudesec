@@ -21,6 +21,7 @@ class QueueWrap(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.cs = load(self.home)
+        self.cs.in_secretary_pane = lambda sess: True
         (self.home / "config.json").write_text(json.dumps({"language": "zh"}))
 
     def tearDown(self):

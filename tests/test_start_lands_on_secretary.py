@@ -28,6 +28,8 @@ class StartLandsOnSecretary(unittest.TestCase):
         self.cs.secretary_runs_claudesec = lambda sess, pane: True
         self.cs.arrange_dashboard = lambda sess: None
         self.cs.extended_keys = lambda: None
+        self.live = []
+        self.cs.claude_sessions = lambda: self.live
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -74,6 +76,26 @@ class StartLandsOnSecretary(unittest.TestCase):
         self.start(new=True, detach=True)
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
         self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --new")
+
+    def test_restart_passes_old_secretary_pids_to_the_replacement_wait(self):
+        self.live = [{"pid": 1234, "name": "secretary", "sessionId": "s", "tmux": "claudesec:@1.%286"}]
+        self.start(restart=True, detach=True)
+        respawn = next(c for c in self.calls if c[0] == "respawn-pane")
+        self.assertTrue(respawn[-1].endswith(" run --wait-pid 1234"), respawn)
+
+    def test_a_same_name_secretary_elsewhere_refuses_start_before_tmux_changes(self):
+        self.live = [{"pid": 1234, "name": "secretary", "sessionId": "s", "tmux": "claudesec:@1.%8"}]
+        with self.assertRaisesRegex(SystemExit, "another live secretary"):
+            self.start(restart=True, detach=True)
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.home / "restarting").exists())
+
+    def test_a_renamed_holder_of_the_recorded_session_also_prevents_a_duplicate(self):
+        (self.home / "secretary.session").write_text("s\n")
+        self.live = [{"pid": 1234, "name": "old-window", "sessionId": "s", "tmux": "claudesec:@1.%8"}]
+        with self.assertRaisesRegex(SystemExit, "another live secretary"):
+            self.start(detach=True)
+        self.assertEqual(self.calls, [])
 
     def test_detached_start_leaves_the_users_view(self):
         with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1/default,1,0"}):

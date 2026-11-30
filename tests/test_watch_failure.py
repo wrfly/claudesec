@@ -20,6 +20,7 @@ class WatchFailure(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.cs = load(self.home)
+        self.cs.in_secretary_pane = lambda sess: True
         self.cs.claude_sessions = lambda: []  # owner: this test process's parent, alive
         self.alerts = self.home / "alerts"
         (self.alerts / "delivered").mkdir(parents=True)

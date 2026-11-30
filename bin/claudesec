@@ -420,6 +420,7 @@ def cmd_start(args):
     remember_claude_dir()
     run = f"CLAUDESEC_HOME={shlex.quote(str(HOME))} {shlex.quote(str(SELF))} run" + (" --new" if args.new else "")
     pane = secretary_pane(sess) if has_session(sess) else None
+    refuse_secretary_conflicts(pane)
     if pane is None and has_session(sess) and "secretary" in tmux(
             "list-windows", "-t", f"={sess}", "-F", "#{window_name}").split():
         tmux("kill-window", "-t", f"={sess}:secretary", check=False)  # only dashboards left in it
@@ -432,6 +433,11 @@ def cmd_start(args):
     else:
         wrapped = secretary_runs_claudesec(sess, pane)
         if args.new or args.restart or not wrapped:
+            # The replacement waits for these old processes in cmd_run: this caller may be a Bash
+            # of the old secretary and die on respawn, so waiting after respawn here is too late.
+            holders = secretary_holders()
+            wait_for = [str(s["pid"]) for s in holders if s.get("pid") and claude_session_pane(s) == pane]
+            restart_run = run + "".join(f" --wait-pid {pid}" for pid in wait_for)
             # --restart: same conversation, freshly loaded prompt and hooks. Not wrapped: a restored
             # tmux layout left a shell or a bare `claude --resume` in the window; take it over.
             if wrapped:  # the exiting `claudesec run` sees this and leaves the workers running
@@ -441,7 +447,7 @@ def cmd_start(args):
             tmux("set-option", "-p", "-t", pane, "@claudesec-role", "secretary", check=False)
             with contextlib.suppress(Exception):
                 arrange_dashboard(sess)
-            tmux("respawn-pane", "-k", "-t", pane, "-c", str(HOME), run)
+            tmux("respawn-pane", "-k", "-t", pane, "-c", str(HOME), restart_run)
     tmux("set-option", "-p", "-t", pane, "@claudesec-role", "secretary", check=False)
     extended_keys()
     arrange_dashboard(sess)
@@ -1929,6 +1935,12 @@ def cmd_run(args):
                  f"Anywhere else it would take the workers over: wake the shelved ones now, and shelve every "
                  f"worker when its claude exits. Start the secretary with `claudesec`, reload it with "
                  f"`claudesec --restart`. Nothing was started.")
+    # tmux respawn kills the old pane, not necessarily every old Claude process immediately.
+    # Run the wait here, including for a restart requested by the secretary's own Bash.
+    for pid in getattr(args, "wait_pid", None) or []:
+        if not wait_exit(pid, 30):
+            sys.exit(f"claudesec: previous secretary pid {pid} has not exited; no replacement was started.")
+    refuse_secretary_conflicts(os.environ.get("TMUX_PANE"), include_here=True)
     HOME.mkdir(parents=True, exist_ok=True)
     if not (HOME / "queue.md").exists():
         (HOME / "queue.md").write_text(queue_template())
@@ -1973,8 +1985,18 @@ def cmd_run(args):
     argv += plugin_args(cfg, SECRETARY_WHO)
     if not args.new:
         sid, stale = secretary_resume_id(cfg["secretary_name"])
-        if stale:
-            note = (f"claudesec: secretary session {stale} has no conversation to resume; "
+        if sid:
+            resumed_elsewhere = live_holder(sid)
+            if resumed_elsewhere:
+                sys.exit(f"claudesec: secretary conversation {sid} is already open in pid "
+                         f"{resumed_elsewhere['pid']}; no new secretary was started.")
+        recorded = None
+        with contextlib.suppress(OSError):
+            recorded = (HOME / "secretary.session").read_text().strip() or None
+        if stale or (sid and not recorded):
+            reason = (f"secretary session {stale} has no conversation to resume" if stale
+                      else "no secretary session is recorded")
+            note = (f"claudesec: {reason}; "
                     + (f"resuming {sid}, the last secretary conversation." if sid else "starting a new secretary."))
             print(note, file=sys.stderr)
             with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
@@ -2036,21 +2058,24 @@ def cmd_run(args):
                     input("Enter closes this window. ")
 
 
-def has_conversation(sid):
+def has_conversation(sid, path=None):
     """Whether sid's transcript holds a message. `claude --resume` of one that doesn't exits at once
     ("No conversation found"): 11-14 01:55 a secretary start died before its first message, leaving a
     transcript of only its title and name, and its id in secretary.session; every `claudesec` after
     that opened a window that closed again within seconds."""
-    path = transcript(sid) if sid else None
+    path = path or (transcript(sid) if sid else None)
     if not path:
-        return False
-    with contextlib.suppress(OSError), open(path, "rb") as f:
-        for line in f:
-            if b'"type"' not in line:
-                continue
-            with contextlib.suppress(ValueError):
-                if json.loads(line).get("type") in ("user", "assistant"):
-                    return True
+        return None  # missing storage/config is not proof of an empty conversation
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if b'"type"' not in line:
+                    continue
+                with contextlib.suppress(ValueError):
+                    if json.loads(line).get("type") in ("user", "assistant"):
+                        return True
+    except OSError:
+        return None
     return False
 
 
@@ -2071,12 +2096,16 @@ def named_in_transcript(path, name, size=4 << 20):
 def record_secretary_session(sid):
     """Publish the resume/routing marker whole: a partial write mustn't look like a lost session."""
     path = HOME / "secretary.session"
+    with contextlib.suppress(OSError):
+        if path.read_text().strip() == sid:
+            return
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         tmp.write_text(sid + "\n")
         tmp.replace(path)
     finally:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 def secretary_resume_id(name):
@@ -2088,8 +2117,13 @@ def secretary_resume_id(name):
         recorded = (HOME / "secretary.session").read_text().strip() or None
     except OSError:
         recorded = None
-    if recorded and has_conversation(recorded):
-        return recorded, None
+    if recorded:
+        conversation = has_conversation(recorded)
+        if conversation is None:
+            sys.exit(f"claudesec: cannot read secretary transcript {recorded} under {claude_dir()}/projects; "
+                     "check CLAUDE_CONFIG_DIR / claude_config_dir. The session marker was kept; nothing was started.")
+        if conversation:
+            return recorded, None
     def mtime(p):
         try:
             return p.stat().st_mtime
@@ -2098,7 +2132,7 @@ def secretary_resume_id(name):
     projects = {claude_project(HOME.resolve()), claude_project(HOME)}
     candidates = {p for project in projects for p in project.glob("*.jsonl")}
     for p in sorted(candidates, key=mtime, reverse=True):
-        if p.stem != recorded and named_in_transcript(p, name) and has_conversation(p.stem):
+        if p.stem != recorded and named_in_transcript(p, name) and has_conversation(p.stem, path=p):
             return p.stem, recorded
     return None, recorded
 
@@ -2130,9 +2164,32 @@ def lifecycle_note(text):
         print(text, flush=True)
 
 
+def claude_session_pane(s):
+    """A session's reported pane, without silently substituting the secretary's pane."""
+    at = re.match(r"^[^:]*:@\d+\.(%\d+)$", s.get("tmux") or "")
+    return at[1] if at else None
+
+
+def secretary_holders():
+    """Live processes holding either the secretary's peer name or its recorded conversation."""
+    name, sid = config()["secretary_name"], None
+    with contextlib.suppress(OSError):
+        sid = (HOME / "secretary.session").read_text().strip() or None
+    return [s for s in claude_sessions() if s.get("name") == name or sid and s.get("sessionId") == sid]
+
+
+def refuse_secretary_conflicts(pane, include_here=False):
+    conflicts = [s for s in secretary_holders()
+                 if include_here or not pane or claude_session_pane(s) != pane]
+    if conflicts:
+        shown = "; ".join(f"pid {s.get('pid')} session {s.get('sessionId')} at {s.get('tmux') or 'no tmux'}"
+                          for s in conflicts)
+        sys.exit(f"claudesec: another live secretary holds its name or conversation: {shown}. "
+                 "Stop or rename the duplicate first; no new secretary was started.")
+
+
 def secretary_alive():
-    name = config()["secretary_name"]
-    return any(s.get("name") == name for s in claude_sessions())
+    return secretary_session() is not None
 
 
 def quietly(fn, **kw):
@@ -5882,11 +5939,9 @@ DND = "dnd"
 
 def secretary_idle_minutes():
     """How long the secretary has sat at its prompt, or None: busy, in a dialog, not running."""
-    with contextlib.suppress(OSError):
-        sid = (HOME / "secretary.session").read_text().strip()
-        s = next((s for s in claude_sessions() if s.get("sessionId") == sid), None)
-        if s and s.get("status") in AT_PROMPT and s.get("statusUpdatedAt"):
-            return (time.time() - s["statusUpdatedAt"] / 1000) / 60
+    s = secretary_session()
+    if s and s.get("status") in AT_PROMPT and s.get("statusUpdatedAt"):
+        return (time.time() - s["statusUpdatedAt"] / 1000) / 60
     return None
 
 
@@ -6985,11 +7040,18 @@ def hook_worker_stop(name):
     print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
 
 
+def secretary_hook(fn):
+    """Copied secretary settings in another pane must not consume alerts/progress or change state."""
+    @functools.wraps(fn)
+    def guarded(*args, **kwargs):
+        if in_secretary_pane(config()["tmux_session"]):
+            return fn(*args, **kwargs)
+    return guarded
+
+
+@secretary_hook
 def hook_secretary_session_start():
-    # A copied --settings in another window must not become the secretary or start its checker.
     # The real pane may legitimately change UUID on /clear; compact/resume also run this hook.
-    if not in_secretary_pane(config()["tmux_session"]):
-        return
     data = hook_input()
     watchdog_note = ensure_reminder_checker()
     if data.get("session_id"):
@@ -7089,6 +7151,7 @@ def take_progress():
 PROGRESS_KEEP = 20
 
 
+@secretary_hook
 def hook_secretary_prompt():
     """Every turn of the secretary's starts with the workers' PROGRESS since its last: it knows
     how they are getting on without a message in its window, which the user would see and which
@@ -7189,6 +7252,7 @@ def open_part(path):
     return text.split(done_heading(text))[0]
 
 
+@secretary_hook
 def hook_secretary_send():
     data = hook_input()
     inp = data.get("tool_input") or {}
@@ -7258,10 +7322,12 @@ def queue_move_quietly(num, to, note=None):
         cmd_queue(argparse.Namespace(action="move", number=num, to=to, note=note))
 
 
+@secretary_hook
 def hook_secretary_stop():
     (HOME / USER_TURN).unlink(missing_ok=True)
 
 
+@secretary_hook
 def hook_secretary_ask():
     """PreToolUse on AskUserQuestion: refused in a turn the user didn't start, and the first time
     until the user has been told how a box behaves; else its items go to 待答."""
@@ -7295,6 +7361,7 @@ def chose_options(q, answer):
     return bool(answer) and (answer in labels or all(a.strip() in labels for a in answer.split(",")))
 
 
+@secretary_hook
 def hook_secretary_answered():
     """PostToolUse on AskUserQuestion: an item whose every question got one of its options goes
     to 已处理 with the answers. Typed text, a note or no answer leaves it in 待答, for the secretary
@@ -7695,6 +7762,7 @@ WATCH_REARM_EN = ("[claudesec] The alert watcher timed out and is being re-armed
                   "is not a task. Do nothing and don't reply; just end this turn (ending it re-arms the watcher).")
 
 
+@secretary_hook
 def hook_secretary_watch_failed():
     """StopFailure: the secretary's turn died on an API error. Whatever alerts it was woken for
     go back to alerts/, and a watcher is armed that waits a while before waking it again, so a
@@ -7702,6 +7770,7 @@ def hook_secretary_watch_failed():
     hook_secretary_watch(delay=WATCH_RETRY)
 
 
+@secretary_hook
 def hook_secretary_watch(delay=0):
     """Armed in the background at session start and every turn end; one instance at a time.
     Exits 2 with the pending alerts, which wakes the secretary (asyncRewake). Storage failures
@@ -7825,10 +7894,17 @@ def watcher_armed():
 
 
 def secretary_session():
-    """The secretary's entry in Claude Code's sessions/, or None when it isn't running."""
-    with contextlib.suppress(OSError):
-        sid = (HOME / "secretary.session").read_text().strip()
-        return next((s for s in claude_sessions() if s.get("sessionId") == sid), None)
+    """One live secretary, by the same name/conversation identity used at startup.
+    A duplicate must not make idle/watchdog actions target an arbitrary process: prefer the
+    secretary's actual pane, else accept only a single holder."""
+    holders = secretary_holders()
+    if len(holders) == 1:
+        return holders[0]
+    if holders:
+        pane = secretary_pane(config()["tmux_session"])
+        here = [s for s in holders if pane and claude_session_pane(s) == pane]
+        if len(here) == 1:
+            return here[0]
     return None
 
 
@@ -7958,7 +8034,8 @@ def main():
     s = sub.add_parser("start"); s.add_argument("--new", action="store_true")
     s.add_argument("--restart", action="store_true")
     s.add_argument("-d", "--detach", action="store_true"); s.set_defaults(fn=cmd_start)
-    s = sub.add_parser("run"); s.add_argument("--new", action="store_true"); s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("run"); s.add_argument("--new", action="store_true")
+    s.add_argument("--wait-pid", action="append", type=int, help=argparse.SUPPRESS); s.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn"); s.add_argument("name"); s.add_argument("--dir")
     s.add_argument("--model"); s.add_argument("--discuss", action="store_true")
     s.add_argument("--agent", choices=list(AGENTS))  # named: delegate_model if listed in delegate_agent

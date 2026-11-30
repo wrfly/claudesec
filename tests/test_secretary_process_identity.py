@@ -66,6 +66,15 @@ class ProcessIdentity(unittest.TestCase):
         slept.assert_not_called()
         killed.assert_not_called()
 
+    def test_without_proc_a_live_pid_stays_live_even_with_recorded_start_ticks(self):
+        with mock.patch.object(self.cs, "process_stat", return_value=None), \
+                mock.patch.object(Path, "exists", return_value=False), \
+                mock.patch.object(self.cs.os, "kill") as killed:
+            self.assertTrue(self.cs.process_alive(123, "recorded-start"))
+            killed.assert_called_once_with(123, 0)
+            killed.side_effect = ProcessLookupError()
+            self.assertFalse(self.cs.process_alive(123, "recorded-start"))
+
     def test_multiple_wait_pids_share_a_single_total_timeout(self):
         with mock.patch.object(self.cs, "process_stat", return_value=("S", "100")), \
                 mock.patch.object(self.cs.time, "sleep") as slept, \

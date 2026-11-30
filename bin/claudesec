@@ -3258,8 +3258,8 @@ def process_alive(pid, proc_start=None):
             return stat[0] not in ("Z", "X", "x") and (proc_start is None or str(proc_start) == stat[1])
         if Path("/proc/self").exists():
             return False  # disappeared/unverifiable; never signal a PID we cannot identify
-        os.kill(pid, 0)  # non-Linux compatibility
-        return proc_start is None
+        os.kill(pid, 0)  # non-Linux compatibility: no start ticks to compare
+        return True
     except (OSError, ValueError, TypeError):
         return False
 

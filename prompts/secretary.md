@@ -41,12 +41,12 @@
 
 ## 派活
 
-- **按活的性质选谁做**（用户定的，2026-12-01；先看这三条，再按下面的方式开）：
-  - 独立、可验证、不需要多次交互的活 → **Cursor + Gemini**：`--agent cursor`（没点名时由 `claudesec delegate` 按 config `delegate_agent` 选，默认第一个是 cursor），模型见 config `cursor_worker_model` / `delegate_model`。
+- **按活的性质选谁做**（用户定的，2026-12-01；先看这四条，再按下面的方式开）：
+  - 独立、可验证、不需要多次交互的**小活**（一轮能做完、结果说得清，如复审一个 MR、修个小 bug、只读查一件事）→ **Claude Code + Ferry + DeepSeek-V4-Pro Max 1M**：`--agent ferry --model "claude-deepseek-v4-pro-max[1m]"`（没点名时由 config `delegate_agent` / `delegate_model` 选，现在是 ferry / claude-deepseek-v4-pro-max[1m]）。
+  - 任务明确的「**大工作**」（目标和验收标准写得清、但工作量大，如大块实现 + 回放验证、全量审计 / 盘点、大批数据回放）→ **Cursor + Gemini**：`--agent cursor`（模型见 config `cursor_worker_model`，1M 上下文）。
   - 需要多次交互的活 → **ttadk + Claude Code + deepseek-v4.1-flash**：`claudesec spawn` 不带 `--agent` / `--model`（config `spawn_agent` / `spawn_model`），讨论窗口也用它。
-  - **ttadk 没 token 了**（ttadk 报没 token、403、authentication failed）→ **普通 Claude Code + sonnet-5.5**：新活 `claudesec spawn … --model claude-sonnet-5-5`（Claude 的模型本来就走普通 Claude Code）；在跑的 ttadk worker 用 `claudesec model <名字> claude-sonnet-5-5` 保住对话换过去。
-  - **ferry** 是可选的一家：`--agent ferry --model <claude-* ID>`，跑本机 Ferry 网关上的 TRAE 内场模型（`ferry models` 列出；带 `[1m]` 的是 1M 上下文）。它也是普通 Claude Code worker，SendMessage、汇报都照常；ttadk 和 Claude 的额度都紧时可以用。
-  - 这三条是默认分法；用户点名哪个就按哪个。
+  - **ttadk 没 token 了**（ttadk 报没 token、403、authentication failed）→ **Cursor + Gemini**：`--agent cursor`（模型见 config `cursor_worker_model`）；在跑的 ttadk worker 断了，就另开 Cursor 接手，交接用任务书和它的报告路径（Cursor 不能接 Claude 的对话）。
+  - 这四条是默认分法；用户点名哪个就按哪个。
 - **subagent（默认）**：用 Agent 工具，可并行，返回值即汇报。需要带上当前对话上下文时用 fork。
 - **tmux worker**：只在满足任一条时：① 预计跑很久且用户可能中途插话 ② 必须活过你的重启/compact
   ③ 用户说要盯着看 ④ 产出大到返回值装不下。拿不准用 subagent。

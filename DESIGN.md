@@ -1083,6 +1083,15 @@ SendMessage / `claudesec send` 告诉它，因为 worker 没有每轮注入的 h
   完整的 variant 串才是 1M，参数顺序也得照这个写，换顺序或多加参数会报「Cannot use this model」。agent 每次启动都会把选中的
   模型和参数写回 `~/.cursor/cli-config.json` 的 `model` / `modelParameters`，这是 Cursor 自己的行为，不是 claudesec 改的。
   之前默认 gemini-4-argon-high（本账号可用模型里 CursorBench 4.0 分最高），也能用。
+- 模型校验（12-01）：config 写成 `gemini-4-neon[context=1m,effort=high]`，agent 拒（参数名是 `reasoning_effort`），
+  cursor-launch 拒两次后兜底到 gpt-5.6-sol-high，两个 worker 跑了一天 GPT 没人发现。现在 spawn / wake / model 起 Cursor
+  worker 前先校验：在 `agent --list-models`（缓存一小时，`cursor-models.json`）里的 ID 直接过；不在的用
+  `agent -p --output-format stream-json` 试一下，第一行要么是 init（带解析出的显示名，如「Gemini 4 Neon 1M High」，
+  记进 `cursor-model-probes.json` 一天），要么是「Cannot use this model」，读完就杀，不跑模型回合。拒了隔 3 秒再试一次
+  （agent 偶尔会拒一个一分钟后又认的串），还拒就报错，给 difflib 最接近的 ID 和同族试过能用的带参写法。查不了（列表读不到、
+  试探超时）只警告不拦。兜底本身照旧留着（偶发拒绝），但现在会发「[模型兜底]」告警。`claudesec status` 读 Cursor 窗口底栏
+  第一段（`Gemini 4 Neon 300K High · MAX · 57.9%`）当模型列；跟请求的显示名（去掉 300K / 1M 这类上下文大小后）不一样就标 ⚠
+  并在表下说怎么换。
 
 已验证（真机，Cursor agent 2026.10.19-6bbf2c4，临时 CLAUDESEC_HOME）：spawn → PROGRESS、DONE 经告警送达、注册表更新；
 send 后它不汇报 → stop 的 followup 催出 DONE；忙时 shelve 被拒，闲时 shelve → wake 带指令 → 同一个会话 id

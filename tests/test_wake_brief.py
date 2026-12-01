@@ -88,6 +88,28 @@ class WakeBrief(unittest.TestCase):
         self.assertIn("finish the report for MR !832", seen["initial"])
         self.assertIn("新会话", seen["initial"])  # says it is a fresh, not a resumed, conversation
 
+    def test_wake_brief_keeps_the_instruction_on_stdin(self):
+        """2026-12-01: `wake NAME --brief <<EOF ... EOF` dropped the heredoc; the worker got only
+        the handoff summary and redid (or idled on) its old task."""
+        self.shelve()
+        brief = self.home / "briefs" / "w1.md"
+        brief.write_text("## handoff\nold task: finish the report\n")
+        seen = {}
+
+        def capture(name, cfg, initial, cwd, **kw):
+            seen["initial"] = initial
+            raise Stop()
+
+        self.cs.prepare_worker = capture
+        self.cs.stdin_text = lambda wait=1.0: "fix the cursor model check instead"
+        with self.assertRaises(Stop):
+            self.cs.cmd_wake(argparse.Namespace(name="w1", model=None, dir=None, brief=str(brief), effort=None))
+        text = seen["initial"]
+        self.assertIn("old task: finish the report", text)
+        self.assertIn("fix the cursor model check instead", text)
+        self.assertIn("新指令", text)
+        self.assertLess(text.index("old task"), text.index("fix the cursor model check"))  # after the summary
+
     def test_wake_brief_default_builds_a_brief_from_disk_on_demand(self):
         self.shelve(handoff=False)  # no brief written at shelve
         self.drop_old_transcript()

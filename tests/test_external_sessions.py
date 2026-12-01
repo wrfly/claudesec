@@ -26,6 +26,11 @@ def load(home):
             cls.hooks_file = lambda self, h=Path(home): h / "agent-hooks" / f"{self.protocol}.json"
     # shelve / close look for what a worker left running: not at this machine's containers
     mod.docker_containers = lambda: []
+    # nor at this machine's Cursor CLI: its model list (no list: no model is refused) and the
+    # bottom bar of whatever tmux window shares a test's window id
+    mod.unstubbed = {"cursor_models": mod.cursor_models, "cursor_running_model": mod.cursor_running_model}
+    mod.cursor_models = lambda: {}
+    mod.cursor_running_model = lambda window: None
     return mod
 
 

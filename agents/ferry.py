@@ -50,7 +50,7 @@ class Ferry(ClaudeCode):
         # "default" (no model picked anywhere): let the gateway's FERRY_DEFAULT_MODEL answer.
         return ["claude-ferry", *(["--model", model] if model not in (None, "", "default") else [])]
 
-    def preflight(self):
+    def preflight(self, model=None):
         """Refuse before a window opens when the gateway isn't up: `ferry start` fixes that."""
         port = int(os.environ.get("FERRY_PORT") or FERRY_PORT)
         try:

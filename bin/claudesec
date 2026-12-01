@@ -2623,7 +2623,7 @@ def cmd_spawn(args):
     agent.require(f"spawn --agent {chosen or 'claude'}" + ("" if args.agent or not chosen else " (config spawn_agent)"))
     if not args.for_worker:  # a delegation was checked by delegate, which says it its own way
         agent.room(f"spawn {name}")
-    agent.preflight()
+    agent.preflight(model)  # a Cursor model it doesn't take is refused here, not run as another
 
     if args.discuss:
         initial = tr(f"用户想跟你讨论，秘书转来的原话：\n\n{task}\n\n"
@@ -2858,12 +2858,20 @@ class Agent:
     def room(self, what, but=None, prefix=""):
         """sys.exit when one more of it shouldn't start now."""
 
-    def preflight(self):
+    def preflight(self, model=None):
         """Warnings before its agent starts."""
 
     def status_note(self):
         """More for its line in `claudesec status`."""
         return ""
+
+    def running_model(self, w):
+        """The model its window shows it running, when it shows one, else None."""
+        return None
+
+    def model_matches(self, model, shown):
+        """Whether shown (running_model) is model, the one asked for."""
+        return True
 
     def default_model(self, cfg):
         return cfg.get(self.model_key) if self.model_key else None
@@ -4824,7 +4832,7 @@ def cmd_wake(args):
     if not getattr(args, "quiet", False):  # a quiet wake only reopens the conversation; no turn runs
         agent.room(f"wake {name}", but=name, prefix="NOT DELEGATED: " if getattr(args, "intro", None) and
                    w.get("delegated_by") else "")
-    agent.preflight()
+    agent.preflight(selected_model or w.get("model") or agent.default_model(cfg))
     if holder:
         sys.exit(f"{name}: session {sid} is already running as pid {holder['pid']} ({holder.get('name')}); "
                  f"someone resumed it outside claudesec")
@@ -4838,13 +4846,17 @@ def cmd_wake(args):
                                                "The secretary passes on the user's new instruction, in their own words. "
                                                "Do it and report by the rules:")
     if fresh_text is not None:  # seeded from the handoff brief, not the old conversation
+        # The instruction piped on stdin is what to do now; the brief is only the background. Dropping it
+        # left the worker redoing its old task (or idling) while the secretary waited on the new one.
+        new = tr(f"\n\n## 新指令（这次唤醒要做的事，以这里为准；上面的摘要只是背景）\n{intro}\n\n{instruction}",
+                 f"\n\n## New instruction (what this wake is for; it wins over the summary above, which is only "
+                 f"background)\n{intro}\n\n{instruction}") if instruction else ""
         initial = tr(
             f"（这是从交接摘要重新开始的新会话，不是原对话的续；原对话全文可用 `{hook_cmd()} log {name}` 查。）\n\n"
-            f"{fresh_text}\n\n按系统提示里的 worker 规则汇报（DONE / FAILED / BLOCKED / NEED_DECISION）。",
+            f"{fresh_text}{new}\n\n按系统提示里的 worker 规则汇报（DONE / FAILED / BLOCKED / NEED_DECISION）。",
             f"(A fresh session restarted from a handoff summary, not the original conversation; its full text is at "
-            f"`{hook_cmd()} log {name}`.)\n\n{fresh_text}\n\nReport by the worker rules in your system prompt "
+            f"`{hook_cmd()} log {name}`.)\n\n{fresh_text}{new}\n\nReport by the worker rules in your system prompt "
             "(DONE / FAILED / BLOCKED / NEED_DECISION).")
-        instruction = ""
     else:
         initial = tr(WAKE_PROMPT, WAKE_PROMPT_EN) + (f"\n{intro}\n\n{instruction}\n" if instruction else
                                                      "\n" + tr(WAKE_REPORT, WAKE_REPORT_EN))
@@ -5311,6 +5323,7 @@ def print_workers(focus, workers):
     usage = worker_usage(workers)
     moneys = worker_moneys(workers)
     wrapping = to_wrap_up(workers)
+    wrong = []
     for name, w in workers.items():
         status = w["status"]
         if status in LABELS:
@@ -5329,10 +5342,23 @@ def print_workers(focus, workers):
                    or w.get("task") or tr("（无摘要）", "(no summary)")).replace("\n", " ")
         if w.get("delegated_by"):
             summary = tr(f"[为 {w['delegated_by']}] ", f"[for {w['delegated_by']}] ") + summary
-        rows.append(("*" if name == focus else "", name, w["model"].replace("claude-", ""),
+        model = w["model"].replace("claude-", "")
+        agent = agent_of(w)
+        shown = agent.running_model(w) if w.get("window") in alive else None
+        if shown and agent.model_matches(w["model"], shown):
+            model = shown  # what it really runs, as its window says (Cursor: the context size too)
+        elif shown:
+            model = f"⚠ {shown}"
+            wrong.append(tr(f"⚠ {name} 要的是 {w['model']}，窗口底栏显示实际在跑 {shown}。"
+                            f"`claudesec model {name} <模型>` 换过去。",
+                            f"⚠ {name} was asked to run {w['model']}; its window shows {shown}. "
+                            f"`claudesec model {name} <model>` switches it."))
+        rows.append(("*" if name == focus else "", name, model,
                      status, age, usage_word(usage[name]), moneys[name],
                      summary[:48], tr("← 是", "← yes") if w["status"] in WAITING else ""))
     print_rows(rows)
+    for line in wrong:
+        print(line)
 
 
 def cmd_log(args):

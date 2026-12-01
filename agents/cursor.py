@@ -32,8 +32,11 @@ class Cursor(Agent):
                      f"(cursor_max_running in config.json) is {limit}. Wait for one to finish, or do it with a "
                      f"subagent or yourself.")
 
-    def preflight(self):
+    def preflight(self, model=None):
         check_cursor_http1()
+        problem = cursor_model_problem(model) if model else None
+        if problem:
+            sys.exit(problem)
 
     def status_note(self):
         return (tr(f" · 在跑 {len(cursor_busy())}/{cursor_limit()}", f" · at work {len(cursor_busy())}/{cursor_limit()}")
@@ -59,6 +62,12 @@ class Cursor(Agent):
             if i >= self.up_after and self.up.search(screen):
                 return "ok", screen
         return "agent did not come up within 20s", screen
+
+    def running_model(self, w):
+        return cursor_running_model(w.get("window"))
+
+    def model_matches(self, model, shown):
+        return cursor_model_matches(model, shown)
 
     def interrupt(self, name, w):
         (worker_dir(name) / "interrupted").write_text(now())  # its stop hook then sees status "error"
@@ -216,6 +225,140 @@ def hook_cursor_launch(name):
                 if w is not None:
                     w.update(model=CURSOR_FALLBACK_MODEL, last_summary=note)
             append_log(name, "model-fallback", note)
+            raise_alert(tr(f"[模型兜底] {name}：{model} 被 Cursor 拒了两次，现在跑的是 {CURSOR_FALLBACK_MODEL}，"
+                           f"不是要的模型。确认模型 ID 后 `claudesec model {name} <模型>` 换回去。",
+                           f"[model fallback] {name}: Cursor refused {model} twice; it now runs "
+                           f"{CURSOR_FALLBACK_MODEL}, not the model asked for. Check the model ID, then "
+                           f"`claudesec model {name} <model>` switches it back."))
             rc = run(CURSOR_FALLBACK_MODEL)
     os.environ["CLAUDESEC_RC"] = str(rc)
     hook_agent_exit(name)
+
+
+# ---------- the model a Cursor worker runs: checked before it starts, read off its window after ----------
+# Cursor's agent refuses a model string it doesn't know ("Cannot use this model"), and cursor-launch
+# then falls back to CURSOR_FALLBACK_MODEL: config "gemini-4-neon[context=1m,effort=high]" ran two
+# workers on GPT-5.6 Sol for a day, the user asking for Gemini (2026-12-01). A parameterized string
+# must name every parameter, in the CLI's order ([context=1m,reasoning_effort=high]; [context=1m]
+# alone or the two swapped are refused), and `agent --list-models` lists only plain IDs, so a
+# string not listed is tried: `agent -p` names the model it resolved in its first line.
+
+CURSOR_MODELS_TTL = 3600         # seconds `agent --list-models` is trusted for
+CURSOR_PROBE_TTL = 86400         # seconds a string the agent took is trusted for
+CURSOR_EFFORT_WORDS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "fast", "thinking"}
+
+
+def cursor_models():
+    """{id: display name} from `agent --list-models`, kept an hour in cursor-models.json;
+    {} when it can't be read (then nothing is refused for it)."""
+    path = HOME / "cursor-models.json"
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        data = json.loads(path.read_text())
+        if time.time() - data["at"] < CURSOR_MODELS_TTL and data["models"]:
+            return data["models"]
+    try:
+        out = subprocess.run(["agent", "--list-models"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    models = {m[1]: " ".join(m[2].split()) for m in re.finditer(r"^(\S+) - (.+)$", out, re.M)}
+    if models:
+        with contextlib.suppress(OSError):
+            path.write_text(json.dumps({"at": time.time(), "models": models}))
+    return models
+
+
+def cursor_probes():
+    path = HOME / "cursor-model-probes.json"
+    with contextlib.suppress(OSError, ValueError):
+        return {m: p for m, p in json.loads(path.read_text()).items() if time.time() - p["at"] < CURSOR_PROBE_TTL}
+    return {}
+
+
+def cursor_probe(model, wait=45):
+    """What Cursor's agent makes of model: ("ok", the display name it resolved), ("refused", its
+    words) or ("unknown", why). Its first line says, before any model turn; it is stopped there.
+    No CLAUDESEC_WORKER: the agent's hooks leave it alone."""
+    d = HOME / "tmp" / "cursor-probe"
+    d.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDESEC_WORKER"}
+    try:
+        p = subprocess.Popen(["agent", "-p", "--trust", "--mode", "ask", "--output-format", "stream-json",
+                              "--model", model, "reply with just: ok"], cwd=d, env=env, text=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    except OSError as e:
+        return "unknown", str(e)
+    try:
+        line = p.stdout.readline() if select.select([p.stdout], [], [], wait)[0] else ""
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+    with contextlib.suppress(ValueError):
+        shown = json.loads(line).get("model")
+        if shown:
+            return "ok", " ".join(str(shown).split())
+    if "Cannot use this model" in line:
+        return "refused", line.split(". Available models", 1)[0].strip()
+    return "unknown", line.strip()[:200] or f"no answer within {wait}s"
+
+
+def cursor_model_problem(model, retry_after=3):
+    """None when Cursor's agent runs model as asked (or it can't be told here); else why not, with
+    the closest IDs it takes. Refused once, a string is tried again: the agent now and then refuses
+    one it takes a minute later (hook_cursor_launch)."""
+    models = cursor_models()
+    if not models or model in models or model in cursor_probes():
+        return None
+    verdict, said = cursor_probe(model)
+    if verdict == "refused":
+        time.sleep(retry_after)
+        verdict, said = cursor_probe(model)
+    if verdict == "ok":
+        probes = cursor_probes()
+        probes[model] = {"display": said, "at": time.time()}
+        with contextlib.suppress(OSError):
+            (HOME / "cursor-model-probes.json").write_text(json.dumps(probes))
+        return None
+    if verdict == "unknown":
+        print(f"WARNING: couldn't check Cursor model {model!r} ({said}); started anyway.", flush=True)
+        return None
+    import difflib
+    base = model.split("[", 1)[0]
+    near = difflib.get_close_matches(base, list(models), n=4, cutoff=0.5)
+    family = [m for m in cursor_probes() if m.split("[", 1)[0] == base]
+    hint = (f" A parameterized model names every parameter, in the CLI's order; one known to work: "
+            f"{family[0]}." if "[" in model and family else
+            " A parameterized model names every parameter, in the CLI's order "
+            "(e.g. gemini-4-neon[context=1m,reasoning_effort=high]); a missing or misspelled one is refused."
+            if "[" in model else "")
+    return (f"Cursor model {model!r} is not one Cursor's agent takes: {said}. Started on it, the worker "
+            f"would run {CURSOR_FALLBACK_MODEL} instead. Closest IDs: {', '.join(near) or '(none)'} "
+            f"(all: `agent --list-models`).{hint}")
+
+
+def cursor_running_model(window):
+    """The model a Cursor worker's window shows in its bottom bar ("Gemini 4 Neon 1M High · MAX ·
+    57.9%"), or None: the first line under its prompt line with a " · " in it."""
+    if not window:
+        return None
+    lines = pane_text(window, suggestion="drop").splitlines()
+    marks = [i for i, l in enumerate(lines) if re.match(r"\s*→ ", l)]
+    for line in lines[marks[-1] + 1:] if marks else []:
+        if " · " in line:
+            return " ".join(line.split(" · ", 1)[0].split()) or None
+    return None
+
+
+def cursor_model_matches(model, shown):
+    """Whether shown (the window's bottom bar) is the model asked for: the display name the agent
+    gave for it (--list-models, or the probe), the context size aside; failing that, the model
+    family (gemini-4-neon: Gemini 4 Neon) in order."""
+    def words(s):
+        return [w for w in s.lower().split() if not re.fullmatch(r"\d+[km]", w)]
+    want = cursor_models().get(model) or (cursor_probes().get(model) or {}).get("display")
+    if want:
+        return words(want) == words(shown)
+    need = [w for w in model.split("[", 1)[0].lower().split("-") if w not in CURSOR_EFFORT_WORDS]
+    it = iter(p for w in words(shown) for p in w.split("-"))
+    return all(any(w == g for g in it) for w in need)

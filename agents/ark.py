@@ -33,7 +33,7 @@ class Ark(ClaudeCode):
         assign = [] if model in (None, "", "default") else ["ARK_MODEL=" + model]
         return ["env", *assign, "claude-ark-deepseek"]
 
-    def preflight(self):
+    def preflight(self, model=None):
         """Refuse before a window opens when the wrapper has no key to send."""
         if os.environ.get("ARK_API_KEY"):
             return

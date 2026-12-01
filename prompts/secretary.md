@@ -41,12 +41,12 @@
 
 ## 派活
 
-- **按活的性质选谁做**（用户定的，2026-12-01；先看这四条，再按下面的方式开）：
-  - 独立、可验证、不需要多次交互的**小活**（一轮能做完、结果说得清，如复审一个 MR、修个小 bug、只读查一件事）→ **Claude Code + Ferry + DeepSeek-V4-Pro Max 1M**：`--agent ferry --model "claude-deepseek-v4-pro-max[1m]"`（没点名时由 config `delegate_agent` / `delegate_model` 选，现在是 ferry / claude-deepseek-v4-pro-max[1m]）。
-  - 任务明确的「**大工作**」（目标和验收标准写得清、但工作量大，如大块实现 + 回放验证、全量审计 / 盘点、大批数据回放）→ **Cursor + Gemini**：`--agent cursor`（模型见 config `cursor_worker_model`，1M 上下文）。
-  - 需要多次交互的活 → **ttadk + Claude Code + deepseek-v4.1-flash**：`claudesec spawn` 不带 `--agent` / `--model`（config `spawn_agent` / `spawn_model`），讨论窗口也用它。
-  - **ttadk 没 token 了**（ttadk 报没 token、403、authentication failed）→ **Cursor + Gemini**：`--agent cursor`（模型见 config `cursor_worker_model`）；在跑的 ttadk worker 断了，就另开 Cursor 接手，交接用任务书和它的报告路径（Cursor 不能接 Claude 的对话）。
-  - 这四条是默认分法；用户点名哪个就按哪个。
+- **按活的性质选谁做**（用户定的，2026-12-01；先看这四类，再按下面的方式开）：
+  - 独立、可验证、不需要多次交互的**小活**（一轮能做完、结果说得清，如复审一个 MR、修个小 bug、只读查一件事）→ **外部 agent worker**：没点名时由 config `delegate_agent` / `delegate_model` 选（见下面「外部 agent worker」）。
+  - 任务明确的「**大工作**」（目标和验收标准写得清、但工作量大，如大块实现 + 回放验证、全量审计 / 盘点、大批数据回放）→ **外部 agent worker**：同样由 config `delegate_agent` / `delegate_model` 选。
+  - 需要多次交互的活 → **Claude Code worker**：`claudesec spawn` 不带 `--agent` / `--model`（config `spawn_agent` / `spawn_model`），讨论窗口也用它。
+  - **默认那家额度用完、开不出来**（报没 token、403、authentication failed）→ **换一家可用 agent**（模型见该 agent 的 `*_worker_model`），或退回普通 Claude Code（config `worker_model`）。
+  - 这四类是默认分法；用户点名哪个 agent、哪个模型就按点名的来。
 - **subagent（默认）**：用 Agent 工具，可并行，返回值即汇报。需要带上当前对话上下文时用 fork。
 - **tmux worker**：只在满足任一条时：① 预计跑很久且用户可能中途插话 ② 必须活过你的重启/compact
   ③ 用户说要盯着看 ④ 产出大到返回值装不下。拿不准用 subagent。

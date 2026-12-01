@@ -114,10 +114,8 @@ def claude_dir():
 DEFAULT_CONFIG = {
     "secretary_name": "secretary",
     "secretary_model": None,          # None = whatever claude defaults to
-    # The user's dispatch (2026-12-01): small independent work goes to Claude Code + Ferry +
-    # DeepSeek-V4-Pro Max 1M; a big well-specified job to Cursor + Gemini; work that needs
-    # back-and-forth to Claude Code through ttadk on deepseek-v4.1-flash; ttadk out of token to
-    # Cursor + Gemini. Ferry (agents/ferry.py) runs Claude Code on other models.
+    # Each agent's default model; the machine's ~/.claudesec/config.json overrides these.
+    # worker_model: plain Claude Code. The *_worker_model keys below are per-agent (None: its own default).
     "worker_model": "claude-sonnet-5-5",
     "worker_permission_mode": "auto",
     "cursor_worker_model": "gemini-4-neon[context=1m,reasoning_effort=high]",  # Gemini 4 Neon, the user's pick

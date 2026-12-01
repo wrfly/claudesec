@@ -90,7 +90,8 @@ class ModelPinned(unittest.TestCase):
         self.assertEqual(self.reg()["workers"]["modrules"]["model"], "claude-fable-5-1")
 
     def test_default_model_still_swapped(self):
-        (self.home / "config.json").write_text(json.dumps({"worker_model": "claude-fable-5-1"}))
+        (self.home / "config.json").write_text(json.dumps({
+            "spawn_agent": None, "worker_model": "claude-fable-5-1"}))
         self.screen = ""
         self.spawn("plain", "--dir", self.tmp.name)
         self.assertIn("--model claude-opus-5-5", self.cmds[0])
@@ -100,6 +101,7 @@ class ModelPinned(unittest.TestCase):
         # The secretary opens an external agent worker with --agent; with delegate_agent "claude"
         # that is a Claude Code worker on delegate_model, not a plain one on worker_model.
         (self.home / "config.json").write_text(json.dumps({
+            "spawn_agent": None, "worker_model": "claude-opus-5-5",
             "delegate_agent": "claude", "delegate_model": "gpt-5.6-sol"}))
         self.screen = ""
         self.spawn("ext", "--dir", self.tmp.name, "--agent", "claude")
@@ -111,7 +113,8 @@ class ModelPinned(unittest.TestCase):
         self.assertNotIn("model_pinned", self.reg()["workers"]["ext"])
 
     def test_agent_not_in_delegate_agent_keeps_worker_model(self):
-        (self.home / "config.json").write_text(json.dumps({"delegate_model": "gpt-5.6-sol"}))
+        (self.home / "config.json").write_text(json.dumps({
+            "delegate_model": "gpt-5.6-sol", "worker_model": "claude-opus-5-5"}))
         self.screen = ""
         self.spawn("c", "--dir", self.tmp.name, "--agent", "claude")
         self.assertEqual(self.reg()["workers"]["c"]["model"], "claude-opus-5-5")

@@ -8,7 +8,7 @@ Commands (the secretary calls these; you mostly only run `claudesec`):
   claudesec spawn NAME [--dir DIR] [--model M] [--discuss] [--agent A] [--for WORKER] [--budget USD] < task.txt
                                     (no --dir: ~/.claudesec/work/NAME, made if missing;
                                     --discuss: a discussion window the user is switched into;
-                                    --agent: claude (default) or one of agents/*.py: cursor, codex, ttadk;
+                                    --agent: claude (default) or one of agents/*.py: cursor, codex, ttadk, ark, ferry;
                                     --for: the worker that delegated it, named in its reports)
   claudesec report NAME < report.txt     an external agent's worker's report to the secretary
   claudesec remind WHEN TARGET TEXT [--every 1d]   a scheduled task (定时任务): wakes the secretary at WHEN
@@ -33,7 +33,8 @@ Commands (the secretary calls these; you mostly only run `claudesec`):
   claudesec review [--print]             spawn today's review worker: tidy the secretary's memory, propose prompt diffs
   claudesec send NAME < message.txt      the secretary's message to an external agent's worker
   claudesec model NAME MODEL [--force]   switch a worker's model: restart it on MODEL, conversation kept;
-                                    MODEL `ark` moves a Claude Code worker to ark_worker_model
+                                    MODEL `ark` / `ferry` move a Claude Code worker to ark_worker_model /
+                                    ferry_worker_model
   claudesec delegate ME --name N [--dir D] [--agent A] [--ack WHY] < task.txt   a worker hands a small job
                                     to an external agent (config delegate_agent: the first available)
   claudesec wait N                       the delegator waits for N's final report (background Bash)
@@ -113,25 +114,27 @@ def claude_dir():
 DEFAULT_CONFIG = {
     "secretary_name": "secretary",
     "secretary_model": None,          # None = whatever claude defaults to
-    "worker_model": "claude-opus-5-5",
+    # The user's dispatch (2026-12-01): independent work goes to Cursor + Gemini; work that needs
+    # back-and-forth goes to Claude Code through ttadk on deepseek-v4.1-flash; when ttadk has no
+    # token left, plain Claude Code on sonnet-5-5. Ferry (agents/ferry.py) is one more door to
+    # Claude Code on other models: --agent ferry, or a --model only Ferry serves.
+    "worker_model": "claude-sonnet-5-5",
     "worker_permission_mode": "auto",
-    # GPT-5.6 Sol 1M High, the user's pick. Not "gpt-5.6-sol-high": --list-models labels that slug
-    # 1M High, but it runs with a 272K context. Only the full variant string, parameters in this
-    # order, gets 1M.
-    "cursor_worker_model": "gpt-5.6-sol[context=1m,reasoning=high,fast=false]",
+    "cursor_worker_model": "gemini-4-neon[context=1m,reasoning_effort=high]",  # Gemini 4 Neon, the user's pick
     "codex_worker_model": None,       # None: codex's own default
-    "ttadk_worker_model": "gpt-6.1-sol",  # `ttadk models` lists what it has; gpt-* runs Codex, the rest Claude Code
+    "ttadk_worker_model": "deepseek-v4.1-flash",  # `ttadk models` lists what it has; gpt-* runs Codex, the rest Claude Code
+    "ferry_worker_model": "claude-deepseek-v4-1-flash",  # `ferry models` lists the claude-* IDs
     "ark_worker_model": None,         # an ARK endpoint ID (ep-...); ARK refuses plain model IDs here
     # Codex workers' permissions (plain or through ttadk), before their other arguments. The user's
     # pick (2026-10-30): full access, never asking, as their Cursor's approvalMode "unrestricted".
     "codex_args": ["--dangerously-bypass-approvals-and-sandbox"],
     # What `claudesec delegate` starts unless told --agent / --model: the first of these available here.
-    "delegate_agent": ["ttadk", "codex", "cursor"],
+    "delegate_agent": ["cursor", "ttadk", "codex"],
     "delegate_model": None,           # None: the picked agent's default model
     # What `spawn` starts without --agent: None = Claude Code on worker_model. A --model of Claude's
     # (the gateway's, or ending in [1m]) still runs plain Claude Code. spawn_model None: the agent's default
-    "spawn_agent": None,
-    "spawn_model": None,
+    "spawn_agent": "ttadk",
+    "spawn_model": "deepseek-v4.1-flash",
     # What `claudesec review` starts: None = as spawn without --agent (above)
     "review_agent": None,
     "review_model": None,
@@ -140,6 +143,7 @@ DEFAULT_CONFIG = {
     "cursor": "auto",
     "codex": "auto",
     "ttadk": "auto",
+    "ferry": "auto",
     # Runaway alerts for workers without a budget of their own: spent more than this share of the
     # budget window's cap, or more than runaway_usd since a report runaway_quiet_minutes ago.
     "runaway_pool_share": 0.3,
@@ -2539,11 +2543,17 @@ def stdin_text(wait=1.0):
 
 
 def spawn_default_agent(cfg, model=None):
-    """The agent `spawn` starts when not told --agent: config spawn_agent, unless the model asked
-    for is Claude's (the user, 2026-11-11: dispatch only on ttadk claude + deepseek-v4.1-flash; a
-    `--model claude-opus-5-5` is still Claude Code). None: Claude Code."""
+    """The agent `spawn` starts when not told --agent: a Ferry model only Ferry serves; otherwise
+    config spawn_agent, unless the model asked for is Claude's (the user, 2026-11-11: dispatch only
+    on ttadk claude + deepseek-v4.1-flash; a `--model claude-opus-5-5` is still Claude Code). An
+    agent that isn't usable here falls back to Claude Code on worker_model (the user, 2026-12-01:
+    with ttadk out, plain Claude Code on sonnet-5-5). None: Claude Code."""
+    if model and ferry_model(model) and "ferry" in AGENTS:
+        return "ferry"
     agent = cfg.get("spawn_agent")
     if not agent or agent == "claude" or (model and not ttadk_model(model)):
+        return None
+    if agent in AGENTS and not AGENTS[agent].available()[0]:
         return None
     return agent
 
@@ -2603,6 +2613,9 @@ def cmd_spawn(args):
     if agent.name == "claude" and ttadk_model(model):
         sys.exit(f"--model {model}: not a Claude model, which Claude Code runs through ttadk: "
                  f"`spawn --agent ttadk --model {model}`")
+    if agent.name == "claude" and ferry_model(model):
+        sys.exit(f"--model {model}: a Ferry model, which only Ferry serves: "
+                 f"`spawn --agent ferry --model {model}`")
     agent = agent.runtime(model)
     budget_usd = getattr(args, "budget", None)
     if budget_usd is not None and (agent.external or budget_usd <= 0):
@@ -2749,6 +2762,19 @@ def claude_model(model):
     """A Claude model: has Claude Code's native SendMessage tool. Non-Claude models on the gateway
     run through a relay without SendMessage, so they report with `claudesec report`."""
     return bool(CLAUDE_MODEL.match(model or "claude"))
+
+
+# Claude's own model names. Ferry's Claude Code IDs also start with claude- (claude-gpt-6-2-sol,
+# claude-deepseek-v4-1-flash…), so this is what tells the two apart.
+NATIVE_CLAUDE_MODEL = re.compile(
+    r"claude-(opus|sonnet|haiku|fable)\b|^(opus|sonnet|haiku|fable|default|best|opusplan)\b")
+
+
+def ferry_model(model):
+    """A model only Ferry serves (agents/ferry.py): a claude-* ID that isn't one of Claude's own
+    (claude-gpt-6-2-sol, claude-deepseek-v4-1-flash, claude-glm-5-4…; `ferry models` lists them).
+    Ferry may also serve a model with a Claude name; `--model ferry` asks for the ferry there."""
+    return bool(model) and model.startswith("claude-") and not NATIVE_CLAUDE_MODEL.match(model)
 
 
 def ttadk_model(model):
@@ -3066,18 +3092,22 @@ def agent_of(w):
 
 def agent_for_model(w, model):
     """The adapter worker w's conversation runs on, moved to model. A Claude Code conversation runs
-    on plain Claude Code, through `ttadk claude`, or through the ARK wrapper, whichever the model
+    on plain Claude Code, through `ttadk claude`, the ARK wrapper, or Ferry, whichever the model
     needs (all read the same transcripts), so a switch between them changes the adapter too
     (2026-11-12: `claudesec model release claude-opus-5-5` from deepseek kept ttadk, which refused the
     model, E_INVALID_MODEL). A Codex or Cursor conversation stays with its agent."""
     agent = agent_of(w)
-    if not model or agent.name not in ("claude", "ttadk", "ark"):
+    if not model or agent.name not in ("claude", "ttadk", "ark", "ferry"):
         return agent
     if agent.runtime_name == "codex":
         if claude_model(model):
             sys.exit(f"--model {model}: this worker's conversation is Codex's (through ttadk); Claude Code "
                      "can't resume it. Spawn a new worker for that model.")
         return agent
+    if ferry_model(model):
+        if "ferry" not in AGENTS:
+            sys.exit(f"--model {model}: a Ferry model, which only bin/claude-ferry serves, and it isn't here")
+        return AGENTS["ferry"]
     if not ttadk_model(model):
         return AGENTS["claude"]
     if "ttadk" not in AGENTS:
@@ -3086,8 +3116,19 @@ def agent_for_model(w, model):
 
 
 def model_destination(w, model):
-    """(adapter, recorded model) for a model switch. `ark` names the ARK adapter rather than an
-    endpoint, so operators can move an existing Claude Code worker without looking up its ep-* ID."""
+    """(adapter, recorded model) for a model switch. `ark` and `ferry` name those adapters rather
+    than a model, so operators can move an existing Claude Code worker onto them without looking
+    up an endpoint ID or knowing which ID a decided model runs under."""
+    if model == "ferry":
+        agent = agent_of(w)
+        if agent.external:
+            sys.exit(f"--model ferry: this worker's conversation belongs to {agent.label}, not Claude Code; "
+                     "Ferry can't resume it")
+        picked = config().get("ferry_worker_model")
+        if not picked:
+            sys.exit('--model ferry: set "ferry_worker_model" to a Ferry model ID (claude-...; `ferry models`) '
+                     "in config.json first")
+        return AGENTS["ferry"], picked
     if model != "ark":
         return agent_for_model(w, model), model
     agent = agent_of(w)

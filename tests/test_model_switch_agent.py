@@ -89,6 +89,26 @@ class ModelSwitch(unittest.TestCase):
         self.assertIn("--model claude-opus-5-5", self.cmds[-1])
         self.assertEqual((w["agent"], w.get("runtime")), ("claude", None))
 
+    def test_a_claude_conversation_moves_to_ferry_and_back(self):
+        self.worker(model="claude-opus-5-5", agent="claude")
+        w = self.wake(model="claude-gpt-6-2-sol")
+        self.assertTrue(self.cmds[-1].startswith("claude-ferry --model claude-gpt-6-2-sol "), self.cmds[-1])
+        self.assertIn("--resume sid", self.cmds[-1])
+        self.assertEqual((w["agent"], w.get("runtime"), w["model"]), ("ferry", None, "claude-gpt-6-2-sol"))
+        self.worker(**{**w, "status": "SHELVED"})
+        w = self.wake(model="claude-opus-5-5")
+        self.assertNotIn("claude-ferry", self.cmds[-1])
+        self.assertIn("--model claude-opus-5-5", self.cmds[-1])
+        self.assertEqual((w["agent"], w.get("runtime")), ("claude", None))
+
+    def test_model_ferry_uses_ferry_worker_model(self):
+        (self.home / "config.json").write_text(json.dumps(
+            {"language": "en", "ferry_worker_model": "claude-glm-5-4"}))
+        self.worker(model="claude-opus-5-5", agent="claude")
+        w = self.wake(model="ferry")
+        self.assertTrue(self.cmds[-1].startswith("claude-ferry --model claude-glm-5-4 "), self.cmds[-1])
+        self.assertEqual((w["agent"], w["model"]), ("ferry", "claude-glm-5-4"))
+
     def test_codex_conversation_cannot_move_to_ark(self):
         (self.home / "config.json").write_text(json.dumps(
             {"language": "en", "ark_worker_model": "ep-20260520120241-qtg9z"}))

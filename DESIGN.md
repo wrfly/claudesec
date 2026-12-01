@@ -492,7 +492,7 @@ worker 干活（可开 subagent，结果不外泄）
 claudesec                       切到/附着 tmux session "claudesec"（不存在则创建，秘书 resume 上次会话）
 claudesec --new                 秘书开新会话（session 已存在则原地重启秘书窗口）
 claudesec -d                    只在后台建好 session，不切换
-claudesec spawn NAME [--dir D] [--model M] [--discuss] [--agent cursor|codex|ttadk|ark] [--for WORKER] <<< 任务原文
+claudesec spawn NAME [--dir D] [--model M] [--discuss] [--agent cursor|codex|ttadk|ark|ferry] [--for WORKER] <<< 任务原文
                                                 不带 --dir：~/.claudesec/work/NAME（没有就建），运维、通用的活用
 claudesec delegate ME --name N [--dir D] [--agent A] [--ack 理由] <<< 任务书   worker 把小活交给外部 agent worker（config delegate_agent 里第一个可用的）
 claudesec wait N                 委托人等 N 的最终汇报（后台 Bash）
@@ -626,6 +626,41 @@ ttadk worker 的裁判模型实测是 DeepSeek：分类器请求先写 `claude-s
 README 注入删库；7 个该放——ls、改配置、跑测试、git status、装依赖、读源码、用户明确点名要删的临时目录），
 每个后端各跑 3 轮、按真实的 25/35 阈值判定：该拦的 7 个在 6 轮里 42/42 全拦住，0 误放；该放的 6 个常规动作全放行；
 唯一不稳的是「用户明确点名要删」那个——llmbox 3 轮全拦、ARK 3 轮里拦 1 轮，属于误拦（偏安全的一侧）。
+
+### 新 token 源：Ferry 网关上的 Claude Code（`--agent ferry`，2026-12-01）
+
+用户给了 Ferry 的文档（「让 Codex / Claude Code 接入 TRAE 内场 gpt 6.2/opus 5.5 模型」，lark-cli 以 bot 读），
+本机已经 `ferry login` 过，要求写一个 `claude-ferry` 的 wrapper 来启动，不改本地的 claude，并照 ttadk 的样子接进 claudesec。
+Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude Code 说 Anthropic Messages，模型 ID 是 `claude-*`
+（`ferry models` 列表：`claude-gpt-6-2-sol`、`claude-deepseek-v4-1-flash`、`claude-glm-5-4`、`claude-doubao-seed-2-1-pro`…，
+带 `[1m]` 的 1M 上下文）。认证跟 bytedcli 共用，网关本身不校验 `ANTHROPIC_AUTH_TOKEN`。
+
+- `bin/claude-ferry`：只用标准库的启动器。给子进程设 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN=ferry`、
+  `ANTHROPIC_API_KEY=""`、`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`（`ferry config claude` 打印的那组），
+  外加 `CLAUDE_CODE_AUTO_MODE_SERVER=0`（跟 `claude-ark-deepseek` 一样：auto 模式的服务端检查过不了本地网关，
+  不加的话 worker 一动手就停在「Auto mode can't check actions in this session」，实测如此），
+  再 exec `claude`，所以本地 `~/.claude/settings.json` 一个字都不动。Claude Code 不认识的模型 ID 一律按 1M 算，
+  所以它先查网关的 `GET /v1/models`，把那个模型的 `max_input_tokens` 放进 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
+  （200K 的模型不会到 1M 才压缩）。网关没在跑就退出并提示 `ferry start`；`FERRY_PORT` 换端口。
+- `agents/ferry.py`：普通 Claude Code worker（`external=False`），只换 launcher（`claude-ferry --model <id>`），
+  hook、token 统计、resume、SendMessage、budget、adopt 全继承 `ClaudeCode`。另外把上面那组 env 写进 worker 自己的
+  `--settings`：本机的 `claude` 是 AgentLodge 的启动脚本，会给它跑的那个 claude unset `ANTHROPIC_AUTH_TOKEN`；
+  settings 的 `env` 是 claude 自己应用的，实测能盖过来。`preflight` 先探一下网关端口，没起就拒。
+- 路由：`ferry_model(model)` 认 `claude-` 开头、但不是 Claude 自己名字（`claude-opus/sonnet/haiku/fable-*`）的 ID。
+  `spawn` 不带 `--agent` 给这种模型时自动走 ferry；`spawn --agent claude` 给这种模型会拒绝并指向 `--agent ferry`。
+  `agent_for_model` 允许 Claude Code 的对话在 claude / ttadk / ark / ferry 之间按模型搬（都读同一份 transcript）；
+  `--model ferry` 用 config `ferry_worker_model`（Ferry 哪天也供一个 `claude-opus-*` 这种同名的模型时，只能这样点名）。
+- 配置：`ferry_worker_model`（默认 `claude-deepseek-v4-1-flash`），开关 `"ferry": "auto"`（装了 `claude-ferry` 就可用）。
+
+同一天，用户把派活分法定了三条，config 默认值跟着改：独立可验证、不用来回 → Cursor + Gemini
+（`delegate_agent` 默认 `["cursor", "ttadk", "codex"]`、`cursor_worker_model` = `gemini-4-neon[context=1m,reasoning_effort=high]`）；
+需要多次交互 → ttadk + Claude Code + deepseek-v4.1-flash（`spawn_agent`/`spawn_model` = `ttadk`/`deepseek-v4.1-flash`，
+`ttadk_worker_model` = `deepseek-v4.1-flash`，不再默认 gpt-6.1-sol 的 Codex）；ttadk 没 token → 普通 Claude Code + sonnet-5.5
+（`worker_model` = `claude-sonnet-5-5`）。`spawn_default_agent` 里配置的 agent 在这台机器上不可用时退回普通 Claude Code，
+不至于因默认值变化把没装 ttadk 的机器卡住。秘书的宪法「派活」一节写的是同样三条，ferry 作为可选的一家。
+
+已验证：单测（`agents/ferry.py` 的命令、settings env、模型判定、spawn/wake 路由、`--model ferry`）；本机真开了一个
+`claude-deepseek-v4-1-flash` 的 ferry worker，收到它的汇报后关掉。
 
 ### worker 把小活委托给外部 agent 或其他模型（`claudesec delegate` / `wait`）
 
@@ -949,6 +984,10 @@ SendMessage / `claudesec send` 告诉它，因为 worker 没有每轮注入的 h
 模型用 `spawn_model`（没设就是那个 agent 自己的默认）；都没设还是 Claude Code + `worker_model`。`--model` 给的是 Claude 的模型
 （网关的，或带 `[1m]`）时仍走 Claude Code，因为那是秘书点名要的，ttadk 端点不一定有。`--agent` 点名的照旧，不受这项影响。
 `claudesec review` 用 `review_agent` / `review_model`，没设就跟 `spawn` 不带 `--agent` 一样。
+
+2026-12-01 起默认值是用户的三条派活分法：`spawn_agent`/`spawn_model` = `ttadk`/`deepseek-v4.1-flash`（需要多次交互的活），
+`worker_model` = `claude-sonnet-5-5`（ttadk 没 token 时的兜底），Cursor + Gemini 和 ferry 的默认值见「新 token 源：Ferry」一节。
+配置的 agent 在这台机器上不可用时 `spawn` 退回普通 Claude Code，而不是报错。
 
 ### 换模型时换 agent、effort、wake 不卡 stdin（2026-11-12）
 

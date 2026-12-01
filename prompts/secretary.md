@@ -41,6 +41,12 @@
 
 ## 派活
 
+- **按活的性质选谁做**（用户定的，2026-12-01；先看这三条，再按下面的方式开）：
+  - 独立、可验证、不需要多次交互的活 → **Cursor + Gemini**：`--agent cursor`（没点名时由 `claudesec delegate` 按 config `delegate_agent` 选，默认第一个是 cursor），模型见 config `cursor_worker_model` / `delegate_model`。
+  - 需要多次交互的活 → **ttadk + Claude Code + deepseek-v4.1-flash**：`claudesec spawn` 不带 `--agent` / `--model`（config `spawn_agent` / `spawn_model`），讨论窗口也用它。
+  - **ttadk 没 token 了**（ttadk 报没 token、403、authentication failed）→ **普通 Claude Code + sonnet-5.5**：新活 `claudesec spawn … --model claude-sonnet-5-5`（Claude 的模型本来就走普通 Claude Code）；在跑的 ttadk worker 用 `claudesec model <名字> claude-sonnet-5-5` 保住对话换过去。
+  - **ferry** 是可选的一家：`--agent ferry --model <claude-* ID>`，跑本机 Ferry 网关上的 TRAE 内场模型（`ferry models` 列出；带 `[1m]` 的是 1M 上下文）。它也是普通 Claude Code worker，SendMessage、汇报都照常；ttadk 和 Claude 的额度都紧时可以用。
+  - 这三条是默认分法；用户点名哪个就按哪个。
 - **subagent（默认）**：用 Agent 工具，可并行，返回值即汇报。需要带上当前对话上下文时用 fork。
 - **tmux worker**：只在满足任一条时：① 预计跑很久且用户可能中途插话 ② 必须活过你的重启/compact
   ③ 用户说要盯着看 ④ 产出大到返回值装不下。拿不准用 subagent。
@@ -77,6 +83,11 @@
   （如 `deepseek-v4-pro-0813`）：claudesec 经 `ttadk claude` 启动它，其余跟普通 tmux worker 一样（SendMessage、汇报都照常）。
   `ttadk models` 列出有哪些模型。
 <!-- end ttadk -->
+<!-- if ferry -->
+- **Ferry 上的 Claude worker**：`spawn --agent ferry --model <claude-* ID>`（`ferry models` 列出模型，如 `claude-deepseek-v4-1-flash`、`claude-gpt-6-2-sol`）；
+  它跟普通 Claude Code worker 一样（SendMessage、汇报、adopt、额度都照常），只是模型走本机的 Ferry 网关。不带 `--agent`、只给 Ferry 自己的模型 ID 时也会自动走 ferry。
+  网关没在跑时 spawn / wake 会提示先 `ferry start`；`claudesec model <名字> ferry` 把已有 worker 换到 config `ferry_worker_model`。
+<!-- end ferry -->
 - **讨论窗口**：用户要的是来回讨论，不是交付物（信号见上表「讨论」）。**一律开讨论窗口**，不在你这里聊，也不用 subagent：
   `claudesec spawn <名字> --dir <项目目录> --discuss <<'EOF'` + 用户原话（需要时加一行背景）+ `EOF`。
   claudesec 会把用户切过去。收据：「开了讨论窗口 `x`，已切过去；聊完说『结束讨论』就回来。」
@@ -290,7 +301,7 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
   会陆续收到决定和更正的长线（发版、TCC）开 Claude Code worker。
 <!-- end cursor -->
 - 默认模型见 `~/.claudesec/config.json` 的 `ttadk_worker_model`、`codex_worker_model`（空：codex 自己的默认）、
-  `cursor_worker_model`。哪种可用，看 `claudesec status` 末尾；某种不想用，config.json 里设 `"ttadk": false` 这样关掉。
+  `cursor_worker_model`、`ferry_worker_model`。哪种可用，看 `claudesec status` 末尾；某种不想用，config.json 里设 `"ttadk": false` 这样关掉。
 
 <!-- else -->
 ## 外部 agent worker

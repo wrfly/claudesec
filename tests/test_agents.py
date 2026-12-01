@@ -128,6 +128,27 @@ class Agents(unittest.TestCase):
         with self.assertRaises(SystemExit):
             ark.runtime("default")
 
+    def test_ferry_runs_claude_through_the_wrapper(self):
+        cfg = self.cs.config()
+        d = self.root / "d"
+        d.mkdir()
+        ferry = self.cs.AGENTS["ferry"]
+        self.assertFalse(ferry.external)  # an ordinary Claude Code worker, hooks and all
+        cmd = ferry.command("w", "claude-deepseek-v4-1-flash", d, cfg)
+        self.assertTrue(cmd.startswith("claude-ferry --model claude-deepseek-v4-1-flash -n w "), cmd)
+        self.assertIn(str(d / "settings.json"), cmd)
+        self.assertIn(str(d / "initial.md"), cmd)  # the first message names it, not its text
+        # The endpoint also goes into the worker's settings, so claude's own settings env has it
+        # even when the user's launcher unsets ANTHROPIC_AUTH_TOKEN for the claude it runs.
+        conf = json.loads((d / "settings.json").read_text())
+        self.assertTrue(conf["env"]["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
+        self.assertEqual(conf["env"]["ANTHROPIC_AUTH_TOKEN"], "ferry")
+        self.assertEqual(conf["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"], "1")
+        self.assertEqual(conf["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"], "0")  # auto mode's review can't cross a gateway
+        # "default" (no model picked anywhere): the gateway's FERRY_DEFAULT_MODEL answers.
+        self.assertTrue(ferry.command("w", "default", d, cfg).startswith("claude-ferry -n w "))
+        self.assertIs(ferry.runtime("claude-gpt-6-2-sol"), ferry)
+
     def test_ttadk_picks_the_runtime_by_model(self):
         ttadk = self.cs.AGENTS["ttadk"]
         self.assertEqual(ttadk.runtime("gpt-6.1-sol").runtime_name, "codex")
@@ -159,11 +180,33 @@ class Agents(unittest.TestCase):
         self.assertEqual((old_codex.name, old_codex.runtime_name), ("ttadk", "codex"))
         self.assertEqual(of({"agent": "codex", "runtime": None, "model": None}).runtime_name, "codex")
         self.assertIs(of({"agent": "cursor"}), self.cs.AGENTS["cursor"])
+        self.assertIs(of({"agent": "ferry", "model": "claude-gpt-6-2-sol"}), self.cs.AGENTS["ferry"])
         self.assertEqual(self.cs.agent_fields({"agent": "codex", "model": "gpt-6.1-sol"}),
                          {"agent": "ttadk", "runtime": "codex"})
         self.assertEqual(self.cs.agent_fields({"model": "claude-opus-5-5"}), {})
         self.assertTrue(self.cs.external_record({"tags": ["delegated", "cursor"]}))
         self.assertFalse(self.cs.external_record({"agent": "ttadk", "runtime": "claude"}))
+
+    def test_ferry_models_are_the_claude_prefixed_non_claude_ones(self):
+        for m in ("claude-gpt-6-2-sol", "claude-gpt-6-2-sol-max[1m]", "claude-deepseek-v4-1-flash",
+                  "claude-deepseek-v4-1-flash-max[1m]", "claude-glm-5-4", "claude-doubao-seed-2-1-pro"):
+            self.assertTrue(self.cs.ferry_model(m), m)
+        for m in ("claude-opus-5-5", "claude-opus-5-5[1m]", "claude-sonnet-5-5", "claude-fable-5-2",
+                  "deepseek-v4.1-flash", "gpt-6.1-sol", "opus", "default", None, ""):
+            self.assertFalse(self.cs.ferry_model(m), m)
+        # a Claude Code conversation moves to the agent its new model needs
+        claude = {"agent": "claude", "model": "claude-opus-5-5"}
+        self.assertIs(self.cs.agent_for_model(claude, "claude-gpt-6-2-sol"), self.cs.AGENTS["ferry"])
+        self.assertIs(self.cs.agent_for_model({"agent": "ferry", "model": "claude-gpt-6-2-sol"},
+                                              "claude-opus-5-5"), self.cs.AGENTS["claude"])
+        self.assertEqual(self.cs.agent_for_model(claude, "deepseek-v4-pro-0813").runtime_name, "claude")
+        ferry = self.cs.AGENTS["ferry"]
+        self.assertEqual(self.cs.model_destination(claude, "ferry"),
+                         (ferry, self.cs.config()["ferry_worker_model"]))
+        with self.assertRaises(SystemExit) as e:  # a Codex conversation can't move to Ferry
+            self.cs.agent_for_model({"agent": "ttadk", "runtime": "codex", "model": "gpt-6.1-sol"},
+                                    "claude-gpt-6-2-sol")
+        self.assertIn("Codex", str(e.exception.code))
 
     def test_spawn_refuses_claude_on_another_model(self):
         with self.assertRaises(SystemExit) as e:
@@ -171,6 +214,13 @@ class Agents(unittest.TestCase):
                 name="w", dir=str(self.root), model="deepseek-v4-pro-0813", discuss=False, agent="claude",
                 for_worker=None, budget=None, task="t"))
         self.assertIn("--agent ttadk", str(e.exception.code))
+
+    def test_spawn_refuses_claude_on_a_ferry_model(self):
+        with self.assertRaises(SystemExit) as e:
+            self.cs.cmd_spawn(self.cs.argparse.Namespace(
+                name="w", dir=str(self.root), model="claude-gpt-6-2-sol", discuss=False, agent="claude",
+                for_worker=None, budget=None, task="t"))
+        self.assertIn("--agent ferry", str(e.exception.code))
 
     def test_prompt_parts_by_agent(self):
         self.on(cursor=False, codex=False, ttadk=True)
@@ -188,7 +238,7 @@ class Agents(unittest.TestCase):
             self.assertNotIn("<!-- ", self.cs.render_prompt((self.cs.PROMPTS / prompt).read_text()), prompt)
 
     def test_delegate_agents_in_config_order(self):
-        self.assertEqual(self.cs.delegate_agents(), ["ttadk", "codex", "cursor"])
+        self.assertEqual(self.cs.delegate_agents(), ["cursor", "ttadk", "codex"])
         (self.home / "config.json").write_text(json.dumps({"delegate_agent": "cursor"}))
         self.assertEqual(self.cs.delegate_agents()[0], "cursor")
         (self.home / "config.json").write_text(json.dumps({"delegate_agent": "claude", "delegate_model": "gpt-5.6-sol"}))
@@ -281,10 +331,10 @@ class Agents(unittest.TestCase):
 
     def test_delegate_goes_to_the_first_available(self):
         self.on(ttadk=True, codex=True, cursor=True)
-        self.assertEqual(self.delegate(), ["ttadk"])
+        self.assertEqual(self.delegate(), ["cursor"])
         self.assertEqual(self.delegate("--agent", "cursor"), ["cursor"])
         self.assertEqual(self.delegate("--agent", "ttadk", "--model", "deepseek-v4-pro-0813"), ["ttadk"])  # Claude Code
-        self.on(ttadk=False)
+        self.on(cursor=False, ttadk=False)
         self.assertEqual(self.delegate(), ["codex"])
 
     def test_delegate_runs_claude_with_delegate_model(self):

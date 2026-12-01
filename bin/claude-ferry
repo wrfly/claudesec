@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""claude-ferry: run Claude Code on the local Ferry gateway (TRAE's internal models).
+
+Ferry runs on this machine and speaks Anthropic's Messages protocol, so claude needs no
+translation — only where to send its requests. This starts claude with that set in the
+environment of that one process, so the user's own ~/.claude/settings.json is left as it is.
+
+    claude-ferry                          # a session on the gateway's FERRY_DEFAULT_MODEL
+    claude-ferry --model claude-gpt-6-2-sol
+    claude-ferry -p "hello"               # everything after it goes to claude unchanged
+
+`ferry models` lists the models (`claude-…`, the column Claude Code reads) and `ferry start`
+starts the gateway. `FERRY_PORT` (default 8790) picks a gateway on another port.
+
+A model Claude Code doesn't know would otherwise be sized 1M (Claude Code says so); the
+gateway's `GET /v1/models` reports each model's real window, which goes to
+CLAUDE_CODE_MAX_CONTEXT_TOKENS for the session. Only the standard library is used.
+"""
+import json
+import os
+import shutil
+import sys
+import urllib.error
+import urllib.request
+
+DEFAULT_PORT = 8790
+
+
+def gateway(port):
+    return "http://127.0.0.1:%s" % port
+
+
+def model_arg(argv):
+    """The --model this launch names ("-m" is not Claude Code's), or ""."""
+    for i, arg in enumerate(argv):
+        if arg.startswith("--model="):
+            return arg[len("--model="):]
+        if arg == "--model" and i + 1 < len(argv):
+            return argv[i + 1]
+    return ""
+
+
+def context_tokens(base, model):
+    """The window the gateway reports for model, or None (gateway down, model not listed).
+    A model ending in [1m] is Claude Code's own syntax; the gateway lists it as is."""
+    try:
+        with urllib.request.urlopen(base + "/v1/models", timeout=2) as r:
+            data = json.load(r)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    for m in data.get("data") or []:
+        if m.get("id") == model:
+            try:
+                return int(m.get("max_input_tokens") or 0) or None
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def reachable(base):
+    try:
+        with urllib.request.urlopen(base + "/v1/models", timeout=2):
+            return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def child_env(base, model):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                        "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME", "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+                        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME", "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
+                        "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                        "CLAUDE_CODE_USE_FOUNDRY")}
+    env.update({
+        "ANTHROPIC_BASE_URL": base,
+        "ANTHROPIC_AUTH_TOKEN": "ferry",   # what Ferry's own `ferry config claude` sets; the gateway is local
+        "ANTHROPIC_API_KEY": "",
+        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",  # /model reads the gateway's list
+        # Auto mode's server-side review doesn't get through a local gateway: Claude Code shows
+        # "Auto mode can't check actions in this session" and stops. Its own classifier request,
+        # answered by the session's model, works (the same as claude-ark-deepseek and ttadk).
+        "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
+        "ANTHROPIC_CUSTOM_HEADERS": "X-Source: claude-ferry",
+    })
+    if model:
+        tokens = context_tokens(base, model)
+        if tokens:
+            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(tokens)
+    return env
+
+
+def main(argv):
+    base = gateway(os.environ.get("FERRY_PORT") or DEFAULT_PORT)
+    if not reachable(base):
+        sys.exit(f"claude-ferry: the Ferry gateway is not answering at {base}. Run `ferry start` "
+                 "(then this again). It needs no key of its own: Ferry shares its login with bytedcli.")
+    claude = os.environ.get("FERRY_CLAUDE_BIN") or "claude"
+    if not shutil.which(claude):
+        sys.exit(f"claude-ferry: no `{claude}` on PATH (FERRY_CLAUDE_BIN names one)")
+    try:
+        os.execvpe(claude, [claude, *argv], child_env(base, model_arg(argv)))  # the pane's process is claude
+    except OSError as e:
+        sys.exit(f"claude-ferry: cannot run {claude}: {e}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

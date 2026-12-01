@@ -30,6 +30,8 @@ class SpawnDefaultAgent(unittest.TestCase):
         for obj in [*self.cs.AGENTS.values(), *self.cs.TTADK_RUNTIMES.values()]:
             obj.require = obj.room = lambda *a, **k: None
             obj.preflight = lambda *a, **k: None
+        for obj in self.cs.AGENTS.values():  # available here, whatever is installed
+            obj.available = lambda: (True, "test")
         self.opened = []
 
         def tmux(*a, **k):
@@ -53,10 +55,24 @@ class SpawnDefaultAgent(unittest.TestCase):
                                               for_worker=None, budget=None, task="t"))
         return self.opened[0]
 
-    def test_unset_is_claude_code_on_worker_model(self):
-        self.config(worker_model="claude-opus-5-5")
+    def test_spawn_agent_none_is_claude_code_on_worker_model(self):
+        self.config(spawn_agent=None, worker_model="claude-opus-5-5")
         cmd = self.spawn()
         self.assertIn("--model claude-opus-5-5", cmd)
+        self.assertNotIn("ttadk", cmd)
+
+    def test_an_unusable_spawn_agent_falls_back_to_claude_code(self):
+        # The user, 2026-12-01: with ttadk out, plain Claude Code on sonnet-5-5.
+        self.config(spawn_agent="ttadk", spawn_model="deepseek-v4.1-flash", worker_model="claude-sonnet-5-5")
+        self.cs.AGENTS["ttadk"].available = lambda: (False, "no token")
+        cmd = self.spawn()
+        self.assertNotIn("ttadk", cmd)
+        self.assertIn("--model claude-sonnet-5-5", cmd)
+
+    def test_a_ferry_model_runs_on_ferry(self):
+        self.config(spawn_agent="ttadk", spawn_model="deepseek-v4.1-flash")
+        cmd = self.spawn(model="claude-deepseek-v4-1-flash")
+        self.assertTrue(cmd.startswith("claude-ferry --model claude-deepseek-v4-1-flash "), cmd)
         self.assertNotIn("ttadk", cmd)
 
     def test_set_runs_its_agent_and_model(self):

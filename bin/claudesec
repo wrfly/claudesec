@@ -111,6 +111,67 @@ def claude_dir():
         saved = None
     return Path(saved) if saved else Path.home() / ".claude"
 
+
+def claude_json():
+    """Claude Code's global config file, where it keeps which directories are trusted: in its
+    config dir when one is set, else ~/.claude.json (beside ~/.claude, not in it)."""
+    d = claude_dir()
+    return Path.home() / ".claude.json" if d == Path.home() / ".claude" else d / ".claude.json"
+
+
+def trust_dir(path):
+    """Mark path trusted in Claude Code's config, so a session started there doesn't stop on
+    "Is this a project you trust?" with nobody looking. Only the one key is set, under Claude
+    Code's own lock dir (<file>.lock) and by atomic rename, keeping the file's mode. Returns
+    True when the directory is trusted afterwards; on any trouble (no file, lock held, bad JSON)
+    False, and the dialog comes up as before."""
+    f = claude_json()
+    lock = f.with_name(f.name + ".lock")
+    for _ in range(30):
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            time.sleep(0.1)
+        except OSError:
+            return False
+    else:
+        return False
+    try:
+        data = json.loads(f.read_text())
+        entry = data.setdefault("projects", {}).setdefault(str(path), {})
+        if entry.get("hasTrustDialogAccepted") is True:
+            return True
+        entry["hasTrustDialogAccepted"] = True
+        tmp = f.with_name(f".{f.name}.claudesec-{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.chmod(tmp, stat.S_IMODE(f.stat().st_mode))
+        os.replace(tmp, f)
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            lock.rmdir()
+
+
+def delegator_owns(boss, w, project):
+    """Is project a directory of the delegating worker's own: its dir or under it, or its
+    /tmp/claude-<boss>/ or work/<boss>/. Only those are trusted for a delegation; anywhere
+    else (home, /, another project) keeps the dialog for the user."""
+    p = Path(project)
+    roots = [Path(w["dir"]).resolve()] if w.get("dir") else []
+    roots += [Path("/tmp") / f"claude-{boss}", (HOME / "work" / boss).resolve()]
+    return p != Path.home() and any(p == r or r in p.parents for r in roots)
+
+
+def pretrust_delegation(boss, w, project, agent):
+    """Before a delegation's Claude Code session starts in project: trust it, if it is the
+    delegator's own (12-01: prmerge2's and cfrouter's delegations sat on the trust dialog)."""
+    if agent.name == "claude" and project and delegator_owns(boss, w, project):
+        return trust_dir(project)
+    return False
+
 DEFAULT_CONFIG = {
     "secretary_name": "secretary",
     "secretary_model": None,          # None = whatever claude defaults to
@@ -2657,6 +2718,9 @@ def cmd_spawn(args):
         sys.exit("empty task: pass the user's words on stdin")
     if args.dir:
         project = str(Path(args.dir).expanduser().resolve())
+        if not Path(project).is_dir():  # tmux opens the window in home instead (11-30 useregress)
+            sys.exit(f"--dir {project}: no such directory. Create it first, or leave --dir out for a "
+                     f"directory of its own ({HOME / 'work' / name})")
     else:  # ops and general work: a directory of its own that a reboot keeps
         (HOME / "work" / name).mkdir(parents=True, exist_ok=True)
         project = str((HOME / "work" / name).resolve())
@@ -7278,6 +7342,7 @@ def delegate(args):
                      f"({past['project']}) is gone, so it can't pick this up. Delegate under a new --name with "
                      f"--dir {past['project']}, and put in the task what it needs from the first round "
                      f"(its archive: {past['path']}).")
+        pretrust_delegation(boss, workers[boss], project, agent)
         with registry() as reg:
             reg["workers"][name] = {
                 "window": None, "dir": project, "model": past.get("model"), "task": task,
@@ -7309,6 +7374,7 @@ def delegate(args):
         project = str(Path(args.dir or workers[boss]["dir"]).expanduser().resolve())
         if not Path(project).is_dir():
             sys.exit(f"--dir {project}: no such directory")
+        pretrust_delegation(boss, workers[boss], project, agent)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             err = quietly(cmd_spawn, name=name, dir=project, model=model, discuss=False, agent=agent.name,

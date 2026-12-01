@@ -1195,3 +1195,15 @@ hook 每次现跑 claudesec，在跑的 worker 不用重启；提示词没改。
   agents 视图，不动全局选项（那会影响所有会话）。手试过（v2.1.329，私有 tmux）：带这个设置按 ← 无反应、不生成 job；不带的对照按一次 ←
   就进了 agents 视图、生成了后台 job（试完 `claude stop` + `claude rm` 清掉）。
 - 测试：tests/test_secretary_bg_job.py。
+
+### 委托先信任目录；spawn --dir 要已存在（2026-12-02，复盘 review-1202）
+
+- 12-01 prmerge2、cfrouter 委托出去的 Claude Code 都停在「Is this a project you trust?」上（如 /tmp/claude-prmerge2/master-ro）。
+  现在 `delegate` 起会话前（新起和恢复归档的都算）先在 Claude Code 的配置（`$CLAUDE_CONFIG_DIR/.claude.json`，没设就是 `~/.claude.json`）
+  里给这个目录写 `projects[目录].hasTrustDialogAccepted = true`：只改这一个键，先占 `<文件>.lock` 目录锁、写临时文件再 rename、保留权限；
+  锁 3 秒拿不到、文件不在或坏了就不写，照旧弹框。只信任委托方自己的目录：它的 dir 或其下、`/tmp/claude-<委托方>/`、`work/<委托方>/`，
+  家目录本身和别处不碰，留给用户。只对 Claude Code（ttadk、ferry 等有自己的配置目录，不在此列；Codex 的信任框本来就由 claudesec 答）。
+  手试过（v2.1.329）：写了键的目录直接进输入框，对照目录弹信任框。
+- 11-30 useregress：`spawn --dir` 指向不存在的目录，tmux 把窗口开在家目录，卡在家目录的信任框上。现在直接报错，不自动建
+  （拼错的路径不该变成一个新目录），提示先建好或不传 --dir 用 `work/<名字>/`。delegate、wake --dir 本来就查。
+- 测试：tests/test_delegate_trust.py；测试里的 `claude_json` 指到临时目录，不碰真配置。

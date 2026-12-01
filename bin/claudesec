@@ -4661,6 +4661,54 @@ def cmd_leftovers(args):
               ("" if all(f["sure"] for f in found) else tr("（不确定的没动）", " (left the unsure ones alone)")))
 
 
+def brief_path(name, w=None):
+    """Where a worker's handoff / task brief lives; the convention the secretary writes to."""
+    p = (w or {}).get("handoff")
+    return Path(p) if p else HOME / "briefs" / f"{name}.md"
+
+
+def write_handoff(name, w):
+    """At shelve: a brief on disk enough for a fresh session to pick the work up, so a wake does
+    not have to reload the whole transcript (some are hundreds of thousands of tokens). Built
+    from what is already on disk: its task, its recent messages with the secretary, its last
+    final report. Written even if the worker is busy, since it interrupts nothing."""
+    d = worker_dir(name)
+    home = (HOME / "briefs")
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / f"{name}.md"
+    task = ""
+    if (d / "task.md").exists():
+        task = (d / "task.md").read_text().strip()
+    elif w.get("task"):
+        task = str(w["task"]).strip()
+    entries = read_log(name)
+    recent = [f"### {h}\n{b.strip()[:700]}" for h, b in entries[-10:]]
+    last_final = ""
+    for h, body in reversed(entries):
+        if report_type(parse_report(body)) in TERMINAL:
+            last_final = body.strip()
+            break
+    out = [
+        tr(f"# worker {name} 的交接摘要（收起时从磁盘生成；新会话从这里接手，不是原对话续）",
+           f"# worker {name} handoff (built on disk at shelve; a fresh session picks up from here, not the old chat)"),
+        "",
+        f"- dir: {w.get('dir')}",
+        f"- status when shelved: {w.get('status')}",
+        f"- rules: {d / 'prompt.md'}; full history: `{hook_cmd()} log {name}`",
+        "",
+        tr("## 它原来的任务", "## Its original task"),
+        task[:1500] or tr("（没有记录）", "(none)"),
+        "",
+        tr("## 最近的往来（最新在后）", "## Recent exchanges (newest last)"),
+        *(recent or [tr("（没有记录）", "(none)")]),
+        "",
+        tr("## 它最后一条最终汇报", "## Its last final report"),
+        last_final[:2000] or tr("（还没有最终汇报）", "(no final report yet)"),
+    ]
+    path.write_text("\n".join(out) + "\n")
+    return path
+
+
 def cmd_shelve(args):
     workers = read_registry()[1]
     if args.name in workers:
@@ -4714,6 +4762,8 @@ def cmd_shelve(args):
         entry = {"dir": cwd, "model": config()["worker_model"], "task": tr(f"搁置的会话 {label}", f"shelved session {label}"),
                  "started_at": now(), "archived": None, "adopted_from": label}
     summary = args.note or last_turn(sid) or tr("（无记录）", "(no record)")
+    brief = write_handoff(name, {**entry, "dir": cwd, "status": entry.get("status")}) \
+        if getattr(args, "handoff", False) else None
     with registry() as reg:
         reg["workers"][name] = {**entry, "status": "SHELVED", "window": None, "session": sid,
                                 "status_before": settled(entry.get("status_before") if entry.get("status") in LABELS
@@ -4721,6 +4771,7 @@ def cmd_shelve(args):
                                 "shelved_by": getattr(args, "by", "user"),
                                 "dir": cwd, "shelved_at": now(), "note": args.note or "",
                                 "shelf_summary": summary, "pending_ask": None,
+                                **({"handoff": str(brief), "handoff_at": now()} if brief else {}),
                                 "last_summary": entry.get("last_summary") or summary,
                                 "last_report_at": entry.get("last_report_at") or now()}
         if reg["focus"] == name:
@@ -4729,7 +4780,8 @@ def cmd_shelve(args):
     (worker_dir(name) / "waiting-permission").unlink(missing_ok=True)
     append_log(name, "shelved", f"session {sid}, {cwd}\n{summary}")
     print(f"shelved {label} as {name}: nothing is running for it now. Session {sid} in {cwd}. "
-          f"`claudesec wake {name}` resumes it.")
+          f"`claudesec wake {name}` resumes it, or `claudesec wake {name} --brief` starts fresh from "
+          f"{brief or brief_path(name)}.")
 
 
 def cmd_wake(args):
@@ -4740,8 +4792,21 @@ def cmd_wake(args):
         sys.exit(f"{name} is not shelved (status {w['status']})")
     sid, cwd = w["session"], w["dir"]
     agent, selected_model = model_destination(w, args.model)
-    if not conversation_exists(w):
-        sys.exit(f"{name}: conversation {sid} is gone; it can't be resumed")
+    brief = getattr(args, "brief", None)
+    fresh_text, sid_before = None, sid
+    if brief is not None:  # start a fresh conversation from a brief, not resume the old (long) one
+        path = Path(brief).expanduser() if brief else brief_path(name, w)
+        if not path.exists():
+            if brief:  # an explicit path must exist; the default one is built from disk on demand
+                sys.exit(f"--brief: no such file {path}. Write the task/handoff there, or pass --brief PATH.")
+            path = write_handoff(name, w)
+        if agent.external:
+            sys.exit(f"--brief: only for Claude Code workers; {name} runs {agent.label}, whose continuation "
+                     "claudesec can't reseed from a file. `claudesec wake {name}` resumes it instead.")
+        fresh_text = path.read_text().strip() or sys.exit(f"--brief: {path} is empty")
+    if fresh_text is None and not conversation_exists(w):
+        sys.exit(f"{name}: conversation {sid} is gone; it can't be resumed (`claudesec wake {name} --brief` "
+                 "starts fresh from a brief instead)")
     left = w.get("moved_from")  # set by redir: the directory it was in before the move
     if getattr(args, "dir", None):
         new = str(Path(args.dir).expanduser().resolve())
@@ -4756,7 +4821,7 @@ def cmd_wake(args):
                      f"(a renamed repo): `claudesec redir {shlex.quote(cwd)} NEW_DIR` points every worker "
                      f"recorded there at the new place; `claudesec wake {name} --dir NEW_DIR` moves just this one.")
         left, cwd = (cwd if new != cwd else left), new
-    holder = None if agent.external else live_holder(sid)
+    holder = None if (agent.external or fresh_text is not None) else live_holder(sid)
     agent.require(f"wake {name}")
     if not getattr(args, "quiet", False):  # a quiet wake only reopens the conversation; no turn runs
         agent.room(f"wake {name}", but=name, prefix="NOT DELEGATED: " if getattr(args, "intro", None) and
@@ -4774,8 +4839,17 @@ def cmd_wake(args):
     intro = getattr(args, "intro", None) or tr("秘书转来用户的新指令（原话），照做并按规则汇报：",
                                                "The secretary passes on the user's new instruction, in their own words. "
                                                "Do it and report by the rules:")
-    initial = tr(WAKE_PROMPT, WAKE_PROMPT_EN) + (f"\n{intro}\n\n{instruction}\n" if instruction else
-                                                 "\n" + tr(WAKE_REPORT, WAKE_REPORT_EN))
+    if fresh_text is not None:  # seeded from the handoff brief, not the old conversation
+        initial = tr(
+            f"（这是从交接摘要重新开始的新会话，不是原对话的续；原对话全文可用 `{hook_cmd()} log {name}` 查。）\n\n"
+            f"{fresh_text}\n\n按系统提示里的 worker 规则汇报（DONE / FAILED / BLOCKED / NEED_DECISION）。",
+            f"(A fresh session restarted from a handoff summary, not the original conversation; its full text is at "
+            f"`{hook_cmd()} log {name}`.)\n\n{fresh_text}\n\nReport by the worker rules in your system prompt "
+            "(DONE / FAILED / BLOCKED / NEED_DECISION).")
+        instruction = ""
+    else:
+        initial = tr(WAKE_PROMPT, WAKE_PROMPT_EN) + (f"\n{intro}\n\n{instruction}\n" if instruction else
+                                                     "\n" + tr(WAKE_REPORT, WAKE_REPORT_EN))
     model = selected_model or w.get("model") or agent.default_model(cfg) or "default"
     effort = getattr(args, "effort", None)
     if effort and agent.external:
@@ -4788,7 +4862,7 @@ def cmd_wake(args):
                       "[claudesec] A notice from claudesec itself (not the user typing in your window):\n")
                    + initial.replace("用 SendMessage ", "用规则里的 report 命令")
                    .replace("with SendMessage", "with the report command in your rules"))
-    followed = follow_conversation(w, cwd, old=left)
+    followed = None if fresh_text is not None else follow_conversation(w, cwd, old=left)
     if moved or followed or left:
         with registry() as reg:
             reg["workers"][name]["dir"] = cwd
@@ -4799,7 +4873,8 @@ def cmd_wake(args):
     (d / "exit").unlink(missing_ok=True)
     set_effort(d, effort or w.get("effort"))
     # Quiet: just reopen the conversation; no first prompt, so no model turn and no report.
-    cmd = agent.command(name, model, d, cfg, resume=sid, prompt=not quiet) + f"; echo $? > {shlex.quote(str(d / 'exit'))}"
+    cmd = agent.command(name, model, d, cfg, resume=None if fresh_text is not None else sid,
+                        prompt=not quiet) + f"; echo $? > {shlex.quote(str(d / 'exit'))}"
     target = window_target(cfg["tmux_session"], w.get("window_place"))
     window, pane = tmux("new-window", "-d", *target, "-P", "-F", "#{window_id} #{pane_id}",
                         "-n", name, "-c", cwd, "sleep 3600").split()
@@ -4823,7 +4898,11 @@ def cmd_wake(args):
     if instruction:
         append_log(name, f"{w.get('delegated_by') or 'secretary'}→worker", instruction)
 
-    verdict, screen = agent.confirm_resume(name, pane, d, sid)
+    if fresh_text is not None:
+        verdict, screen, new_sid = confirm_fresh(name, pane, d, sid_before)
+    else:
+        verdict, screen = agent.confirm_resume(name, pane, d, sid)
+        new_sid = sid
     tail = "\n".join(l for l in screen.splitlines() if l.strip())[-1200:]
     if verdict == "ok":
         tmux("set-option", "-p", "-u", "-t", pane, "remain-on-exit", check=False)
@@ -4834,13 +4913,18 @@ def cmd_wake(args):
             elif not w.get("delegated_by"):  # a delegated one is its delegator's business
                 reg["focus"] = name
             w.pop("shelved_by", None)
-        append_log(name, "task", f"woken{' quietly' if quiet else ''} (session {sid}, {cwd})")
-        shown = name if agent.external else ensure_name(name, pane, sid)
+            if fresh_text is not None:  # the brief is spent; a later plain wake resumes the new chat
+                w.pop("handoff", None)
+                w.pop("handoff_at", None)
+        append_log(name, "task", f"woken{' quietly' if quiet else ''} (session {new_sid}, {cwd})"
+                   + (" from handoff brief" if fresh_text is not None else ""))
+        shown = name if agent.external else ensure_name(name, pane, new_sid)
         if shown != name:
             sys.exit(f"wake INCOMPLETE: {name} resumed in window {window}, but other sessions address it as "
                      f"{shown!r}, so SendMessage(to: {name!r}) won't reach it. Run `/rename {name}` in that window.")
         print(f"woke {name} ({model}) in window {window}; "
-              + ("idle, history loaded" if quiet else
+              + ("fresh from the handoff brief, old conversation left aside" if fresh_text is not None else
+                 "idle, history loaded" if quiet else
                  "it will report on the new instruction" if instruction else "it will report what it was doing")
               + (f". Directory: {moved}" if moved else ""))
         return
@@ -5144,6 +5228,27 @@ def confirm_resume(name, pane, d, sid):
         if dialog >= 5:
             return "dialog", screen
     return "no SessionStart within 60s", screen
+
+
+def confirm_fresh(name, pane, d, old_sid):
+    """A fresh wake (from a handoff brief) waits for a NEW session id, one that differs from the
+    conversation being replaced; the worker's SessionStart hook records it.
+    Returns (verdict, screen, new_sid)."""
+    screen, dialog = "", 0
+    for _ in range(60):
+        time.sleep(1)
+        screen = pane_text(pane, suggestion="drop")
+        got = read_registry()[1].get(name, {}).get("session")
+        if got and got != old_sid:
+            return "ok", screen, got
+        if (d / "exit").exists() or tmux("display", "-p", "-t", pane, "#{pane_dead}", check=False).strip() != "0":
+            return "claude exited", screen, None
+        if answer_plugin_dialog(pane, screen) or answer_credit_dialog(name, pane, screen):
+            continue
+        dialog = dialog + 1 if re.search(r"trust this folder|Do you trust|Enter to confirm", screen) else 0
+        if dialog >= 5:
+            return "dialog", screen, None
+    return "no SessionStart within 60s", screen, None
 
 
 def ensure_name(name, pane, sid):
@@ -8439,8 +8544,13 @@ def main():
     s.add_argument("--model"); s.add_argument("--wait", action="store_true"); s.set_defaults(fn=cmd_adopt)
     s = sub.add_parser("shelve"); s.add_argument("name"); s.add_argument("--note")
     s.add_argument("--as", dest="as_name"); s.add_argument("--force", action="store_true")
+    s.add_argument("--handoff", action="store_true",
+                   help="write a handoff brief to ~/.claudesec/briefs/<name>.md for a fresh --brief wake")
     s.set_defaults(fn=cmd_shelve)
     s = sub.add_parser("wake"); s.add_argument("name"); s.add_argument("--model"); s.add_argument("--dir")
+    s.add_argument("--brief", nargs="?", const="", metavar="PATH",
+                   help="start a fresh conversation from a brief (~/.claudesec/briefs/<name>.md by default), "
+                        "not resume the old long one")
     s.add_argument("--effort", choices=EFFORTS); s.set_defaults(fn=cmd_wake)
     s = sub.add_parser("redir"); s.add_argument("old"); s.add_argument("new"); s.set_defaults(fn=cmd_redir)
     s = sub.add_parser("rename"); s.add_argument("old"); s.add_argument("new"); s.set_defaults(fn=cmd_rename)

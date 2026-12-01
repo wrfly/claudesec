@@ -8085,14 +8085,39 @@ def back_at_work(name, new_turn=False):
 # night's alerts (10-23, devbox) waited in alerts/ until the user's next message.
 WATCH_TIMEOUT = 24 * 3600
 WATCH_MARGIN = 300
-# After the secretary's turn fails on an API error: wait this long before waking it again. Each
-# retry that fails again is one cheap rejected request; 10-23 the account ran out of credit and
-# nothing woke the secretary for 2.5 days.
+# After the secretary's turn fails on an API error: wait this long before waking it again, so a
+# billing or capacity error doesn't turn into a tight loop of failing turns. 10-23 the account ran
+# out of credit and nothing woke the secretary for 2.5 days. A retry must not re-paste the batch:
+# 12-01 a rate-limited account redelivered the same ~13 KB of reports seven times (WATCH_RETRY
+# apart), each a fresh input that the failing turn never read. An alert already shown once comes
+# back as one compact line naming it and its file; the full text stays in delivered/ for `cat`.
 WATCH_RETRY = 15 * 60
+WATCH_AGAIN = "again.json"     # alert names already delivered once, requeued after a failed turn
 WATCH_REARM = ("[claudesec] 告警监听到期重挂：没有新告警，这不是任务。什么都不用做、不用回复，"
                "直接结束这一轮（结束时会自动重新挂上监听）。")
 WATCH_REARM_EN = ("[claudesec] The alert watcher timed out and is being re-armed: there are no new alerts, and this "
                   "is not a task. Do nothing and don't reply; just end this turn (ending it re-arms the watcher).")
+
+
+def alerts_again(alerts):
+    """Names of alerts already shown in full once, now waiting to be shown compactly after a
+    turn that died on an API error."""
+    try:
+        return set(json.loads((alerts / WATCH_AGAIN).read_text()))
+    except (OSError, ValueError):
+        return set()
+
+
+def save_alerts_again(alerts, names):
+    tmp = alerts / f".{WATCH_AGAIN}.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(sorted(names)))
+        tmp.replace(alerts / WATCH_AGAIN)
+    except OSError:
+        pass  # worst case a retry re-pastes the full text once, as before
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 @secretary_hook
@@ -8150,7 +8175,11 @@ def watch_secretary_alerts(data, owner, delay, handles):
                 elif data.get("hook_event_name") == "StopFailure" and inflight.exists():
                     # A partially failed requeue is retried too; never delete its receipt
                     # while an ENOSPC rename still leaves alerts in delivered/.
-                    for name in json.loads(inflight.read_text()):
+                    names = json.loads(inflight.read_text())
+                    # What the failed turn was woken for was already shown; redeliver it as a
+                    # compact line, not the whole batch again (12-01: seven full re-pastes).
+                    save_alerts_again(alerts, alerts_again(alerts) | set(names))
+                    for name in names:
                         source = done / name
                         if source.exists():
                             source.rename(alerts / name)
@@ -8163,7 +8192,14 @@ def watch_secretary_alerts(data, owner, delay, handles):
             if batch:
                 # Retain the batch across a partial rename failure. Its moved files can be
                 # read from delivered/ on retry; don't forget them or deliver only the rest.
-                msgs = [(f if f.exists() else done / f.name).read_text().strip() for f in batch]
+                again = alerts_again(alerts)
+                msgs, shown = [], []
+                for f in batch:
+                    text = (f if f.exists() else done / f.name).read_text().strip()
+                    if f.name in again:  # already pasted in full once; don't paste it again
+                        shown.append((f.name, text.splitlines()[0] if text else f.name))
+                    else:
+                        msgs.append(text)
                 names = json.loads(inflight.read_text()) if inflight.exists() else []
                 tmp = inflight.with_suffix(f".{os.getpid()}.tmp")
                 try:
@@ -8175,6 +8211,15 @@ def watch_secretary_alerts(data, owner, delay, handles):
                 for f in batch:
                     if f.exists():
                         f.rename(done / f.name)
+                if shown:
+                    listing = "\n".join(f"- {name}: {first[:200]}" for name, first in shown)
+                    msgs.append(tr(
+                        f"[claudesec 告警] 另有 {len(shown)} 条在此前某一轮已贴过全文（全文在 {done}/，这次不重复贴）：\n{listing}",
+                        f"[claudesec alert] {len(shown)} more were already shown in full in an earlier turn (full text "
+                        f"in {done}/; not repeating it here):\n{listing}"))
+                remaining = again - {f.name for f in batch}
+                if remaining != again:
+                    save_alerts_again(alerts, remaining)
                 if fault:
                     msgs.insert(0, f"[claudesec watchdog] Alert watcher recovered after storage failure: {fault}")
                 print(tr("[claudesec 告警]\n", "[claudesec alert]\n") + "\n".join(msgs), file=sys.stderr)

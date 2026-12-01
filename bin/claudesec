@@ -6844,6 +6844,53 @@ def record_report(name, text):
         plugin_calls("reported", config(), registry_who(name, w), typ)
 
 
+REPORT_INLINE_MAX = 4000  # chars of an external report pasted whole into the secretary's context
+# A DONE that only says nothing changed, after the worker already reported a final result: the
+# secretary was woken for that one, so this one is recorded without waking it again.
+NO_NEW_DONE = re.compile(r"无新增(?:变更|改动)|无新(?:增)?(?:改动|变更)|无变更|没有(?:新的?)?(?:改动|变更)"
+                         r"|no (?:new|further) changes?|nothing new|no changes? (?:made|since)", re.I)
+
+
+def no_new_done(name, text, typ):
+    """True for a DONE that adds nothing after an earlier final report in this same task."""
+    if typ != "DONE":
+        return False
+    r = parse_report(text)
+    if not NO_NEW_DONE.search((r.get("DID") or "") + "\n" + (r.get("RESULT") or "")):
+        return False
+    for h, body in reversed(read_log(name)):
+        direction = h.split(maxsplit=1)[1] if " " in h else ""
+        if direction == "task":
+            return False  # a new task/wake began; nothing earlier is this task's final
+        if direction.endswith("worker→secretary") and report_type(parse_report(body)) in TERMINAL:
+            return True
+    return False
+
+
+def report_digest(name, text, typ, r):
+    """A long external report: keep the whole thing on disk, hand the secretary only the gist
+    (TYPE, a line or two of DID/RESULT, a decision's ASK whole, an issue or TODO) plus a path."""
+    if len(text) <= REPORT_INLINE_MAX:
+        return text
+    d = HOME / "reports"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"{name}-report-{time.time_ns()}.md"
+    path.write_text(text + "\n")
+    lines = [f"TYPE: {typ}", "DID: " + (r.get("DID") or "").strip().replace("\n", " ")[:240]]
+    if r.get("RESULT"):
+        lines.append("RESULT: " + "\n".join((r.get("RESULT") or "").strip().splitlines()[:3])[:800])
+    if typ == "NEED_DECISION" and r.get("ASK"):
+        lines.append("ASK: " + (r.get("ASK") or "").strip())  # a decision needs its options whole
+    if typ in ("BLOCKED", "FAILED") and r.get("ISSUE"):
+        lines.append("ISSUE: " + "\n".join((r.get("ISSUE") or "").strip().splitlines()[:8])[:1000])
+    if r.get("TODO"):
+        lines.append("TODO: " + "\n".join((r.get("TODO") or "").strip().splitlines()[:8])[:1000])
+    lines.append(tr(f"（全文 {len(text)} 字在 {path}；要看细节再读，别整段转给用户）",
+                    f"(full report, {len(text)} chars, at {path}; read it only if you need detail, "
+                    "don't pass it on whole)"))
+    return "\n".join(lines)
+
+
 def cmd_report(args):
     """An external agent's worker's report (it has no SendMessage): recorded like a Claude Code worker's,
     then delivered to the secretary through the alert channel, which wakes it; a delegated
@@ -6868,10 +6915,11 @@ def cmd_report(args):
         sys.exit(f"NOT REPORTED: you are a subagent of {args.name} (conversation {conv}, the worker's is "
                  f"{session}), and only the worker itself reports. Don't report; put your findings in "
                  f"your final answer to the agent that started you.")
-    record_report(args.name, text)
-    boss = read_registry()[1][args.name].get("delegated_by")
     r = parse_report(text)
     typ = report_type(r)
+    repeat_done = no_new_done(args.name, text, typ)  # before recording: the log's last is the previous report
+    record_report(args.name, text)
+    boss = read_registry()[1][args.name].get("delegated_by")
     if boss:
         # Straight back to the delegator, whose `claudesec wait` reads it off the log. The
         # secretary sees the status; it is woken only for what may need it or the user.
@@ -6883,10 +6931,16 @@ def cmd_report(args):
         print(f"reported to {boss}")
     elif typ == "PROGRESS":  # not to wake the secretary for: it reads them at its next turn
         print("recorded: the secretary sees this PROGRESS on its next turn, without the user being shown it")
+    elif repeat_done:
+        append_log(args.name, "duplicate", tr("上一条最终汇报之后的「无新增」DONE，不叫醒秘书",
+                                              "a 'no new changes' DONE after an earlier final report; secretary not woken"))
+        print("recorded; a 'no new changes' DONE after an earlier final report, so the secretary is not woken "
+              f"(full text in `claudesec log {args.name}`).")
     elif secretary_alive():
         kind = agent_of(read_registry()[1][args.name]).label
-        raise_alert(tr(f"{CURSOR_REPORT.format(kind)}「{args.name}」：\n{text}",
-                       f"{CURSOR_REPORT_EN.format(kind)} \"{args.name}\":\n{text}"))
+        body = report_digest(args.name, text, typ, r)
+        raise_alert(tr(f"{CURSOR_REPORT.format(kind)}「{args.name}」：\n{body}",
+                       f"{CURSOR_REPORT_EN.format(kind)} \"{args.name}\":\n{body}"))
         print(f"reported to {config()['secretary_name']}")
     else:
         print("recorded; the secretary is not running and will see it in `claudesec log`")

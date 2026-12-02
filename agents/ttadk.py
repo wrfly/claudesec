@@ -31,31 +31,33 @@ def ttadk_pool_secret():
 
 
 def ttadk_pool_status(port):
-    """Query the local ttadk-pool proxy and verify its HMAC proof, or None if absent/untrusted."""
+    """Query the local ttadk-pool proxy with a fresh nonce and verify its HMAC proof."""
     import hmac as _hmac
     import http.client
+    import secrets as _secrets
     secret = ttadk_pool_secret()
     if not secret:
         return None
+    nonce = _secrets.token_hex(16)
     expected = _hmac.new(
         secret.encode("utf-8"),
-        f"ttadk-pool:status:v1:{int(port)}".encode("utf-8"),
+        f"ttadk-pool:status:v1:{int(port)}:{nonce}".encode("utf-8"),
         hashlib.sha256,
-    ).hexdigest()
+    ).hexdigest().encode("ascii")
     conn = None
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.3)
-        conn.request("GET", "/_pool/status")
+        conn.request("GET", f"/_pool/status?nonce={nonce}")
         resp = conn.getresponse()
         if resp.status != 200:
             return None
         data = json.loads(resp.read().decode("utf-8"))
         if not (isinstance(data, dict) and "accounts" in data and isinstance(data.get("proof"), str)):
             return None
-        if not _hmac.compare_digest(data["proof"], expected):
+        if not _hmac.compare_digest(data["proof"].encode("utf-8"), expected):
             return None
         return data
-    except (OSError, ValueError, http.client.HTTPException):
+    except Exception:
         return None
     finally:
         if conn is not None:

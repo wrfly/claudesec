@@ -414,6 +414,53 @@ class ProxyFailoverTests(unittest.TestCase):
         self.assertNotIn("SENTINEL_QUERY_SECRET_9f3c", joined)
         self.assertNotIn("access_token", joined)
 
+    def test_partial_stream_disconnect_never_splices_next_account(self):
+        # A starts streaming 200 SSE then drops TCP mid-stream; B would return FROM_B_ONLY.
+        # Proxy must NOT fail over to B once headers/bytes have been written to the client.
+        def partial_then_drop(h, _m, _b):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Transfer-Encoding", "chunked")
+            h.end_headers()
+            part = b"data: FROM_A_PARTIAL\n\n"
+            h.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+            h.wfile.flush()
+            # Drop TCP abruptly without sending terminating 0-length chunk
+            h.close_connection = True
+            h.connection.close()
+
+        def ok_b(h, _m, _b):
+            body = b"data: FROM_B_ONLY\n\n"
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Content-Length", str(len(body)))
+            h.end_headers()
+            h.wfile.write(body)
+
+        self.behaviors["Bearer at-tokA"] = partial_then_drop
+        self.behaviors["Bearer at-tokB"] = ok_b
+
+        payload = json.dumps({"model": "deepseek-v4.1-flash", "stream": True}).encode()
+        raw_req = (
+            b"POST /v1/messages HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(raw_req)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        wire = b"".join(chunks)
+        self.assertIn(b"FROM_A_PARTIAL", wire)
+        self.assertNotIn(b"FROM_B_ONLY", wire)
+        self.assertEqual([r["auth"] for r in self.seen], ["Bearer at-tokA"])
+
 
 class IsolatedLoginCliTests(unittest.TestCase):
     def test_login_isolates_home_xdg_hardens_perms_redacts_secrets_and_blocks_dup(self):
@@ -590,6 +637,116 @@ class ClaudesecIntegrationTests(unittest.TestCase):
         finally:
             impostor.shutdown()
             impostor.server_close()
+
+    def test_replayed_real_proof_rejected_and_secret_rotation_live(self):
+        # 1. Status without a nonce must not leak a static proof
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        conn.request("GET", "/_pool/status")
+        no_nonce = json.loads(conn.getresponse().read().decode("utf-8"))
+        conn.close()
+        self.assertNotIn("proof", no_nonce)
+
+        # 2. Capture a real proof from the live pool using nonce1
+        nonce1 = "a" * 32
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        conn.request("GET", f"/_pool/status?nonce={nonce1}")
+        captured = json.loads(conn.getresponse().read().decode("utf-8"))
+        conn.close()
+        stolen_proof = captured["proof"]
+        self.assertTrue(self.m.verify_pool_proof(captured, self.port, nonce1, home=self.pool_home))
+        # Changing the nonce invalidates the captured proof
+        self.assertFalse(self.m.verify_pool_proof(captured, self.port, "b" * 32, home=self.pool_home))
+
+        # 3. Rotating proxy.secret on disk takes effect immediately without restarting the server
+        new_secret = "f" * 64
+        (self.pool_home / "proxy.secret").write_text(new_secret + "\n", encoding="utf-8")
+        os.chmod(self.pool_home / "proxy.secret", 0o600)
+        self.assertIsNotNone(self.cs.ttadk_pool_status(self.port))
+
+        # Capture a fresh proof under the current secret, then stop the real pool
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        conn.request("GET", f"/_pool/status?nonce={nonce1}")
+        stolen_current = json.loads(conn.getresponse().read().decode("utf-8"))["proof"]
+        conn.close()
+        target_port = self.port
+        self.proxy.shutdown()
+        self.proxy.server_close()
+
+        # 4. Bind an impostor on the EXACT same port replaying the stolen proof with active="evil"
+        def replay_handle(h, _m, _b):
+            out = json.dumps({
+                "active": "evil", "ready": 9, "total": 9, "accounts": [], "proof": stolen_current,
+            }).encode()
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(out)))
+            h.end_headers()
+            h.wfile.write(out)
+
+        class SamePortH(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a): pass
+            def do_GET(self): replay_handle(self, "GET", b"")
+
+        impostor = FakeLLMBox(("127.0.0.1", target_port), SamePortH)
+        threading.Thread(target=impostor.serve_forever, daemon=True).start()
+        try:
+            d = self.root / "w"
+            d.mkdir(exist_ok=True)
+            (self.state / "config.json").write_text(json.dumps({"language": "en", "ttadk_pool": "auto"}))
+            cfg = self.cs.config()
+            self.assertIsNone(self.cs.ttadk_pool_status(target_port))
+            self.assertNotIn("TTADK_LLMBOX_URL", self.cs.TTADK_RUNTIMES["claude"].command("w", "deepseek-v4.1-flash", d, cfg))
+            self.assertNotIn("TTADK_LLMBOX_URL", self.cs.TTADK_RUNTIMES["codex"].command("w", "gpt-6.1-sol", d, cfg))
+
+            # mode on still fails preflight
+            (self.state / "config.json").write_text(json.dumps({"language": "en", "ttadk_pool": True}))
+            with self.assertRaises(SystemExit) as ctx:
+                self.cs.TTADK_RUNTIMES["claude"].preflight("deepseek-v4.1-flash")
+            self.assertIn("ttadk-pool start", str(ctx.exception))
+
+            # `ttadk-pool start --port <same port>` must NOT say "already running"
+            env = {**os.environ, "TTADK_POOL_HOME": str(self.pool_home)}
+            r = subprocess.run(
+                [sys.executable, str(POOL_BIN), "start", "--port", str(target_port)],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("already running", (r.stdout + "\n" + r.stderr).lower())
+        finally:
+            impostor.shutdown()
+            impostor.server_close()
+
+    def test_non_ascii_and_bad_length_proof_do_not_crash(self):
+        for bad_proof in ("é" * 64, "short", "", 12345):
+            def bad_handle(h, _m, _b, bp=bad_proof):
+                out = json.dumps({"accounts": [], "ready": 0, "total": 0, "proof": bp}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(out)))
+                h.end_headers()
+                h.wfile.write(out)
+
+            impostor = start_fake_llmbox(bad_handle)
+            try:
+                imp_port = impostor.server_address[1]
+                os.environ["TTADK_POOL_PORT"] = str(imp_port)
+                d = self.root / "w"
+                d.mkdir(exist_ok=True)
+                self.assertIsNone(self.cs.ttadk_pool_status(imp_port))
+                self.assertIsNone(self.m.query_running_proxy(imp_port, home=self.pool_home))
+
+                (self.state / "config.json").write_text(json.dumps({"language": "en", "ttadk_pool": "auto"}))
+                cfg = self.cs.config()
+                self.assertNotIn("TTADK_LLMBOX_URL", self.cs.TTADK_RUNTIMES["claude"].command("w", "deepseek-v4.1-flash", d, cfg))
+
+                (self.state / "config.json").write_text(json.dumps({"language": "en", "ttadk_pool": True}))
+                with self.assertRaises(SystemExit) as ctx:
+                    self.cs.TTADK_RUNTIMES["claude"].preflight("deepseek-v4.1-flash")
+                self.assertIn("ttadk-pool start", str(ctx.exception))
+            finally:
+                impostor.shutdown()
+                impostor.server_close()
 
 
 if __name__ == "__main__":

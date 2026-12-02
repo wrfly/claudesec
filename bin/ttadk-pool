@@ -36,11 +36,13 @@ import datetime as dt
 import glob
 import gzip
 import hashlib
+import hmac
 import http.client
 import http.server
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -61,6 +63,8 @@ DEFAULT_PORT = 18791
 DEFAULT_TIMEOUT = 600
 CONNECT_TIMEOUT = 15
 RELOAD_INTERVAL_S = 2.0
+ALLOWED_BIND_HOSTS = frozenset({"127.0.0.1", "::1"})
+PROXY_SECRET_FILENAME = "proxy.secret"
 
 # Matches ttadk's DOMAIN_PRIORITY_ORDER in core/utils/sso.js
 LLMBOX_DOMAINS = [
@@ -91,6 +95,98 @@ RESETS_AT_RE = re.compile(
     re.I,
 )
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SECRET_AT_TOKEN_RE = re.compile(r"\bat-[A-Za-z0-9._-]{6,}")
+SECRET_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)(?:at-)?[A-Za-z0-9._-]{6,}")
+SECRET_KV_RE = re.compile(r"(?i)\b(access_token|refresh_token|id_token|api_key|auth_token|token)(\s*[=:]\s*[\"']?)[^\s\"',&;]+")
+
+
+def redact_secrets(text):
+    """Mask SSO/Bearer tokens and token-like key/value pairs before printing or logging."""
+    if not text:
+        return ""
+    s = SECRET_BEARER_RE.sub(r"\1***", text)
+    s = SECRET_AT_TOKEN_RE.sub("at-***", s)
+    s = SECRET_KV_RE.sub(r"\1\2***", s)
+    return s
+
+
+def ensure_proxy_secret(home=None):
+    """Read or atomically create a 0600 random secret used to authenticate /_pool/status."""
+    base = Path(home) if home else pool_home()
+    ensure_private_dir(base)
+    path = base / PROXY_SECRET_FILENAME
+    try:
+        existing = path.read_text(encoding="utf-8").strip()
+        if len(existing) >= 32:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return existing
+    except OSError:
+        pass
+    secret = secrets.token_hex(32)
+    fd, tmp = tempfile.mkstemp(dir=str(base), prefix=f".{PROXY_SECRET_FILENAME}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(secret + "\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return secret
+
+
+def read_proxy_secret(home=None):
+    base = Path(home) if home else pool_home()
+    try:
+        val = (base / PROXY_SECRET_FILENAME).read_text(encoding="utf-8").strip()
+        return val if len(val) >= 32 else None
+    except OSError:
+        return None
+
+
+def compute_pool_proof(secret, port):
+    msg = f"ttadk-pool:status:v1:{int(port)}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def verify_pool_proof(payload, port, home=None):
+    if not isinstance(payload, dict):
+        return False
+    proof = payload.get("proof")
+    if not isinstance(proof, str) or not proof:
+        return False
+    secret = read_proxy_secret(home)
+    if not secret:
+        return False
+    return hmac.compare_digest(proof, compute_pool_proof(secret, port))
+
+
+def harden_account(acct_path):
+    """Tighten directory permissions to 0700 and credential files to 0600."""
+    acct_path = Path(acct_path)
+    ensure_private_dir(acct_path)
+    for root, dirs, files in os.walk(acct_path):
+        root_p = Path(root)
+        try:
+            os.chmod(root_p, 0o700)
+        except OSError:
+            pass
+        for d in dirs:
+            try:
+                os.chmod(root_p / d, 0o700)
+            except OSError:
+                pass
+        for fn in files:
+            try:
+                os.chmod(root_p / fn, 0o600)
+            except OSError:
+                pass
 
 
 # ---------- paths & atomic I/O ----------
@@ -181,9 +277,10 @@ def parse_iso_ts(text):
 
 def next_daily_reset_ts(now_ts=None):
     """LLMBox daily quotas reset at 16:00Z (00:00 UTC+8). Fallback when body omits Resets at."""
-    now_dt = dt.datetime.fromtimestamp(now_ts or time.time(), tz=dt.timezone.utc)
+    ts = time.time() if now_ts is None else float(now_ts)
+    now_dt = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc)
     candidate = now_dt.replace(hour=16, minute=0, second=0, microsecond=0)
-    if candidate.timestamp() <= now_dt.timestamp() + 300:
+    if candidate.timestamp() <= ts:
         candidate += dt.timedelta(days=1)
     return candidate.timestamp()
 
@@ -767,13 +864,23 @@ class ProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+class ProxyServerV6(ProxyServer):
+    address_family = socket.AF_INET6
+
+
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "ttadk-pool"
 
+    def log_request(self, code="-", size="-"):
+        if getattr(self.server, "debug", False):
+            path_only = urllib.parse.urlsplit(getattr(self, "path", "") or "").path
+            cmd = getattr(self, "command", "-") or "-"
+            self.server.pool.log(f"{cmd} {path_only} {code}")
+
     def log_message(self, fmt, *args):
         if getattr(self.server, "debug", False):
-            self.server.pool.log(fmt % args)
+            self.server.pool.log(redact_secrets(fmt % args))
 
     def _read_request_body(self):
         te = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -801,6 +908,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         return self.rfile.read(length) if length > 0 else b""
 
     def _send_json(self, status, payload):
+        self._wrote = True
         raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -810,17 +918,24 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
         self.close_connection = True
 
+    def _status_with_proof(self):
+        snap = self.server.pool.status_snapshot()
+        secret = getattr(self.server, "secret", None)
+        if secret:
+            snap["proof"] = compute_pool_proof(secret, self.server.server_address[1])
+        return snap
+
     def _handle_control(self, method, body):
         path = urllib.parse.urlsplit(self.path).path.rstrip("/")
         if path == "/_pool/status" and method == "GET":
-            self._send_json(200, self.server.pool.status_snapshot())
+            self._send_json(200, self._status_with_proof())
             return True
         if path == "/_pool/use" and method == "POST":
             try:
                 req = json.loads(body.decode("utf-8") or "{}")
                 alias = req.get("alias")
                 self.server.pool.set_active(alias)
-                self._send_json(200, self.server.pool.status_snapshot())
+                self._send_json(200, self._status_with_proof())
             except (ValueError, KeyError) as e:
                 self._send_json(400, {"error": str(e)})
             return True
@@ -828,7 +943,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             try:
                 req = json.loads(body.decode("utf-8") or "{}")
                 self.server.pool.reset(req.get("alias"))
-                self._send_json(200, self.server.pool.status_snapshot())
+                self._send_json(200, self._status_with_proof())
             except (ValueError, KeyError) as e:
                 self._send_json(400, {"error": str(e)})
             return True
@@ -849,6 +964,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         return None
 
     def _forward_with_failover(self, method):
+        self._wrote = False
         body = self._read_request_body()
         if self.path.startswith("/_pool/"):
             if self._handle_control(method, body):
@@ -862,6 +978,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
         tried = set()
         last_failure = None  # (status, headers, raw_bytes)
+        last_transport_error = None  # (alias, message)
 
         while True:
             acct = pool.pick_account(model=model, exclude=tried, allow_cooldown=is_models_get)
@@ -869,6 +986,13 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 if last_failure is not None:
                     status, resp_headers, err_bytes = last_failure
                     self._write_buffered_response(status, resp_headers, err_bytes)
+                    return
+                if last_transport_error is not None:
+                    err_alias, err_msg = last_transport_error
+                    self._send_json(502, {
+                        "type": "error",
+                        "error": {"type": "upstream_error", "message": f"LLMBox unreachable via {err_alias}: {err_msg}"},
+                    })
                     return
                 self._send_json(503, {
                     "type": "error",
@@ -923,18 +1047,13 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     pool.record_success(alias)
                 self._stream_response(resp, resp_headers)
                 return
-            except (BrokenPipeError, ConnectionResetError):
-                return
             except (OSError, http.client.HTTPException) as e:
-                if last_failure is None:
-                    self._send_json(502, {
-                        "type": "error",
-                        "error": {"type": "upstream_error", "message": f"LLMBox unreachable via {alias}: {e}"},
-                    })
+                if self._wrote:
+                    self.close_connection = True
                     return
-                status, resp_headers, err_bytes = last_failure
-                self._write_buffered_response(status, resp_headers, err_bytes)
-                return
+                pool.log(f"upstream error via '{alias}': {e}; trying next account")
+                last_transport_error = (alias, str(e))
+                continue
             finally:
                 if conn is not None:
                     try:
@@ -943,6 +1062,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         pass
 
     def _write_buffered_response(self, status, headers, body_bytes):
+        self._wrote = True
         self.send_response(status)
         for k, v in headers:
             lk = k.lower()
@@ -958,6 +1078,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
     def _stream_response(self, resp, headers):
+        self._wrote = True
         has_cl = any(k.lower() == "content-length" for k, _ in headers)
         self.send_response(resp.status)
         for k, v in headers:
@@ -1005,8 +1126,15 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
 
 def start_proxy_server(pool, host="127.0.0.1", port=DEFAULT_PORT, debug=False, timeout=DEFAULT_TIMEOUT):
-    srv = ProxyServer((host, port), ProxyHandler)
+    if host not in ALLOWED_BIND_HOSTS:
+        raise ValueError(
+            f"ttadk-pool refuses to bind to non-loopback host {host!r}; "
+            f"allowed hosts: {', '.join(sorted(ALLOWED_BIND_HOSTS))}"
+        )
+    cls = ProxyServerV6 if host == "::1" else ProxyServer
+    srv = cls((host, port), ProxyHandler)
     srv.pool = pool
+    srv.secret = ensure_proxy_secret(pool.home)
     srv.debug = debug
     srv.timeout = timeout
     return srv
@@ -1014,14 +1142,17 @@ def start_proxy_server(pool, host="127.0.0.1", port=DEFAULT_PORT, debug=False, t
 
 # ---------- CLI commands ----------
 
-def query_running_proxy(port, path="/_pool/status", method="GET", body=None, timeout=1.5):
+def query_running_proxy(port, path="/_pool/status", method="GET", body=None, timeout=1.5, home=None):
     url = f"http://127.0.0.1:{port}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+            payload = json.loads(r.read().decode("utf-8"))
+            if path == "/_pool/status" and not verify_pool_proof(payload, port, home=home):
+                return None
+            return payload
     except (urllib.error.URLError, OSError, ValueError):
         return None
 
@@ -1103,7 +1234,7 @@ def cmd_import_current(args):
         if dst.exists():
             shutil.rmtree(dst)
         shutil.copytree(stage, dst)
-        ensure_private_dir(dst)
+        harden_account(dst)
         write_account_meta(dst, alias, info["email"], info["sso_env"], base_url, models)
         register_account_in_config(alias)
 
@@ -1162,7 +1293,7 @@ def cmd_login(args):
             assert proc.stdout is not None
             for line in proc.stdout:
                 clean = ANSI_RE.sub("", line).rstrip("\r\n")
-                raw_lines.append(clean)
+                raw_lines.append(redact_secrets(clean))
                 m = SSO_URL_RE.search(clean)
                 if m and not printed_banner:
                     url = m.group(0).rstrip(".,;)")
@@ -1172,8 +1303,8 @@ def cmd_login(args):
                     print(f"\n  {url}\n")
                     print("对方在浏览器点击同意后，这里会自动保存并加入账号池（Ctrl+C 取消）...")
                     print("=" * 68 + "\n", flush=True)
-                elif args.verbose or (not printed_banner and clean.strip()):
-                    print(clean, flush=True)
+                elif args.verbose and clean.strip():
+                    print(redact_secrets(clean), flush=True)
             rc = proc.wait(timeout=args.timeout)
         except KeyboardInterrupt:
             proc.terminate()
@@ -1213,7 +1344,7 @@ def cmd_login(args):
             shutil.rmtree(dst)
         shutil.move(str(stage), str(dst))
         stage = None  # moved
-        ensure_private_dir(dst)
+        harden_account(dst)
         write_account_meta(dst, alias, info["email"], (args.env or info["sso_env"] or "CN").upper(), base_url, models)
         register_account_in_config(alias)
 
@@ -1356,7 +1487,10 @@ def cmd_probe(args):
 def cmd_serve(args):
     port = pool_port(args.port)
     pool = AccountPool()
-    srv = start_proxy_server(pool, host=args.host, port=port, debug=args.debug, timeout=args.timeout)
+    try:
+        srv = start_proxy_server(pool, host=args.host, port=port, debug=args.debug, timeout=args.timeout)
+    except ValueError as e:
+        sys.exit(str(e))
     snap = pool.status_snapshot()
     pool.log(f"listening on http://{args.host}:{port}/  accounts={snap['ready']}/{snap['total']}  active={snap['active'] or '-'}")
 
@@ -1381,11 +1515,11 @@ def pid_alive(pid):
 
 def cmd_start(args):
     port = pool_port(args.port)
+    ensure_private_dir(pool_home())
+    ensure_proxy_secret(pool_home())
     if query_running_proxy(port, "/_pool/status"):
         print(f"ttadk-pool: already running on http://127.0.0.1:{port}/")
         return
-
-    ensure_private_dir(pool_home())
     if args.port:
         cfg = load_config()
         cfg["port"] = int(args.port)

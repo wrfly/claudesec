@@ -11,7 +11,9 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -130,6 +132,33 @@ class ClassifyTests(unittest.TestCase):
         raw = gzip.compress(b"quota exceeded: Daily Limits exceeded. Resets at 2099-12-01T16:00:00Z.")
         text = self.m.decode_error_body(raw, [("Content-Encoding", "gzip")])
         self.assertIn("Daily Limits exceeded", text)
+
+    def test_fallback_reset_ts_before_and_after_16z(self):
+        # 15:56Z without Resets at -> same day 16:00Z (not pushed to next day)
+        t_before = self.m.parse_iso_ts("2026-12-02T15:56:00Z")
+        kind1, ts1 = self.m.classify_upstream_failure(403, "quota exceeded: Daily Limits exceeded", now_ts=t_before)
+        self.assertEqual(kind1, "quota")
+        self.assertEqual(self.m.iso_utc(ts1), "2026-12-02T16:00:00Z")
+
+        # 16:00:30Z without Resets at -> next day 16:00Z
+        t_after = self.m.parse_iso_ts("2026-12-02T16:00:30Z")
+        kind2, ts2 = self.m.classify_upstream_failure(403, "quota exceeded: Daily Limits exceeded", now_ts=t_after)
+        self.assertEqual(kind2, "quota")
+        self.assertEqual(self.m.iso_utc(ts2), "2026-12-03T16:00:00Z")
+
+    def test_refuse_non_loopback_bind_host(self):
+        with tempfile.TemporaryDirectory() as td:
+            pool = self.m.AccountPool(home=Path(td), log_fn=lambda _m: None)
+            for bad in ("0.0.0.0", "192.168.1.10", "::"):
+                with self.assertRaises(ValueError):
+                    self.m.start_proxy_server(pool, host=bad, port=0)
+            r = subprocess.run(
+                [sys.executable, str(POOL_BIN), "serve", "--host", "0.0.0.0", "--port", "0"],
+                env={**os.environ, "TTADK_POOL_HOME": td},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("non-loopback", r.stderr)
 
 
 class ProxyFailoverTests(unittest.TestCase):
@@ -324,9 +353,70 @@ class ProxyFailoverTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([r["auth"] for r in self.seen], ["Bearer at-tokB"])
 
+    def test_upstream_tcp_reset_fails_over_to_next_account(self):
+        # A returns quota 403, B drops TCP before response, C returns 200 -> client gets C
+        (self.pool_home / "config.json").write_text(json.dumps({"order": ["acctA", "acctB", "acctC"]}))
+        make_account(self.pool_home, "acctC", "tokC", "c@bytedance.com", self.upstream_url, ["deepseek-v4.1-flash"])
+        self.pool.reload(force=True)
+
+        def quota_403(h, _m, _b):
+            err = b"quota exceeded: Daily Limits exceeded. Resets at 2099-12-01T16:00:00Z."
+            h.send_response(403)
+            h.send_header("Content-Length", str(len(err)))
+            h.end_headers()
+            h.wfile.write(err)
+
+        def drop_tcp(h, _m, _b):
+            h.close_connection = True
+            h.connection.close()
+
+        self.behaviors["Bearer at-tokA"] = quota_403
+        self.behaviors["Bearer at-tokB"] = drop_tcp
+        status, _, data = self._req(
+            "POST", "/v1/messages",
+            body=json.dumps({"model": "deepseek-v4.1-flash"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["auth"], "Bearer at-tokC")
+        self.assertEqual([r["auth"] for r in self.seen], ["Bearer at-tokA", "Bearer at-tokB", "Bearer at-tokC"])
+
+    def test_upstream_connection_refused_fails_over_to_next_account(self):
+        # Find an unused localhost port so acctA hits ECONNREFUSED
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+        s.close()
+
+        make_account(self.pool_home, "acctA", "tokA", "a@bytedance.com", f"http://127.0.0.1:{dead_port}/", ["deepseek-v4.1-flash"])
+        self.pool.reload(force=True)
+        status, _, data = self._req(
+            "POST", "/v1/messages",
+            body=json.dumps({"model": "deepseek-v4.1-flash"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["auth"], "Bearer at-tokB")
+        self.assertEqual([r["auth"] for r in self.seen], ["Bearer at-tokB"])
+
+    def test_debug_log_omits_query_string_secrets(self):
+        logs = []
+        self.pool.log = logs.append
+        self.proxy.debug = True
+        status, _, _ = self._req(
+            "POST", "/v1/messages?access_token=SENTINEL_QUERY_SECRET_9f3c&beta=true",
+            body=json.dumps({"model": "deepseek-v4.1-flash"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        joined = "\n".join(logs)
+        self.assertIn("POST /v1/messages 200", joined)
+        self.assertNotIn("SENTINEL_QUERY_SECRET_9f3c", joined)
+        self.assertNotIn("access_token", joined)
+
 
 class IsolatedLoginCliTests(unittest.TestCase):
-    def test_login_isolates_home_xdg_suppresses_browser_and_blocks_duplicate_email(self):
+    def test_login_isolates_home_xdg_hardens_perms_redacts_secrets_and_blocks_dup(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pool_home = root / "pool"
@@ -342,14 +432,25 @@ class IsolatedLoginCliTests(unittest.TestCase):
                 "  'BROWSER': os.environ.get('BROWSER'),\n"
                 "  'TTADK_SSO_ENV': os.environ.get('TTADK_SSO_ENV'),\n"
                 "}))\n"
+                "print('debug pre-url at-SECRET_AT_LEAK access_token=RAW_ACCESS_LEAK refresh_token=RAW_REFRESH_LEAK', flush=True)\n"
                 "print('\\x1b[36mLogging in... visit: https://sso.bytedance.com/oauth2/device?user_code=ABCD-1234\\x1b[0m', flush=True)\n"
                 "h = pathlib.Path(os.environ['HOME'])\n"
-                "(h / '.ttadk').mkdir(parents=True, exist_ok=True)\n"
-                "(h / '.ttadk' / 'auth.json').write_text(json.dumps({\n"
+                "td_dir = h / '.ttadk'\n"
+                "dev_dir = h / '.config' / 'bytesso-nodejs'\n"
+                "td_dir.mkdir(parents=True, exist_ok=True)\n"
+                "dev_dir.mkdir(parents=True, exist_ok=True)\n"
+                "os.chmod(td_dir, 0o755)\n"
+                "os.chmod(dev_dir, 0o755)\n"
+                "auth_p = td_dir / 'auth.json'\n"
+                "dev_p = dev_dir / 'device-shared.json'\n"
+                "auth_p.write_text(json.dumps({\n"
                 "  'version': 1,\n"
                 "  'credentials': {'BYTEDANCE_SSO_TOKEN': {'value': 'tok_colleague', 'expires_at': '2099-01-01T00:00:00Z', 'source': 'builtin'}},\n"
                 "  'user_profile': {'user': {'email': 'alice@bytedance.com'}}\n"
                 "}))\n"
+                "dev_p.write_text(json.dumps({'version': 'v1', 'credentials': {}}))\n"
+                "os.chmod(auth_p, 0o644)\n"
+                "os.chmod(dev_p, 0o644)\n"
             )
             fake_ttadk.chmod(0o755)
 
@@ -358,11 +459,15 @@ class IsolatedLoginCliTests(unittest.TestCase):
             env["TTADK_BIN"] = str(fake_ttadk)
             env["TTADK_POOL_UPSTREAM"] = "http://127.0.0.1:9/"  # fast local fail, no external network in test
             env["DISPLAY"] = ":99"  # must be stripped so local Chrome is never opened
-            r = subprocess.run([sys.executable, str(POOL_BIN), "login", "--env", "TT"],
+            r = subprocess.run([sys.executable, str(POOL_BIN), "login", "--env", "TT", "--verbose"],
                                env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("https://sso.bytedance.com/oauth2/device?user_code=ABCD-1234", r.stdout)
             self.assertIn("Saved account 'alice'", r.stdout)
+            # Secrets printed by child stdout must NEVER appear in stdout or stderr
+            combined = r.stdout + "\n" + r.stderr
+            for leak in ("SECRET_AT_LEAK", "RAW_ACCESS_LEAK", "RAW_REFRESH_LEAK"):
+                self.assertNotIn(leak, combined)
 
             seen_env = json.loads(env_dump.read_text())
             self.assertTrue(seen_env["HOME"].startswith(str(pool_home)))
@@ -370,7 +475,15 @@ class IsolatedLoginCliTests(unittest.TestCase):
             self.assertIsNone(seen_env["DISPLAY"])
             self.assertEqual(seen_env["BROWSER"], "/bin/true")
             self.assertEqual(seen_env["TTADK_SSO_ENV"], "TT")
-            self.assertTrue((pool_home / "accounts" / "alice" / ".ttadk" / "auth.json").exists())
+
+            acct_dir = pool_home / "accounts" / "alice"
+            auth_file = acct_dir / ".ttadk" / "auth.json"
+            dev_file = acct_dir / ".config" / "bytesso-nodejs" / "device-shared.json"
+            self.assertEqual(stat.S_IMODE(acct_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((acct_dir / ".ttadk").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((acct_dir / ".config" / "bytesso-nodejs").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(auth_file.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(dev_file.stat().st_mode), 0o600)
 
             # Logging in the same email under another alias must be rejected to catch cookie reuse
             r2 = subprocess.run([sys.executable, str(POOL_BIN), "login", "bob"],
@@ -378,6 +491,21 @@ class IsolatedLoginCliTests(unittest.TestCase):
             self.assertNotEqual(r2.returncode, 0)
             self.assertIn("alice@bytedance.com", r2.stderr)
             self.assertFalse((pool_home / "accounts" / "bob").exists())
+
+            # Failing login must also redact secrets in the error tail
+            bad_ttadk = root / "bad-ttadk"
+            bad_ttadk.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "print('boom at-FAIL_SECRET_XYZ', flush=True)\n"
+                "sys.exit(1)\n"
+            )
+            bad_ttadk.chmod(0o755)
+            env["TTADK_BIN"] = str(bad_ttadk)
+            r3 = subprocess.run([sys.executable, str(POOL_BIN), "login", "charlie"],
+                                env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(r3.returncode, 0)
+            self.assertNotIn("FAIL_SECRET_XYZ", r3.stdout + "\n" + r3.stderr)
 
 
 class ClaudesecIntegrationTests(unittest.TestCase):
@@ -394,15 +522,17 @@ class ClaudesecIntegrationTests(unittest.TestCase):
         self.proxy = self.m.start_proxy_server(self.pool, port=0)
         threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
         self.port = self.proxy.server_address[1]
-        self.saved_env = os.environ.get("TTADK_POOL_PORT")
+        self.saved_env = {k: os.environ.get(k) for k in ("TTADK_POOL_PORT", "TTADK_POOL_HOME")}
         os.environ["TTADK_POOL_PORT"] = str(self.port)
+        os.environ["TTADK_POOL_HOME"] = str(self.pool_home)
         self.cs = load_claudesec(self.state)
 
     def tearDown(self):
-        if self.saved_env is None:
-            os.environ.pop("TTADK_POOL_PORT", None)
-        else:
-            os.environ["TTADK_POOL_PORT"] = self.saved_env
+        for k, v in self.saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self.proxy.shutdown()
         self.proxy.server_close()
         self.tmp.cleanup()
@@ -431,6 +561,35 @@ class ClaudesecIntegrationTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             self.cs.TTADK_RUNTIMES["claude"].preflight("deepseek-v4.1-flash")
         self.assertIn("ttadk-pool start", str(ctx.exception))
+
+    def test_impostor_status_server_rejected_in_auto_and_on_modes(self):
+        # An unprivileged local process mimicking /_pool/status without knowing proxy.secret
+        def impostor_handle(h, _m, _b):
+            out = json.dumps({"accounts": [], "ready": 0, "total": 0, "proof": "0" * 64}).encode()
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(out)))
+            h.end_headers()
+            h.wfile.write(out)
+
+        impostor = start_fake_llmbox(impostor_handle)
+        try:
+            os.environ["TTADK_POOL_PORT"] = str(impostor.server_address[1])
+            d = self.root / "w"
+            d.mkdir(exist_ok=True)
+            # auto mode must reject impostor and fall back to direct ttadk (no TTADK_LLMBOX_URL)
+            (self.state / "config.json").write_text(json.dumps({"language": "en", "ttadk_pool": "auto"}))
+            cfg = self.cs.config()
+            self.assertNotIn("TTADK_LLMBOX_URL", self.cs.TTADK_RUNTIMES["claude"].command("w", "deepseek-v4.1-flash", d, cfg))
+            self.assertNotIn("TTADK_LLMBOX_URL", self.cs.TTADK_RUNTIMES["codex"].command("w", "gpt-6.1-sol", d, cfg))
+            # on mode must still fail preflight rather than silently falling back
+            (self.state / "config.json").write_text(json.dumps({"language": "en", "ttadk_pool": True}))
+            with self.assertRaises(SystemExit) as ctx:
+                self.cs.TTADK_RUNTIMES["claude"].preflight("deepseek-v4.1-flash")
+            self.assertIn("ttadk-pool start", str(ctx.exception))
+        finally:
+            impostor.shutdown()
+            impostor.server_close()
 
 
 if __name__ == "__main__":

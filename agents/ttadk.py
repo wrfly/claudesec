@@ -21,9 +21,27 @@ def ttadk_pool_config():
     return "auto", port
 
 
+def ttadk_pool_secret():
+    base = Path(os.environ.get("TTADK_POOL_HOME") or Path.home() / ".ttadk-pool")
+    try:
+        val = (base / "proxy.secret").read_text(encoding="utf-8").strip()
+        return val if len(val) >= 32 else None
+    except OSError:
+        return None
+
+
 def ttadk_pool_status(port):
-    """Query the local ttadk-pool proxy, or None if not running."""
+    """Query the local ttadk-pool proxy and verify its HMAC proof, or None if absent/untrusted."""
+    import hmac as _hmac
     import http.client
+    secret = ttadk_pool_secret()
+    if not secret:
+        return None
+    expected = _hmac.new(
+        secret.encode("utf-8"),
+        f"ttadk-pool:status:v1:{int(port)}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
     conn = None
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.3)
@@ -32,7 +50,11 @@ def ttadk_pool_status(port):
         if resp.status != 200:
             return None
         data = json.loads(resp.read().decode("utf-8"))
-        return data if isinstance(data, dict) and "accounts" in data else None
+        if not (isinstance(data, dict) and "accounts" in data and isinstance(data.get("proof"), str)):
+            return None
+        if not _hmac.compare_digest(data["proof"], expected):
+            return None
+        return data
     except (OSError, ValueError, http.client.HTTPException):
         return None
     finally:

@@ -5,6 +5,56 @@
 # the one it started on: its conversation belongs to it. `ttadk models` lists what there is.
 
 TTADK_CODEX_MODEL = re.compile(r"(gpt|o\d|codex)\b", re.I)
+TTADK_POOL_PORT = 18791
+
+
+def ttadk_pool_config():
+    """Return (mode, port): mode is 'off' | 'auto' | 'on'."""
+    val = config().get("ttadk_pool", "auto")
+    if val is False or val in (None, "", "off", "false"):
+        return "off", TTADK_POOL_PORT
+    if isinstance(val, int) and not isinstance(val, bool):
+        return "on", val
+    port = int(os.environ.get("TTADK_POOL_PORT") or TTADK_POOL_PORT)
+    if val is True or val in ("on", "true"):
+        return "on", port
+    return "auto", port
+
+
+def ttadk_pool_status(port):
+    """Query the local ttadk-pool proxy, or None if not running."""
+    import http.client
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.3)
+        conn.request("GET", "/_pool/status")
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.read().decode("utf-8"))
+        return data if isinstance(data, dict) and "accounts" in data else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+
+def ttadk_pool_env_prefix():
+    """When ttadk-pool is running (or forced on), route ttadk through it via TTADK_LLMBOX_URL."""
+    mode, port = ttadk_pool_config()
+    if mode == "off":
+        return []
+    if mode == "on" or ttadk_pool_status(port) is not None:
+        return ["env", f"TTADK_LLMBOX_URL=http://127.0.0.1:{port}/"]
+    return []
+
+
+def ttadk_pool_preflight():
+    mode, port = ttadk_pool_config()
+    if mode == "on" and ttadk_pool_status(port) is None:
+        sys.exit(f"ttadk_pool is enabled, but ttadk-pool is not answering on 127.0.0.1:{port}: run `ttadk-pool start`")
 
 
 @register_agent
@@ -14,8 +64,15 @@ class Ttadk(Agent):
     model_key = "ttadk_worker_model"
 
     def ready(self):
-        return tr(f"{shutil.which('ttadk')}，默认 {config()['ttadk_worker_model']}；gpt-* 跑 Codex，其余跑 Claude Code",
+        base = tr(f"{shutil.which('ttadk')}，默认 {config()['ttadk_worker_model']}；gpt-* 跑 Codex，其余跑 Claude Code",
                   f"{shutil.which('ttadk')}, default {config()['ttadk_worker_model']}; gpt-* runs Codex, the rest Claude Code")
+        mode, port = ttadk_pool_config()
+        if mode != "off":
+            snap = ttadk_pool_status(port)
+            if snap is not None:
+                base += tr(f"；账号池 {snap['ready']}/{snap['total']} 可用（当前 {snap.get('active') or '-'}）",
+                           f"; pool {snap['ready']}/{snap['total']} ready (active {snap.get('active') or '-'})")
+        return base
 
     def runtime(self, model, recorded=None):
         kind = recorded or ("codex" if TTADK_CODEX_MODEL.match(model or "") else "claude")
@@ -33,8 +90,11 @@ class TtadkCodex(Codex):
     def lacking(self):
         return ""  # ttadk's endpoint, not codex's own login
 
+    def preflight(self, model=None):
+        ttadk_pool_preflight()
+
     def launcher(self, model):
-        return ["ttadk", "codex", "--mode", "ttadk-only", "-m", model, "--skip-check", "--"]
+        return [*ttadk_pool_env_prefix(), "ttadk", "codex", "--mode", "ttadk-only", "-m", model, "--skip-check", "--"]
 
 
 class TtadkClaude(ClaudeCode):
@@ -48,8 +108,11 @@ class TtadkClaude(ClaudeCode):
     def available(self):
         return Agent.available(self)
 
+    def preflight(self, model=None):
+        ttadk_pool_preflight()
+
     def launcher(self, model):
-        return ["ttadk", "claude", "-m", model, "--skip-check", "--"]
+        return [*ttadk_pool_env_prefix(), "ttadk", "claude", "-m", model, "--skip-check", "--"]
 
 
 TTADK_RUNTIMES = {"codex": TtadkCodex(), "claude": TtadkClaude()}

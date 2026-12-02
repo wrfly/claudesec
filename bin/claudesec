@@ -141,6 +141,7 @@ DEFAULT_CONFIG = {
     "cursor": "auto",
     "codex": "auto",
     "ttadk": "auto",
+    "ttadk_pool": "auto",             # "auto": route ttadk via local ttadk-pool proxy when running; true: require it; false: off
     "ferry": "auto",
     # Runaway alerts for workers without a budget of their own: spent more than this share of the
     # budget window's cap, or more than runaway_usd since a report runaway_quiet_minutes ago.

@@ -1,0 +1,1515 @@
+#!/usr/bin/env python3
+"""ttadk-pool: multi-account manager and local failover proxy for ByteDance's ttadk.
+
+ttadk stores a single SSO token in ~/.ttadk/auth.json (plus @bytesso/device's cache in
+~/.config/bytesso-nodejs/device-shared.json) and injects it statically into Claude Code / Codex at
+launch. When that account's daily LLMBox quota runs out (HTTP 403 "quota exceeded: Daily Limits
+exceeded. Resets at ..."), every running worker stalls until the next reset.
+
+ttadk-pool solves both halves without modifying ttadk itself:
+
+1. Multi-account login (isolated HOME + XDG_CONFIG_HOME):
+     ttadk-pool import-current [alias]       # copy current ~/.ttadk login into the pool (read-only)
+     ttadk-pool login [alias] [--env CN|TT]  # print SSO Device Flow URL (can be sent to a colleague
+                                             # or opened in an incognito window; never opens local browser)
+
+2. Seamless failover proxy via TTADK_LLMBOX_URL=http://127.0.0.1:<port>/:
+     ttadk-pool start [--port 18791]         # background proxy daemon (shared across all workers)
+     ttadk-pool status                       # account pool health, cooldowns, token expiry
+     ttadk-pool use <alias>                  # switch preferred active account
+     ttadk-pool reset [alias|--all]          # clear cooldown / auth_invalid markers
+     ttadk-pool order <a1> <a2> ...          # set failover priority order
+     ttadk-pool probe [alias]                # refresh each account's upstream URL & model list
+     ttadk-pool remove <alias>               # remove an account from the pool
+     ttadk-pool stop                         # stop background proxy daemon
+
+When an upstream LLMBox request returns HTTP 403 with "quota exceeded" / "Daily Limits exceeded",
+the proxy parses "Resets at <ISO-UTC>", cools down that account until reset, switches to the next
+healthy account that serves the requested model, and replays the request in-place before writing
+any response headers to the client. Non-quota 403s (such as Claude Code auto-mode classifier's
+"403 model not allowed") are passed straight through without switching accounts.
+
+Only the Python standard library is used.
+"""
+import argparse
+import datetime as dt
+import glob
+import gzip
+import hashlib
+import http.client
+import http.server
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import socketserver
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_PORT = 18791
+DEFAULT_TIMEOUT = 600
+CONNECT_TIMEOUT = 15
+RELOAD_INTERVAL_S = 2.0
+
+# Matches ttadk's DOMAIN_PRIORITY_ORDER in core/utils/sso.js
+LLMBOX_DOMAINS = [
+    "https://llmbox-global.byteintl.net/",
+    "https://llmbox.tiktok-row.net/",
+    "https://llmbox.bytedance.net/",
+    "https://llmbox.byteintl.net/",
+]
+
+HOP_BY_HOP = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade",
+})
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+SSO_URL_RE = re.compile(r"https?://[^\s<>\"']*sso[^\s<>\"']+", re.I)
+QUOTA_403_RE = re.compile(
+    r"quota\s+exceeded|daily\s+limits?\s+exceeded|usage\s+limit\s+exceeded",
+    re.I,
+)
+MODEL_NOT_ALLOWED_RE = re.compile(r"model\s+not\s+allowed", re.I)
+INVALID_TOKEN_RE = re.compile(
+    r"invalid[\s_]+token|unauthorized|token\s+expired|expired\s+token",
+    re.I,
+)
+RESETS_AT_RE = re.compile(
+    r"resets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
+    re.I,
+)
+ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+# ---------- paths & atomic I/O ----------
+
+def pool_home():
+    return Path(os.environ.get("TTADK_POOL_HOME") or Path.home() / ".ttadk-pool")
+
+
+def pool_port(override=None):
+    raw = override or os.environ.get("TTADK_POOL_PORT")
+    if raw:
+        return int(raw)
+    cfg = load_config()
+    return int(cfg.get("port") or DEFAULT_PORT)
+
+
+def ensure_private_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def atomic_write_json(path, data, mode=0o600):
+    ensure_private_dir(path.parent)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json_safe(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {} if default is None else default
+
+
+def load_config():
+    cfg = read_json_safe(pool_home() / "config.json", {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    return {
+        "port": int(cfg.get("port") or DEFAULT_PORT),
+        "order": list(cfg.get("order") or []),
+        "disabled": list(cfg.get("disabled") or []),
+    }
+
+
+def save_config(cfg):
+    atomic_write_json(pool_home() / "config.json", cfg)
+
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso_utc(ts=None):
+    if ts is None:
+        return utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_ts(text):
+    if not text:
+        return None
+    try:
+        s = str(text).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def next_daily_reset_ts(now_ts=None):
+    """LLMBox daily quotas reset at 16:00Z (00:00 UTC+8). Fallback when body omits Resets at."""
+    now_dt = dt.datetime.fromtimestamp(now_ts or time.time(), tz=dt.timezone.utc)
+    candidate = now_dt.replace(hour=16, minute=0, second=0, microsecond=0)
+    if candidate.timestamp() <= now_dt.timestamp() + 300:
+        candidate += dt.timedelta(days=1)
+    return candidate.timestamp()
+
+
+def normalize_token(token):
+    t = (token or "").strip()
+    return t[3:] if t.startswith("at-") else t
+
+
+def token_fingerprint(token):
+    norm = normalize_token(token)
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def sanitize_alias(raw):
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (raw or "").strip()).strip(".-")
+    if not cleaned:
+        cleaned = f"acct-{int(time.time())}"
+    return cleaned[:64]
+
+
+def find_ttadk_bin():
+    explicit = os.environ.get("TTADK_BIN")
+    if explicit and os.access(explicit, os.X_OK):
+        return explicit
+    found = shutil.which("ttadk")
+    if found:
+        return found
+    # Non-interactive shells may not have nvm on PATH
+    candidates = sorted(glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin/ttadk")), reverse=True)
+    for c in candidates:
+        if os.access(c, os.X_OK):
+            return c
+    return None
+
+
+# ---------- account reading & probing ----------
+
+def account_dir(alias):
+    return pool_home() / "accounts" / alias
+
+
+def read_account_credentials(acct_path):
+    """Read token, email, and expiry timestamps from an isolated account directory."""
+    auth_path = acct_path / ".ttadk" / "auth.json"
+    device_path = acct_path / ".config" / "bytesso-nodejs" / "device-shared.json"
+    meta_path = acct_path / "meta.json"
+
+    auth = read_json_safe(auth_path, {})
+    cred = (auth.get("credentials") or {}).get("BYTEDANCE_SSO_TOKEN") or {}
+    token = normalize_token(cred.get("value") or "")
+    auth_expires_ts = parse_iso_ts(cred.get("expires_at"))
+
+    profile = (auth.get("user_profile") or {}).get("user") or {}
+    email = profile.get("email") or ""
+
+    # Read 30-day real SSO expiry from @bytesso/device cache when available
+    sso_expires_ts = None
+    sso_env = ""
+    device = read_json_safe(device_path, {})
+    for issuer, clients in (device.get("credentials") or {}).items():
+        if not isinstance(clients, dict):
+            continue
+        for entry in clients.values():
+            if not isinstance(entry, dict):
+                continue
+            dev_tok = normalize_token(entry.get("access_token") or "")
+            if not token and dev_tok:
+                token = dev_tok
+            if dev_tok and dev_tok == token:
+                exp = entry.get("expires_at")
+                if isinstance(exp, (int, float)) and exp > 0:
+                    sso_expires_ts = float(exp)
+                if "tiktok-intl" in issuer:
+                    sso_env = "TT"
+                elif "test-sso" in issuer:
+                    sso_env = "TEST"
+                else:
+                    sso_env = "CN"
+
+    meta = read_json_safe(meta_path, {})
+    if not email:
+        email = meta.get("email") or ""
+    if not sso_env:
+        sso_env = meta.get("sso_env") or "CN"
+
+    mtime = 0.0
+    for p in (auth_path, device_path, meta_path):
+        try:
+            mtime = max(mtime, p.stat().st_mtime)
+        except OSError:
+            pass
+
+    return {
+        "alias": acct_path.name,
+        "path": acct_path,
+        "token": token,
+        "fingerprint": token_fingerprint(token),
+        "email": email,
+        "sso_env": sso_env,
+        "auth_expires_ts": auth_expires_ts,
+        "sso_expires_ts": sso_expires_ts,
+        "upstream_base_url": meta.get("upstream_base_url") or LLMBOX_DOMAINS[0],
+        "models": list(meta.get("models") or []),
+        "mtime": mtime,
+    }
+
+
+def probe_account_models(token, domains=None, timeout=5):
+    """Query GET /v1/models across LLMBox domains (read-only; does not spend inference quota).
+    Returns (primary_base_url, sorted_model_ids, error_or_None)."""
+    norm = normalize_token(token)
+    if not norm:
+        return None, [], "missing token"
+    targets = list(domains or (
+        [u.strip() for u in os.environ.get("TTADK_POOL_UPSTREAM", "").split(",") if u.strip()]
+        or LLMBOX_DOMAINS
+    ))
+    headers = {
+        "Authorization": f"Bearer at-{norm}",
+        "Accept": "application/json",
+        "x-source": os.environ.get("TTADK_X_SOURCE") or "ttadk",
+    }
+    models = []
+    seen = set()
+    primary_url = None
+    saw_401 = False
+    http_responses = 0
+    for base in targets:
+        url = base.rstrip("/") + "/v1/models"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                http_responses += 1
+                raw = r.read()
+                if r.headers.get("Content-Encoding", "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                data = json.loads(raw.decode("utf-8", "replace"))
+                items = data.get("data") if isinstance(data, dict) else None
+                if isinstance(items, list) and items:
+                    if primary_url is None:
+                        primary_url = base if base.endswith("/") else base + "/"
+                    for item in items:
+                        mid = item.get("id") if isinstance(item, dict) else None
+                        if mid and mid not in seen:
+                            seen.add(mid)
+                            models.append(mid)
+        except urllib.error.HTTPError as e:
+            http_responses += 1
+            if e.code == 401:
+                saw_401 = True
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+    if primary_url:
+        return primary_url, models, None
+    if saw_401 and http_responses > 0:
+        return None, [], "401 invalid token"
+    return None, [], "no LLMBox domain returned models"
+
+
+# ---------- error classification ----------
+
+def decode_error_body(raw_bytes, headers):
+    if not raw_bytes:
+        return ""
+    enc = ""
+    for k, v in headers:
+        if k.lower() == "content-encoding":
+            enc = v.lower()
+            break
+    data = raw_bytes
+    if "gzip" in enc:
+        try:
+            data = gzip.decompress(raw_bytes)
+        except OSError:
+            pass
+    return data.decode("utf-8", "replace")
+
+
+def classify_upstream_failure(status, body_text, now_ts=None):
+    """Classify whether an upstream HTTP failure should trigger account failover.
+
+    Returns one of:
+      ("quota", reset_ts)     -> cool down account until reset_ts, switch & retry
+      ("auth", None)          -> mark account auth_invalid, switch & retry
+      ("passthrough", None)   -> do NOT switch accounts; return response as-is
+    """
+    text = body_text or ""
+    if status == 403:
+        # Critical: Claude Code auto-mode classifier probes claude-sonnet-5 and expects
+        # 403 "model not allowed" so it falls back to the session model. Never switch on it.
+        if MODEL_NOT_ALLOWED_RE.search(text) and not QUOTA_403_RE.search(text):
+            return "passthrough", None
+        if QUOTA_403_RE.search(text):
+            m = RESETS_AT_RE.search(text)
+            reset_ts = parse_iso_ts(m.group(1)) if m else None
+            if reset_ts is None or reset_ts <= (now_ts or time.time()):
+                reset_ts = next_daily_reset_ts(now_ts)
+            return "quota", reset_ts
+        return "passthrough", None
+    if status == 401:
+        if INVALID_TOKEN_RE.search(text) or not text.strip():
+            return "auth", None
+        return "passthrough", None
+    return "passthrough", None
+
+
+# ---------- Account Pool state machine ----------
+
+class AccountPool:
+    def __init__(self, home=None, log_fn=None):
+        self.home = Path(home) if home else pool_home()
+        self.log = log_fn or (lambda msg: sys.stderr.write(f"[ttadk-pool] {msg}\n"))
+        self._lock = threading.RLock()
+        self._accounts = {}       # alias -> cred dict
+        self._order = []          # ordered aliases
+        self._disabled = set()
+        self._active = None       # current preferred alias (sticky failover)
+        self._cooldown = {}       # alias -> {"until": ts, "reason": str}
+        self._auth_invalid = {}   # alias -> {"at": ts, "reason": str}
+        self._stats = {}          # alias -> {"ok": int, "failover": int}
+        self._fingerprints = {}   # alias -> last seen fingerprint (to detect re-login)
+        self._last_reload = 0.0
+        self._last_state_save = 0.0
+        self._load_state()
+        self.reload(force=True)
+
+    def _state_path(self):
+        return self.home / "state.json"
+
+    def _config_path(self):
+        return self.home / "config.json"
+
+    def _accounts_dir(self):
+        return self.home / "accounts"
+
+    def _load_state(self):
+        st = read_json_safe(self._state_path(), {})
+        if not isinstance(st, dict):
+            return
+        self._active = st.get("active")
+        self._cooldown = dict(st.get("cooldown") or {})
+        self._auth_invalid = dict(st.get("auth_invalid") or {})
+        self._stats = dict(st.get("stats") or {})
+        self._fingerprints = dict(st.get("fingerprints") or {})
+
+    def _save_state(self):
+        data = {
+            "active": self._active,
+            "cooldown": self._cooldown,
+            "auth_invalid": self._auth_invalid,
+            "stats": self._stats,
+            "fingerprints": self._fingerprints,
+            "updated_at": iso_utc(),
+        }
+        try:
+            atomic_write_json(self._state_path(), data)
+            self._last_state_save = time.time()
+        except OSError as e:
+            self.log(f"warn: failed to write state.json: {e}")
+
+    def reload(self, force=False):
+        with self._lock:
+            now = time.time()
+            if not force and (now - self._last_reload) < RELOAD_INTERVAL_S:
+                return
+            self._last_reload = now
+
+            cfg = read_json_safe(self._config_path(), {})
+            cfg_order = list(cfg.get("order") or []) if isinstance(cfg, dict) else []
+            self._disabled = set(cfg.get("disabled") or []) if isinstance(cfg, dict) else set()
+
+            acct_root = self._accounts_dir()
+            discovered = {}
+            if acct_root.is_dir():
+                for child in sorted(acct_root.iterdir()):
+                    if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    info = read_account_credentials(child)
+                    if info["token"]:
+                        discovered[child.name] = info
+
+            # Detect hot-relogin (token fingerprint changed) -> clear stale auth_invalid & cooldown
+            state_changed = False
+            for alias, info in discovered.items():
+                fp = info["fingerprint"]
+                prev_fp = self._fingerprints.get(alias)
+                if prev_fp and prev_fp != fp:
+                    self.log(f"reloaded fresh token for account '{alias}' ({info['email'] or 'unknown'}); clearing cooldown/invalid")
+                    self._auth_invalid.pop(alias, None)
+                    self._cooldown.pop(alias, None)
+                    state_changed = True
+                if prev_fp != fp:
+                    self._fingerprints[alias] = fp
+                    state_changed = True
+
+            # Order: config order first, then any newly discovered directories alphabetically
+            ordered = [a for a in cfg_order if a in discovered]
+            for a in sorted(discovered):
+                if a not in ordered:
+                    ordered.append(a)
+
+            self._accounts = discovered
+            self._order = ordered
+            if self._active not in discovered:
+                self._active = ordered[0] if ordered else None
+                state_changed = True
+
+            # Drop expired cooldowns
+            for alias in list(self._cooldown):
+                until = (self._cooldown.get(alias) or {}).get("until") or 0
+                if until <= now:
+                    self._cooldown.pop(alias, None)
+                    state_changed = True
+
+            if state_changed:
+                self._save_state()
+
+    def _is_expired(self, info, now_ts):
+        # Prefer the real 30-day SSO expiry if known; otherwise fall back to auth.json's expiry.
+        exp = info["sso_expires_ts"] or info["auth_expires_ts"]
+        return bool(exp and exp <= now_ts)
+
+    def _account_state(self, alias, now_ts=None):
+        now_ts = now_ts or time.time()
+        info = self._accounts.get(alias)
+        if not info:
+            return "missing"
+        if alias in self._disabled:
+            return "disabled"
+        if alias in self._auth_invalid:
+            return "auth_invalid"
+        if self._is_expired(info, now_ts):
+            return "expired"
+        cd = self._cooldown.get(alias)
+        if cd and (cd.get("until") or 0) > now_ts:
+            return "cooldown"
+        return "ready"
+
+    def _supports_model(self, info, model):
+        if not model:
+            return True
+        models = info.get("models") or []
+        if not models:
+            return True  # unknown catalog -> allow
+        base = model[:-4] if model.endswith("[1m]") else model
+        return model in models or base in models
+
+    def pick_account(self, model=None, exclude=None, allow_cooldown=False):
+        """Select the best available account (sticky on active to preserve prompt cache)."""
+        exclude = set(exclude or ())
+        with self._lock:
+            self.reload()
+            now_ts = time.time()
+            # Clear any expired cooldowns immediately
+            cleared = False
+            for a in list(self._cooldown):
+                if (self._cooldown[a].get("until") or 0) <= now_ts:
+                    self._cooldown.pop(a, None)
+                    cleared = True
+            if cleared:
+                self._save_state()
+
+            # Build candidate order: active first, then remaining in configured order
+            order = []
+            if self._active and self._active in self._accounts:
+                order.append(self._active)
+            for a in self._order:
+                if a not in order:
+                    order.append(a)
+
+            def eligible(a, require_model_match, include_cooldown):
+                if a in exclude:
+                    return False
+                st = self._account_state(a, now_ts)
+                if st == "ready":
+                    pass
+                elif include_cooldown and st == "cooldown":
+                    pass
+                else:
+                    return False
+                if require_model_match and not self._supports_model(self._accounts[a], model):
+                    return False
+                return True
+
+            # Pass 1: ready & model-matched
+            for a in order:
+                if eligible(a, True, False):
+                    return self._accounts[a]
+            # Pass 2: ready & any model (important for auto-mode classifier probing claude-sonnet-5
+            # or newly released models not yet in cached meta.json)
+            if model:
+                for a in order:
+                    if eligible(a, False, False):
+                        return self._accounts[a]
+            # Pass 3 (optional, for GET /v1/models): allow cooled-down accounts so ttadk startup
+            # doesn't hang when daily inference quota is exhausted
+            if allow_cooldown:
+                for a in order:
+                    if eligible(a, False, True):
+                        return self._accounts[a]
+            return None
+
+    def record_success(self, alias):
+        with self._lock:
+            st = self._stats.setdefault(alias, {"ok": 0, "failover": 0})
+            st["ok"] = int(st.get("ok") or 0) + 1
+            active_changed = self._active != alias and alias in self._accounts
+            if active_changed:
+                self._active = alias
+            if active_changed or (time.time() - self._last_state_save) >= 10.0:
+                self._save_state()
+
+    def mark_cooldown(self, alias, until_ts, reason="403 quota exceeded"):
+        with self._lock:
+            self._cooldown[alias] = {"until": float(until_ts), "reason": reason}
+            st = self._stats.setdefault(alias, {"ok": 0, "failover": 0})
+            st["failover"] = int(st.get("failover") or 0) + 1
+            old_active = self._active
+            nxt = self._next_ready_after(alias)
+            if self._active == alias and nxt:
+                self._active = nxt
+            self._save_state()
+            self.log(
+                f"account '{alias}' cooled down until {iso_utc(until_ts)} ({reason})"
+                + (f"; switched active {old_active} -> {self._active}" if old_active != self._active else "")
+            )
+
+    def mark_auth_invalid(self, alias, reason="401 invalid token"):
+        with self._lock:
+            self._auth_invalid[alias] = {"at": time.time(), "reason": reason}
+            st = self._stats.setdefault(alias, {"ok": 0, "failover": 0})
+            st["failover"] = int(st.get("failover") or 0) + 1
+            old_active = self._active
+            nxt = self._next_ready_after(alias)
+            if self._active == alias and nxt:
+                self._active = nxt
+            self._save_state()
+            self.log(
+                f"account '{alias}' marked auth_invalid ({reason}); re-run: ttadk-pool login {alias}"
+                + (f"; switched active {old_active} -> {self._active}" if old_active != self._active else "")
+            )
+
+    def _next_ready_after(self, current):
+        now_ts = time.time()
+        if not self._order:
+            return None
+        try:
+            idx = self._order.index(current)
+            rotated = self._order[idx + 1:] + self._order[:idx]
+        except ValueError:
+            rotated = list(self._order)
+        for a in rotated:
+            if self._account_state(a, now_ts) == "ready":
+                return a
+        return None
+
+    def set_active(self, alias):
+        with self._lock:
+            self.reload(force=True)
+            if alias not in self._accounts:
+                raise KeyError(f"unknown account: {alias}")
+            self._active = alias
+            self._save_state()
+
+    def reset(self, alias=None):
+        with self._lock:
+            self.reload(force=True)
+            if alias:
+                if alias not in self._accounts:
+                    raise KeyError(f"unknown account: {alias}")
+                self._cooldown.pop(alias, None)
+                self._auth_invalid.pop(alias, None)
+            else:
+                self._cooldown.clear()
+                self._auth_invalid.clear()
+            self._save_state()
+
+    def status_snapshot(self):
+        with self._lock:
+            self.reload(force=True)
+            now_ts = time.time()
+            items = []
+            ready_count = 0
+            for alias in self._order:
+                info = self._accounts[alias]
+                st = self._account_state(alias, now_ts)
+                if st == "ready":
+                    ready_count += 1
+                cd = self._cooldown.get(alias)
+                ai = self._auth_invalid.get(alias)
+                items.append({
+                    "alias": alias,
+                    "email": info["email"],
+                    "sso_env": info["sso_env"],
+                    "active": alias == self._active,
+                    "state": st,
+                    "upstream_base_url": info["upstream_base_url"],
+                    "model_count": len(info["models"]),
+                    "auth_expires_at": iso_utc(info["auth_expires_ts"]) if info["auth_expires_ts"] else None,
+                    "sso_expires_at": iso_utc(info["sso_expires_ts"]) if info["sso_expires_ts"] else None,
+                    "cooldown_until": iso_utc(cd["until"]) if cd and (cd.get("until") or 0) > now_ts else None,
+                    "cooldown_reason": cd.get("reason") if cd and (cd.get("until") or 0) > now_ts else None,
+                    "auth_invalid_reason": ai.get("reason") if ai else None,
+                    "stats": dict(self._stats.get(alias) or {"ok": 0, "failover": 0}),
+                })
+            return {
+                "active": self._active,
+                "total": len(items),
+                "ready": ready_count,
+                "accounts": items,
+                "timestamp": iso_utc(now_ts),
+            }
+
+
+# ---------- HTTP/HTTPS reverse proxy ----------
+
+def parse_proxy_for(host):
+    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    low_host = host.lower()
+    for rule in (r.strip().lower() for r in no_proxy.split(",") if r.strip()):
+        rule_host = rule.split(":")[0]
+        if rule_host == "*" or low_host == rule_host:
+            return None
+        if rule_host.startswith(".") and (low_host.endswith(rule_host) or low_host == rule_host[1:]):
+            return None
+        if low_host.endswith("." + rule_host):
+            return None
+    raw = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    if not raw.strip():
+        return None
+    parsed = urllib.parse.urlparse(raw.strip())
+    if parsed.hostname:
+        return parsed
+    return None
+
+
+def open_upstream_connection(base_url, req_path, method, headers, body, timeout=DEFAULT_TIMEOUT):
+    """Send one HTTP/HTTPS request to upstream LLMBox and return (conn, HTTPResponse)."""
+    parsed = urllib.parse.urlparse(base_url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    # Normalize path joining while keeping query string intact
+    base_prefix = parsed.path.rstrip("/")
+    rel = req_path if req_path.startswith("/") else "/" + req_path
+    full_path = (base_prefix + rel) if base_prefix else rel
+
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        proxy = parse_proxy_for(host)
+        if proxy:
+            conn = http.client.HTTPSConnection(proxy.hostname, proxy.port or 8080, timeout=CONNECT_TIMEOUT, context=ctx)
+            conn.set_tunnel(host, port)
+        else:
+            conn = http.client.HTTPSConnection(host, port, timeout=CONNECT_TIMEOUT, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=CONNECT_TIMEOUT)
+
+    conn.connect()
+    if conn.sock:
+        conn.sock.settimeout(timeout)
+
+    fwd_headers = {}
+    for k, v in headers:
+        lk = k.lower()
+        if lk in HOP_BY_HOP or lk in ("host", "content-length", "authorization", "x-api-key"):
+            continue
+        fwd_headers[k] = v
+    fwd_headers["Host"] = parsed.netloc
+    if body is not None:
+        fwd_headers["Content-Length"] = str(len(body))
+    return conn, full_path, fwd_headers
+
+
+class ProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class ProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ttadk-pool"
+
+    def log_message(self, fmt, *args):
+        if getattr(self.server, "debug", False):
+            self.server.pool.log(fmt % args)
+
+    def _read_request_body(self):
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks = []
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    break
+                size_str = line.split(b";", 1)[0].strip()
+                if not size_str:
+                    continue
+                size = int(size_str, 16)
+                if size == 0:
+                    # consume trailing headers / final CRLF
+                    while True:
+                        trailer = self.rfile.readline()
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)  # CRLF
+            return b"".join(chunks)
+        length = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _send_json(self, status, payload):
+        raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+        self.close_connection = True
+
+    def _handle_control(self, method, body):
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+        if path == "/_pool/status" and method == "GET":
+            self._send_json(200, self.server.pool.status_snapshot())
+            return True
+        if path == "/_pool/use" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+                alias = req.get("alias")
+                self.server.pool.set_active(alias)
+                self._send_json(200, self.server.pool.status_snapshot())
+            except (ValueError, KeyError) as e:
+                self._send_json(400, {"error": str(e)})
+            return True
+        if path == "/_pool/reset" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+                self.server.pool.reset(req.get("alias"))
+                self._send_json(200, self.server.pool.status_snapshot())
+            except (ValueError, KeyError) as e:
+                self._send_json(400, {"error": str(e)})
+            return True
+        return False
+
+    def _extract_model(self, body):
+        if not body:
+            return None
+        ct = (self.headers.get("Content-Type") or "").lower()
+        if "json" not in ct and not body[:1] in (b"{", b" "):
+            return None
+        try:
+            obj = json.loads(body.decode("utf-8"))
+            if isinstance(obj, dict) and isinstance(obj.get("model"), str):
+                return obj["model"]
+        except (ValueError, UnicodeDecodeError):
+            pass
+        return None
+
+    def _forward_with_failover(self, method):
+        body = self._read_request_body()
+        if self.path.startswith("/_pool/"):
+            if self._handle_control(method, body):
+                return
+
+        pool = self.server.pool
+        path_only = urllib.parse.urlsplit(self.path).path.rstrip("/")
+        is_models_get = method == "GET" and path_only in ("/v1/models", "/models")
+        model = self._extract_model(body) if method == "POST" else None
+        in_headers = list(self.headers.items())
+
+        tried = set()
+        last_failure = None  # (status, headers, raw_bytes)
+
+        while True:
+            acct = pool.pick_account(model=model, exclude=tried, allow_cooldown=is_models_get)
+            if acct is None:
+                if last_failure is not None:
+                    status, resp_headers, err_bytes = last_failure
+                    self._write_buffered_response(status, resp_headers, err_bytes)
+                    return
+                self._send_json(503, {
+                    "type": "error",
+                    "error": {
+                        "type": "no_available_accounts",
+                        "message": "ttadk-pool has no healthy accounts available. Run `ttadk-pool status` or `ttadk-pool login`.",
+                    },
+                })
+                return
+
+            alias = acct["alias"]
+            tried.add(alias)
+            conn = None
+            try:
+                conn, full_path, fwd_headers = open_upstream_connection(
+                    acct["upstream_base_url"],
+                    self.path,
+                    method,
+                    in_headers,
+                    body if method in ("POST", "PUT", "PATCH") else None,
+                    timeout=getattr(self.server, "timeout", DEFAULT_TIMEOUT),
+                )
+                fwd_headers["Authorization"] = f"Bearer at-{acct['token']}"
+                conn.request(
+                    method,
+                    full_path,
+                    body=body if method in ("POST", "PUT", "PATCH") else None,
+                    headers=fwd_headers,
+                )
+                resp = conn.getresponse()
+                resp_headers = list(resp.getheaders())
+
+                if resp.status in (401, 403):
+                    err_bytes = resp.read(262144)
+                    conn.close()
+                    conn = None
+                    err_text = decode_error_body(err_bytes, resp_headers)
+                    kind, reset_ts = classify_upstream_failure(resp.status, err_text)
+                    if kind == "quota":
+                        pool.mark_cooldown(alias, reset_ts, reason=f"403 quota exceeded")
+                        last_failure = (resp.status, resp_headers, err_bytes)
+                        continue
+                    if kind == "auth":
+                        pool.mark_auth_invalid(alias, reason=f"401 invalid token")
+                        last_failure = (resp.status, resp_headers, err_bytes)
+                        continue
+                    # Non-quota 403 (e.g. model not allowed) or other 401 -> pass straight through
+                    self._write_buffered_response(resp.status, resp_headers, err_bytes)
+                    return
+
+                if 200 <= resp.status < 300:
+                    pool.record_success(alias)
+                self._stream_response(resp, resp_headers)
+                return
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except (OSError, http.client.HTTPException) as e:
+                if last_failure is None:
+                    self._send_json(502, {
+                        "type": "error",
+                        "error": {"type": "upstream_error", "message": f"LLMBox unreachable via {alias}: {e}"},
+                    })
+                    return
+                status, resp_headers, err_bytes = last_failure
+                self._write_buffered_response(status, resp_headers, err_bytes)
+                return
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+    def _write_buffered_response(self, status, headers, body_bytes):
+        self.send_response(status)
+        for k, v in headers:
+            lk = k.lower()
+            if lk in HOP_BY_HOP or lk == "content-length":
+                continue
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body_bytes)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if body_bytes:
+            self.wfile.write(body_bytes)
+            self.wfile.flush()
+        self.close_connection = True
+
+    def _stream_response(self, resp, headers):
+        has_cl = any(k.lower() == "content-length" for k, _ in headers)
+        self.send_response(resp.status)
+        for k, v in headers:
+            lk = k.lower()
+            if lk in HOP_BY_HOP:
+                continue
+            self.send_header(k, v)
+        if not has_cl:
+            self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        read_fn = getattr(resp, "read1", resp.read)
+        while True:
+            chunk = read_fn(8192)
+            if not chunk:
+                break
+            if has_cl:
+                self.wfile.write(chunk)
+            else:
+                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+            self.wfile.flush()
+        if not has_cl:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+    def do_GET(self):
+        self._forward_with_failover("GET")
+
+    def do_POST(self):
+        self._forward_with_failover("POST")
+
+    def do_PUT(self):
+        self._forward_with_failover("PUT")
+
+    def do_PATCH(self):
+        self._forward_with_failover("PATCH")
+
+    def do_DELETE(self):
+        self._forward_with_failover("DELETE")
+
+    def do_HEAD(self):
+        self._forward_with_failover("HEAD")
+
+
+def start_proxy_server(pool, host="127.0.0.1", port=DEFAULT_PORT, debug=False, timeout=DEFAULT_TIMEOUT):
+    srv = ProxyServer((host, port), ProxyHandler)
+    srv.pool = pool
+    srv.debug = debug
+    srv.timeout = timeout
+    return srv
+
+
+# ---------- CLI commands ----------
+
+def query_running_proxy(port, path="/_pool/status", method="GET", body=None, timeout=1.5):
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def find_duplicate_email(email, exclude_alias=None):
+    if not email:
+        return None
+    acct_root = pool_home() / "accounts"
+    if not acct_root.is_dir():
+        return None
+    for child in sorted(acct_root.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name == exclude_alias:
+            continue
+        info = read_account_credentials(child)
+        if info["email"] and info["email"].lower() == email.lower():
+            return child.name
+    return None
+
+
+def register_account_in_config(alias):
+    cfg = load_config()
+    if alias not in cfg["order"]:
+        cfg["order"].append(alias)
+    save_config(cfg)
+
+
+def write_account_meta(acct_path, alias, email, sso_env, upstream_base_url, models):
+    meta_path = acct_path / "meta.json"
+    existing = read_json_safe(meta_path, {})
+    now_iso = iso_utc()
+    meta = {
+        "alias": alias,
+        "email": email,
+        "sso_env": sso_env,
+        "upstream_base_url": upstream_base_url or existing.get("upstream_base_url") or LLMBOX_DOMAINS[0],
+        "models": list(models) if models else list(existing.get("models") or []),
+        "added_at": existing.get("added_at") or now_iso,
+        "updated_at": now_iso,
+    }
+    atomic_write_json(meta_path, meta)
+
+
+def cmd_import_current(args):
+    src_auth = Path.home() / ".ttadk" / "auth.json"
+    src_dev = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bytesso-nodejs" / "device-shared.json"
+    if not src_auth.exists():
+        sys.exit(f"ttadk-pool: {src_auth} not found; run `ttadk auth login sso` first.")
+
+    # Inspect via read-only staging copy
+    ensure_private_dir(pool_home() / "accounts")
+    with tempfile.TemporaryDirectory(dir=str(pool_home()), prefix=".import-") as tmp:
+        stage = Path(tmp)
+        ensure_private_dir(stage / ".ttadk")
+        shutil.copy2(src_auth, stage / ".ttadk" / "auth.json")
+        os.chmod(stage / ".ttadk" / "auth.json", 0o600)
+        if src_dev.exists():
+            ensure_private_dir(stage / ".config" / "bytesso-nodejs")
+            shutil.copy2(src_dev, stage / ".config" / "bytesso-nodejs" / "device-shared.json")
+            os.chmod(stage / ".config" / "bytesso-nodejs" / "device-shared.json", 0o600)
+
+        info = read_account_credentials(stage)
+        if not info["token"]:
+            sys.exit("ttadk-pool: no BYTEDANCE_SSO_TOKEN found in ~/.ttadk/auth.json")
+
+        alias = args.alias or sanitize_alias((info["email"].split("@")[0]) if info["email"] else "default")
+        if not ALIAS_RE.match(alias):
+            sys.exit(f"ttadk-pool: invalid alias '{alias}' (use letters, digits, ., _, -)")
+
+        dup = find_duplicate_email(info["email"], exclude_alias=alias)
+        if dup and not args.allow_duplicate:
+            sys.exit(f"ttadk-pool: account {info['email']} already exists as '{dup}'. "
+                     f"Re-run with `{dup}` to refresh it, or pass --allow-duplicate.")
+
+        base_url, models, probe_err = probe_account_models(info["token"])
+        if probe_err:
+            print(f"warn: model probe failed ({probe_err}); using default upstream {LLMBOX_DOMAINS[0]}", file=sys.stderr)
+
+        dst = account_dir(alias)
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(stage, dst)
+        ensure_private_dir(dst)
+        write_account_meta(dst, alias, info["email"], info["sso_env"], base_url, models)
+        register_account_in_config(alias)
+
+    print(f"Imported account '{alias}' ({info['email'] or 'unknown'}) -> {dst}")
+    print(f"  SSO env:  {info['sso_env']}")
+    print(f"  Upstream: {base_url or LLMBOX_DOMAINS[0]} ({len(models)} models)")
+    if info["sso_expires_ts"]:
+        print(f"  Expires:  {iso_utc(info['sso_expires_ts'])} (SSO 30d)")
+    elif info["auth_expires_ts"]:
+        print(f"  Expires:  {iso_utc(info['auth_expires_ts'])}")
+
+
+def cmd_login(args):
+    ttadk_bin = find_ttadk_bin()
+    if not ttadk_bin:
+        sys.exit("ttadk-pool: `ttadk` not found on PATH (or set TTADK_BIN).")
+    if args.alias and not ALIAS_RE.match(args.alias):
+        sys.exit(f"ttadk-pool: invalid alias '{args.alias}' (use letters, digits, ., _, -)")
+
+    ensure_private_dir(pool_home() / "accounts")
+    stage = Path(tempfile.mkdtemp(dir=str(pool_home()), prefix=".login-"))
+    try:
+        ensure_private_dir(stage)
+        for sub in (".config", ".local/share", ".cache", ".local/state"):
+            ensure_private_dir(stage / sub)
+
+        env = dict(os.environ)
+        # Full isolation from user's real ~/.ttadk and ~/.config/bytesso-nodejs
+        env["HOME"] = str(stage)
+        env["XDG_CONFIG_HOME"] = str(stage / ".config")
+        env["XDG_DATA_HOME"] = str(stage / ".local" / "share")
+        env["XDG_CACHE_HOME"] = str(stage / ".cache")
+        env["XDG_STATE_HOME"] = str(stage / ".local" / "state")
+        # Prevent @byted/ttadk's `open` from opening the local Chrome (which would auto-confirm
+        # with the user's own SSO cookie instead of letting a colleague open the link)
+        for k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION",
+                  "GNOME_DESKTOP_SESSION_ID", "KDE_FULL_SESSION"):
+            env.pop(k, None)
+        env["BROWSER"] = "/bin/true"
+        env["TTADK_NO_TELEMETRY"] = "1"
+        if args.env:
+            env["TTADK_SSO_ENV"] = args.env.upper()
+
+        cmd = [ttadk_bin, "auth", "login", "sso", "--force"]
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        printed_banner = False
+        raw_lines = []
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                clean = ANSI_RE.sub("", line).rstrip("\r\n")
+                raw_lines.append(clean)
+                m = SSO_URL_RE.search(clean)
+                if m and not printed_banner:
+                    url = m.group(0).rstrip(".,;)")
+                    printed_banner = True
+                    print("\n" + "=" * 68)
+                    print("请把下面 SSO 授权链接发给同事（或在无痕窗口打开）完成确认：")
+                    print(f"\n  {url}\n")
+                    print("对方在浏览器点击同意后，这里会自动保存并加入账号池（Ctrl+C 取消）...")
+                    print("=" * 68 + "\n", flush=True)
+                elif args.verbose or (not printed_banner and clean.strip()):
+                    print(clean, flush=True)
+            rc = proc.wait(timeout=args.timeout)
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            sys.exit("\nttadk-pool: login cancelled.")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            sys.exit(f"\nttadk-pool: login timed out after {args.timeout}s.")
+
+        if rc != 0:
+            tail = "\n".join(raw_lines[-10:])
+            sys.exit(f"ttadk-pool: `ttadk auth login sso` failed (exit {rc}):\n{tail}")
+
+        info = read_account_credentials(stage)
+        if not info["token"]:
+            sys.exit("ttadk-pool: login exited 0, but no BYTEDANCE_SSO_TOKEN was written.")
+
+        alias = args.alias or sanitize_alias((info["email"].split("@")[0]) if info["email"] else f"acct-{int(time.time())}")
+        dup = find_duplicate_email(info["email"], exclude_alias=alias)
+        if dup and not args.allow_duplicate:
+            sys.exit(
+                f"ttadk-pool: 登录返回的账号 {info['email']} 已存在于槽位 '{dup}'！\n"
+                f"  （常见原因：在已登录主账号的浏览器里打开了链接，复用了主账号 Cookie）\n"
+                f"  如需刷新 '{dup}' 请运行: ttadk-pool login {dup}\n"
+                f"  如需允许重复槽位请加: --allow-duplicate"
+            )
+
+        base_url, models, probe_err = probe_account_models(info["token"])
+        if probe_err:
+            print(f"warn: model probe failed ({probe_err}); using default upstream {LLMBOX_DOMAINS[0]}", file=sys.stderr)
+
+        dst = account_dir(alias)
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.move(str(stage), str(dst))
+        stage = None  # moved
+        ensure_private_dir(dst)
+        write_account_meta(dst, alias, info["email"], (args.env or info["sso_env"] or "CN").upper(), base_url, models)
+        register_account_in_config(alias)
+
+        # If proxy is running, clear any old cooldown/invalid state for this refreshed alias
+        port = pool_port()
+        if query_running_proxy(port, "/_pool/status"):
+            query_running_proxy(port, "/_pool/reset", method="POST", body={"alias": alias})
+
+        print(f"\nSaved account '{alias}' ({info['email'] or 'unknown'})")
+        print(f"  SSO env:  {(args.env or info['sso_env'] or 'CN').upper()}")
+        print(f"  Upstream: {base_url or LLMBOX_DOMAINS[0]} ({len(models)} models)")
+        if info["sso_expires_ts"]:
+            print(f"  Expires:  {iso_utc(info['sso_expires_ts'])} (SSO 30d)")
+    finally:
+        if stage and stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def format_duration(seconds):
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    return f"{s // 86400}d{(s % 86400) // 3600}h"
+
+
+def cmd_status(args):
+    port = pool_port(getattr(args, "port", None))
+    live = query_running_proxy(port, "/_pool/status")
+    running = live is not None
+    snap = live if running else AccountPool().status_snapshot()
+    snap["proxy_running"] = running
+    snap["proxy_url"] = f"http://127.0.0.1:{port}/"
+    if getattr(args, "json", False):
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
+        return
+
+    state_str = f"RUNNING on {snap['proxy_url']}" if running else f"STOPPED (default {snap['proxy_url']})"
+    print(f"ttadk-pool: {state_str}  |  accounts: {snap['ready']}/{snap['total']} ready  |  active: {snap['active'] or '-'}")
+    if not snap["accounts"]:
+        print("  (empty — run `ttadk-pool import-current` or `ttadk-pool login`)")
+        return
+
+    now_ts = time.time()
+    print(f"  {'':2} {'ALIAS':<16} {'EMAIL':<28} {'STATE':<24} {'EXPIRES':<12} {'MODELS':<6} {'OK/SW'}")
+    for a in snap["accounts"]:
+        mark = "*" if a["active"] else " "
+        st = a["state"].upper()
+        if a["state"] == "cooldown" and a.get("cooldown_until"):
+            rem = (parse_iso_ts(a["cooldown_until"]) or now_ts) - now_ts
+            st = f"COOLDOWN ({format_duration(rem)})"
+        exp_iso = a.get("sso_expires_at") or a.get("auth_expires_at")
+        exp_str = format_duration((parse_iso_ts(exp_iso) or now_ts) - now_ts) if exp_iso else "-"
+        stats = a.get("stats") or {}
+        stat_str = f"{stats.get('ok', 0)}/{stats.get('failover', 0)}"
+        print(f"  {mark:2} {a['alias']:<16} {(a['email'] or '-'):<28} {st:<24} {exp_str:<12} {a['model_count']:<6} {stat_str}")
+
+
+def cmd_use(args):
+    port = pool_port()
+    live = query_running_proxy(port, "/_pool/use", method="POST", body={"alias": args.alias})
+    if live is not None:
+        if "error" in live:
+            sys.exit(f"ttadk-pool: {live['error']}")
+        print(f"Active account switched to '{args.alias}' (live proxy updated).")
+        return
+    try:
+        AccountPool().set_active(args.alias)
+    except KeyError as e:
+        sys.exit(f"ttadk-pool: {e}")
+    print(f"Active account set to '{args.alias}'.")
+
+
+def cmd_reset(args):
+    alias = None if args.all else args.alias
+    if not args.all and not alias:
+        sys.exit("ttadk-pool: specify <alias> or --all")
+    port = pool_port()
+    live = query_running_proxy(port, "/_pool/reset", method="POST", body={"alias": alias})
+    if live is not None:
+        if "error" in live:
+            sys.exit(f"ttadk-pool: {live['error']}")
+        print(f"Reset state for {alias or 'all accounts'} (live proxy updated).")
+        return
+    try:
+        AccountPool().reset(alias)
+    except KeyError as e:
+        sys.exit(f"ttadk-pool: {e}")
+    print(f"Reset state for {alias or 'all accounts'}.")
+
+
+def cmd_order(args):
+    pool = AccountPool()
+    existing = set(pool._accounts)
+    unknown = [a for a in args.aliases if a not in existing]
+    if unknown:
+        sys.exit(f"ttadk-pool: unknown account(s): {', '.join(unknown)}")
+    cfg = load_config()
+    new_order = list(dict.fromkeys(args.aliases))
+    for a in pool._order:
+        if a not in new_order:
+            new_order.append(a)
+    cfg["order"] = new_order
+    save_config(cfg)
+    print("Account failover order:", " -> ".join(new_order))
+
+
+def cmd_remove(args):
+    dst = account_dir(args.alias)
+    if not dst.exists():
+        sys.exit(f"ttadk-pool: account '{args.alias}' not found.")
+    shutil.rmtree(dst)
+    cfg = load_config()
+    cfg["order"] = [a for a in cfg["order"] if a != args.alias]
+    cfg["disabled"] = [a for a in cfg["disabled"] if a != args.alias]
+    save_config(cfg)
+    print(f"Removed account '{args.alias}'.")
+
+
+def cmd_probe(args):
+    pool = AccountPool()
+    targets = [args.alias] if args.alias else list(pool._order)
+    if not targets:
+        sys.exit("ttadk-pool: no accounts configured.")
+    for alias in targets:
+        info = pool._accounts.get(alias)
+        if not info:
+            sys.exit(f"ttadk-pool: unknown account '{alias}'")
+        base_url, models, err = probe_account_models(info["token"])
+        if err:
+            print(f"  {alias:<16} FAILED: {err}")
+        else:
+            write_account_meta(info["path"], alias, info["email"], info["sso_env"], base_url, models)
+            print(f"  {alias:<16} OK  upstream={base_url}  models={len(models)}")
+
+
+def cmd_serve(args):
+    port = pool_port(args.port)
+    pool = AccountPool()
+    srv = start_proxy_server(pool, host=args.host, port=port, debug=args.debug, timeout=args.timeout)
+    snap = pool.status_snapshot()
+    pool.log(f"listening on http://{args.host}:{port}/  accounts={snap['ready']}/{snap['total']}  active={snap['active'] or '-'}")
+
+    def _stop(_sig, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def cmd_start(args):
+    port = pool_port(args.port)
+    if query_running_proxy(port, "/_pool/status"):
+        print(f"ttadk-pool: already running on http://127.0.0.1:{port}/")
+        return
+
+    ensure_private_dir(pool_home())
+    if args.port:
+        cfg = load_config()
+        cfg["port"] = int(args.port)
+        save_config(cfg)
+
+    log_path = pool_home() / "server.log"
+    pid_path = pool_home() / "server.pid"
+    cmd = [sys.executable, os.path.abspath(__file__), "serve", "--port", str(port)]
+    if args.debug:
+        cmd.append("--debug")
+    with open(log_path, "ab") as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            start_new_session=True,
+            close_fds=True,
+        )
+    pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+
+    for _ in range(30):
+        if query_running_proxy(port, "/_pool/status"):
+            print(f"ttadk-pool: started (pid {proc.pid}) on http://127.0.0.1:{port}/")
+            print(f"  log: {log_path}")
+            return
+        if proc.poll() is not None:
+            sys.exit(f"ttadk-pool: server exited early (code {proc.returncode}); check {log_path}")
+        time.sleep(0.1)
+    sys.exit(f"ttadk-pool: server did not answer on 127.0.0.1:{port}; check {log_path}")
+
+
+def cmd_stop(_args):
+    pid_path = pool_home() / "server.pid"
+    if not pid_path.exists():
+        print("ttadk-pool: not running (no server.pid).")
+        return
+    try:
+        pid = int(pid_path.read_text().strip())
+    except ValueError:
+        pid_path.unlink(missing_ok=True)
+        print("ttadk-pool: removed invalid server.pid.")
+        return
+    if not pid_alive(pid):
+        pid_path.unlink(missing_ok=True)
+        print(f"ttadk-pool: stale server.pid ({pid}) cleaned.")
+        return
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(30):
+        if not pid_alive(pid):
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(pid, signal.SIGKILL)
+    pid_path.unlink(missing_ok=True)
+    print(f"ttadk-pool: stopped (pid {pid}).")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="ttadk-pool", description="Multi-account manager & failover proxy for ttadk")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("import-current", help="Import current ~/.ttadk login into pool (read-only)")
+    sp.add_argument("alias", nargs="?", help="Account alias (default: email prefix)")
+    sp.add_argument("--allow-duplicate", action="store_true")
+    sp.set_defaults(func=cmd_import_current)
+
+    sp = sub.add_parser("login", help="Log in a new (or refresh an existing) SSO account in isolation")
+    sp.add_argument("alias", nargs="?", help="Account alias (default: email prefix after login)")
+    sp.add_argument("--env", choices=["CN", "TT", "TEST"], help="TTADK_SSO_ENV (default: CN)")
+    sp.add_argument("--timeout", type=int, default=600, help="Login wait timeout in seconds (default: 600)")
+    sp.add_argument("--allow-duplicate", action="store_true")
+    sp.add_argument("-v", "--verbose", action="store_true")
+    sp.set_defaults(func=cmd_login)
+
+    for name in ("status", "list"):
+        sp = sub.add_parser(name, help="Show account pool and proxy status")
+        sp.add_argument("--port", type=int)
+        sp.add_argument("--json", action="store_true")
+        sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("use", help="Switch preferred active account")
+    sp.add_argument("alias")
+    sp.set_defaults(func=cmd_use)
+
+    sp = sub.add_parser("reset", help="Clear cooldown / auth_invalid markers")
+    sp.add_argument("alias", nargs="?")
+    sp.add_argument("--all", action="store_true")
+    sp.set_defaults(func=cmd_reset)
+
+    sp = sub.add_parser("order", help="Set failover priority order")
+    sp.add_argument("aliases", nargs="+")
+    sp.set_defaults(func=cmd_order)
+
+    sp = sub.add_parser("remove", help="Remove an account from the pool")
+    sp.add_argument("alias")
+    sp.set_defaults(func=cmd_remove)
+
+    sp = sub.add_parser("probe", help="Refresh upstream LLMBox URL & model catalog for account(s)")
+    sp.add_argument("alias", nargs="?")
+    sp.set_defaults(func=cmd_probe)
+
+    sp = sub.add_parser("serve", help="Run failover proxy in foreground")
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int)
+    sp.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    sp.add_argument("--debug", action="store_true")
+    sp.set_defaults(func=cmd_serve)
+
+    sp = sub.add_parser("start", help="Start failover proxy in background")
+    sp.add_argument("--port", type=int)
+    sp.add_argument("--debug", action="store_true")
+    sp.set_defaults(func=cmd_start)
+
+    sp = sub.add_parser("stop", help="Stop background failover proxy")
+    sp.set_defaults(func=cmd_stop)
+
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

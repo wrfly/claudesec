@@ -1188,4 +1188,10 @@ hook 每次现跑 claudesec，在跑的 worker 不用重启；提示词没改。
   stop 了宿主还活着的，`refuse_secretary_conflicts` 按 jobId 认出来，拒绝启动。`claudesec start` 不动 job，也不因它拒绝：
   它可能正跑在那个 job 的 Bash 里，先停 job 就把自己杀了，pane 都来不及 respawn。只看 respawnFlags 里的 settings 文件，
   别人的、只是也叫 secretary 的 job 不碰。
+- 为什么会被转到后台：Claude Code 2.1.329 里，输入框为空时按 ←（全局选项 leftArrowOpensAgents，默认开）会打开 agents 视图并把当前会话
+  转成后台 job；Ctrl+B 绑定 task:background（本机 tmux 前缀是 Ctrl+A，Ctrl+B 直达 Claude Code）。11-28 17:35（跑工具时，「Backgrounding
+  after the current tool finishes…」）、11-28 18:23、11-29 13:30、11-30 09:34 各一次，都是秘书窗口里的按键，claudesec 不发这两个键。
+- 根治：秘书的 settings 加 `"disableAgentView": true`，claude 进程环境再带 `CLAUDE_CODE_DISABLE_AGENT_VIEW=1`，只关秘书一个会话的
+  agents 视图，不动全局选项（那会影响所有会话）。手试过（v2.1.329，私有 tmux）：带这个设置按 ← 无反应、不生成 job；不带的对照按一次 ←
+  就进了 agents 视图、生成了后台 job（试完 `claude stop` + `claude rm` 清掉）。
 - 测试：tests/test_secretary_bg_job.py。

@@ -1174,3 +1174,18 @@ hook 每次现跑 claudesec，在跑的 worker 不用重启；提示词没改。
 失控告警：提醒检查器（跟着秘书跑）每 5 分钟看一次没有自己额度的 Claude Code worker：预算窗口有金额上限时，这个窗口里花了超过上限的
 `runaway_pool_share`（默认 30%）；或者上次汇报已经超过 `runaway_quiet_minutes`（默认 60）分钟、之后花了超过 `runaway_usd`（默认 $20）。
 各告警一次（runaway.json 记着），告诉秘书去 peek，要不要收尾或设额度问用户。阈值都在 config.json 里可改。
+
+### 秘书的对话变成 Claude Code 后台 job（2026-12-03，「每天早上多一个同名 secretary」）
+
+- 现象：11-28、11-29、11-30、12-02 每次换秘书会话（多是 08:00 定时任务 r130 叫秘书跑 `claudesec start --new -d`）后，新秘书叫
+  `secretary-<随机词>`，旧的还挂着叫 secretary；用户早上打开就看到两个。`claude agents` 里到现在还列着一个 blocked 的「secretary」（job 9a502c7d）。
+- 根因：11-29 秘书 pane 里的会话被转成了 Claude Code 的后台 job（transcript 里 `continued-in` 9a502c7d，job 的 respawnFlags 带着
+  secretary-settings.json）。job 由 Claude Code 的 daemon 托管，pane 里只剩挂在它上面的前台客户端。`start --new` / `--restart` 只
+  respawn pane，杀的是客户端，job 照跑、占着名字，worker 发给 secretary 的消息也进它；新秘书起来时名字被占，Claude Code 给它加了后缀。
+  12-02 新秘书一整天没收到消息、没写 transcript，12-03 启动时 secretary.session 指着它，报「cannot read secretary transcript」，用户只好 --new。
+- 修法：`claudesec run`（新秘书 pane 里那个）在起 claude 之前，找出 respawnFlags 带本目录 secretary-settings.json 的 job（`secretary_jobs`），
+  `claude stop <id>`（直接杀会被 daemon 拉起）再 `claude rm <id>`（从列表里拿掉；对话保留，`--resume` 照样能接）；写进 lifecycle.log。
+  stop 了宿主还活着的，`refuse_secretary_conflicts` 按 jobId 认出来，拒绝启动。`claudesec start` 不动 job，也不因它拒绝：
+  它可能正跑在那个 job 的 Bash 里，先停 job 就把自己杀了，pane 都来不及 respawn。只看 respawnFlags 里的 settings 文件，
+  别人的、只是也叫 secretary 的 job 不碰。
+- 测试：tests/test_secretary_bg_job.py。

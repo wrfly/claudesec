@@ -425,7 +425,7 @@ def cmd_start(args):
     remember_claude_dir()
     run = f"CLAUDESEC_HOME={shlex.quote(str(HOME))} {shlex.quote(str(SELF))} run" + (" --new" if args.new else "")
     pane = secretary_pane(sess) if has_session(sess) else None
-    refuse_secretary_conflicts(pane)
+    refuse_secretary_conflicts(pane, spare_jobs=True)
     if pane is None and has_session(sess) and "secretary" in tmux(
             "list-windows", "-t", f"={sess}", "-F", "#{window_name}").split():
         tmux("kill-window", "-t", f"={sess}:secretary", check=False)  # only dashboards left in it
@@ -2144,6 +2144,7 @@ def run_secretary(args):
         sys.exit(f"claudesec: previous secretary pid(s) {', '.join(map(str, identities))} have not exited after "
                  "30 seconds; no replacement was started. Check these old processes, stop the old secretary "
                  "when safe, then run claudesec again.")
+    retire_secretary_jobs()
     refuse_secretary_conflicts(os.environ.get("TMUX_PANE"), include_here=True)
     HOME.mkdir(parents=True, exist_ok=True)
     if not (HOME / "queue.md").exists():
@@ -2375,17 +2376,73 @@ def claude_session_pane(s):
     return at[1] if at else None
 
 
-def secretary_holders():
-    """Live processes holding either the secretary's peer name or its recorded conversation."""
+def secretary_holders(jobs=None):
+    """Live processes holding either the secretary's peer name or its recorded conversation, or
+    hosting one of its background jobs (jobs: their ids, secretary_jobs() if None)."""
     name, sid = config()["secretary_name"], None
     with contextlib.suppress(OSError):
         sid = (HOME / "secretary.session").read_text().strip() or None
+    jobs = {j["jobId"] for j in secretary_jobs()} if jobs is None else set(jobs)
     return [s for s in claude_sessions() if s.get("pid") != os.getpid()
-            and (s.get("name") == name or sid and s.get("sessionId") == sid)]
+            and (s.get("name") == name or sid and s.get("sessionId") == sid
+                 or s.get("kind") == "bg" and s.get("jobId") in jobs)]
 
 
-def refuse_secretary_conflicts(pane, include_here=False):
-    conflicts = [s for s in secretary_holders()
+def secretary_jobs():
+    """Claude Code background jobs that carry claudesec's secretary: their daemon restarts them with
+    the secretary's settings file. An interactive session sent to the background lives on in the
+    daemon as such a job (11-29 a secretary pane "continued in" job 9a502c7d), out of the pane's
+    reach: respawning the pane for a fresh secretary left the old conversation running under the
+    name, so the new one came up as secretary-<random> beside it (11-28, 11-29, 11-30, 12-02), and
+    even a stopped one stays in `claude agents` as a second "secretary". [{jobId, name, state, ...}]"""
+    settings = {str(HOME / "secretary-settings.json"), str(HOME.resolve() / "secretary-settings.json")}
+    out = []
+    for f in sorted((claude_dir() / "jobs").glob("*/state.json")):
+        try:
+            s = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        flags = s.get("respawnFlags") if isinstance(s, dict) else None
+        if isinstance(flags, list) and any(any(p in str(x) for p in settings) for x in flags):
+            out.append({**s, "jobId": f.parent.name})
+    return out
+
+
+def retire_secretary_jobs():
+    """Before a secretary starts in its pane: stop each background job that carries the secretary
+    (`claude stop`; killed, the daemon would start it again) and take it off Claude Code's list
+    (`claude rm`). Its conversation is kept, and a plain start still resumes the recorded one.
+    Returns the job ids it acted on; one still hosted afterwards is caught by
+    refuse_secretary_conflicts."""
+    done = []
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude_dir())}
+    for job in secretary_jobs():
+        jid, said = job["jobId"], []
+        for verb in ("stop", "rm"):
+            try:
+                r = subprocess.run(["claude", verb, jid], capture_output=True, text=True,
+                                   stdin=subprocess.DEVNULL, env=env, timeout=60)
+                said.append(f"{verb} exit {r.returncode}" + (
+                    f" ({(r.stderr or r.stdout).strip()[-200:]})" if r.returncode else ""))
+            except (OSError, subprocess.SubprocessError) as e:
+                said.append(f"{verb} failed: {e}")
+            if verb == "stop":
+                hosts = [s for s in claude_sessions() if s.get("kind") == "bg" and s.get("jobId") == jid]
+                for s in hosts:
+                    wait_exit(s["pid"], 15, s.get("procStart"))
+        note = (f"claudesec: the secretary's conversation was also running as Claude Code background job {jid} "
+                f"({job.get('name')}, {job.get('state')}); retired it so it can't hold the name: {'; '.join(said)}")
+        print(note, file=sys.stderr)
+        with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
+            log.write(f"{now()} {note}\n")
+        done.append(jid)
+    return done
+
+
+def refuse_secretary_conflicts(pane, include_here=False, spare_jobs=False):
+    """spare_jobs: not a host of the secretary's own background jobs, which the new secretary's
+    `claudesec run` retires (`claudesec start` may be running inside one: the secretary's Bash)."""
+    conflicts = [s for s in secretary_holders(jobs=() if spare_jobs else None)
                  if include_here or not pane or claude_session_pane(s) != pane]
     if conflicts:
         shown = "; ".join(f"pid {s.get('pid')} session {s.get('sessionId')} at {s.get('tmux') or 'no tmux'}"

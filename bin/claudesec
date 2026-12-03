@@ -2158,6 +2158,9 @@ def run_secretary(args):
     settings.write_text(json.dumps({
         # The user talks to the secretary in their own words; no Tab-completion guesses.
         "promptSuggestionEnabled": False,
+        # No agents view, so no way out of the pane: ← on an empty prompt (and Ctrl+B) moved the
+        # secretary into a background job four times (11-28 to 11-30), where its pane can't reach it.
+        "disableAgentView": True,
         **memory_settings(HOME),
         "hooks": {
             "SessionStart": [{"hooks": [{"type": "command", "command": f"{cmd} hook secretary-session-start"}]},
@@ -2228,7 +2231,7 @@ def run_secretary(args):
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         signal.signal(signal.SIGHUP, signal.SIG_DFL)
     try:
-        child = subprocess.Popen(argv, preexec_fn=default_signals)
+        child = subprocess.Popen(argv, preexec_fn=default_signals, env=secretary_env())
     except OSError as e:
         # No secretary: give up being the current run, so wake-all wakes nothing and nothing is shelved.
         with contextlib.suppress(OSError):
@@ -2406,6 +2409,12 @@ def secretary_jobs():
         if isinstance(flags, list) and any(any(p in str(x) for p in settings) for x in flags):
             out.append({**s, "jobId": f.parent.name})
     return out
+
+
+def secretary_env():
+    """The secretary's claude environment: as ours, plus the agents view off (disableAgentView in
+    its settings does the same; this also holds if a settings source can't set that key)."""
+    return {**os.environ, "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1"}
 
 
 def retire_secretary_jobs():

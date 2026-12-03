@@ -123,6 +123,28 @@ class SecretaryBackgroundJob(tse.Base):
         with self.assertRaises(SystemExit):
             self.cs.refuse_secretary_conflicts("%0")
 
+    def test_the_secretary_cannot_be_sent_to_the_background(self):
+        """The root cause: ← on an empty prompt (or Ctrl+B) opens Claude Code's agents view and
+        moves the session into a background job. The secretary starts with that view off."""
+        self.transcript("real")
+        (self.home / "secretary.session").write_text("real\n")
+        envs = []
+
+        class Child:
+            def __init__(self, argv, **kw):
+                envs.append(kw.get("env"))
+
+            def wait(self):
+                return 0
+
+            def terminate(self):
+                pass
+        self.run_secretary(Child)
+        settings = json.loads((self.home / "secretary-settings.json").read_text())
+        self.assertIs(settings["disableAgentView"], True)
+        self.assertEqual(envs[0]["CLAUDE_CODE_DISABLE_AGENT_VIEW"], "1")
+        self.assertEqual(envs[0]["CLAUDESEC_HOME"], str(self.home))  # the rest of the environment kept
+
     def test_holders_count_the_job_host_for_the_watchdog_too(self):
         self.job("aaaa1111")
         host = {"pid": 4321, "kind": "bg", "jobId": "aaaa1111", "sessionId": "x"}

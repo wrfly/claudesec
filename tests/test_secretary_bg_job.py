@@ -32,6 +32,21 @@ class SecretaryBackgroundJob(tse.Base):
         self.calls = []
         self.live = []
         self.cs.claude_sessions = lambda: list(self.live)
+        self.daemon_up, self.daemon_runs = True, []
+        popen = mock.patch.object(self.cs.subprocess, "Popen", self.fake_popen)
+        popen.start()
+        self.addCleanup(popen.stop)
+
+    def fake_popen(self, argv, **kw):
+        self.daemon_runs.append(argv)
+        self.daemon_up = True
+
+    def daemon_status(self, argv):
+        """Claude Code's `claude daemon status`; True: the call was one."""
+        if argv[1:2] != ["daemon"]:
+            return None
+        return SimpleNamespace(returncode=0 if self.daemon_up else 1, stderr="",
+                               stdout="running\n" if self.daemon_up else "not running\n")
 
     def job(self, jid, name="secretary", settings=None, state="blocked"):
         d = self.home / "claude" / "jobs" / jid
@@ -43,6 +58,8 @@ class SecretaryBackgroundJob(tse.Base):
         return d
 
     def fake_run(self, argv, **kw):
+        if (r := self.daemon_status(argv)) is not None:
+            return r
         self.calls.append((argv, kw.get("env", {}).get("CLAUDE_CONFIG_DIR")))
         if argv[1] == "stop":
             self.live = [s for s in self.live if s.get("jobId") != argv[2]]
@@ -79,14 +96,59 @@ class SecretaryBackgroundJob(tse.Base):
         self.job("aaaa1111", state="exited")
 
         def run(argv, **kw):
+            if (r := self.daemon_status(argv)) is not None:
+                return r
             self.calls.append(argv[1])
             if argv[1] == "stop":
                 raise subprocess.TimeoutExpired(argv, 60)
             return SimpleNamespace(returncode=1, stdout="", stderr="not safe")
         with mock.patch.object(self.cs.subprocess, "run", run):
-            self.assertEqual(self.cs.retire_secretary_jobs(), ["aaaa1111"])
+            self.assertEqual(self.cs.retire_secretary_jobs(), [])
         self.assertEqual(self.calls, ["stop", "rm"])
-        self.assertIn("rm exit 1 (not safe)", (self.home / "lifecycle.log").read_text())
+        log = (self.home / "lifecycle.log").read_text()
+        self.assertIn("rm exit 1 (not safe)", log)
+        self.assertIn("could NOT retire it", log)
+        self.assertNotIn("retired it so", log)
+
+    def test_the_daemon_is_started_for_stop_and_rm(self):
+        """12-03: with Claude Code's daemon down, `claude stop` / `claude rm` of job 9a502c7d
+        (blocked, no host) both exited 1, "the background service may be restarting", on every
+        start. They run only after the daemon answers."""
+        self.job("aaaa1111")
+        self.daemon_up = False
+
+        def run(argv, **kw):
+            if (r := self.daemon_status(argv)) is not None:
+                return r
+            if not self.daemon_up:
+                return SimpleNamespace(returncode=1, stdout="", stderr="may be restarting")
+            return self.fake_run(argv, **kw)
+        with mock.patch.object(self.cs.subprocess, "run", run):
+            self.assertEqual(self.cs.retire_secretary_jobs(), ["aaaa1111"])
+        self.assertEqual(self.daemon_runs, [["claude", "daemon", "run"]])
+        self.assertEqual([c[0][1] for c in self.calls], ["stop", "rm"])
+        self.assertEqual(self.cs.secretary_jobs(), [])
+
+    def test_stop_and_rm_run_with_the_agents_view_allowed(self):
+        """claudesec run from the secretary's Bash inherits secretary_env's
+        CLAUDE_CODE_DISABLE_AGENT_VIEW=1, under which Claude Code refuses `stop` and `rm`."""
+        self.job("aaaa1111")
+        envs = []
+
+        def run(argv, **kw):
+            envs.append(kw.get("env") or {})
+            return self.fake_run(argv, **kw)
+        with mock.patch.dict(self.cs.os.environ, {"CLAUDE_CODE_DISABLE_AGENT_VIEW": "1"}), \
+                mock.patch.object(self.cs.subprocess, "run", run):
+            self.assertEqual(self.cs.retire_secretary_jobs(), ["aaaa1111"])
+        self.assertTrue(envs)
+        self.assertFalse([e for e in envs if "CLAUDE_CODE_DISABLE_AGENT_VIEW" in e])
+
+    def test_no_job_no_daemon(self):
+        self.daemon_up = False
+        with mock.patch.object(self.cs.subprocess, "run", self.fake_run):
+            self.assertEqual(self.cs.retire_secretary_jobs(), [])
+        self.assertEqual(self.daemon_runs, [])
 
     def test_a_new_secretary_starts_only_after_the_old_job_is_retired(self):
         self.transcript("real")
@@ -106,6 +168,8 @@ class SecretaryBackgroundJob(tse.Base):
         self.live = [{"pid": 4321, "kind": "bg", "jobId": "aaaa1111", "sessionId": "aaaa1111-sid"}]
 
         def run(argv, **kw):  # claude stop does nothing
+            if (r := self.daemon_status(argv)) is not None:
+                return r
             return SimpleNamespace(returncode=1, stdout="", stderr="daemon unreachable")
         Child, started = self.child()
         with mock.patch.object(self.cs.subprocess, "run", run), \

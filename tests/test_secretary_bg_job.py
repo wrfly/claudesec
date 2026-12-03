@@ -129,6 +129,21 @@ class SecretaryBackgroundJob(tse.Base):
         self.assertEqual([c[0][1] for c in self.calls], ["stop", "rm"])
         self.assertEqual(self.cs.secretary_jobs(), [])
 
+    def test_stop_and_rm_run_with_the_agents_view_allowed(self):
+        """claudesec run from the secretary's Bash inherits secretary_env's
+        CLAUDE_CODE_DISABLE_AGENT_VIEW=1, under which Claude Code refuses `stop` and `rm`."""
+        self.job("aaaa1111")
+        envs = []
+
+        def run(argv, **kw):
+            envs.append(kw.get("env") or {})
+            return self.fake_run(argv, **kw)
+        with mock.patch.dict(self.cs.os.environ, {"CLAUDE_CODE_DISABLE_AGENT_VIEW": "1"}), \
+                mock.patch.object(self.cs.subprocess, "run", run):
+            self.assertEqual(self.cs.retire_secretary_jobs(), ["aaaa1111"])
+        self.assertTrue(envs)
+        self.assertFalse([e for e in envs if "CLAUDE_CODE_DISABLE_AGENT_VIEW" in e])
+
     def test_no_job_no_daemon(self):
         self.daemon_up = False
         with mock.patch.object(self.cs.subprocess, "run", self.fake_run):

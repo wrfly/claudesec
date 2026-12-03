@@ -2478,6 +2478,17 @@ def secretary_env():
     return {**os.environ, "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1"}
 
 
+def bg_cli_env():
+    """For `claude stop` / `claude rm` on background jobs: Claude Code's config dir, and without
+    CLAUDE_CODE_DISABLE_AGENT_VIEW. secretary_env sets that for the secretary, so every shell the
+    secretary runs inherits it, and there Claude Code refuses both ("'stop' is disabled by
+    CLAUDE_CODE_DISABLE_AGENT_VIEW", seen 12-03 when the user ran them from the secretary's window).
+    claudesec started from the secretary's Bash (`start --restart`, `adopt`) carries it too."""
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude_dir())}
+    env.pop("CLAUDE_CODE_DISABLE_AGENT_VIEW", None)
+    return env
+
+
 def ensure_claude_daemon(env):
     """Start Claude Code's daemon if it isn't running; True once it answers. `claude stop` and
     `claude rm` ask the daemon, and without it they can't confirm that a job with no host is gone:
@@ -2516,7 +2527,7 @@ def retire_secretary_jobs():
     kept, and a plain start still resumes the recorded one. Returns the job ids it took off the
     list; one still hosted afterwards is caught by refuse_secretary_conflicts."""
     done = []
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude_dir())}
+    env = bg_cli_env()
     jobs = secretary_jobs()
     daemon = ensure_claude_daemon(env) if jobs else None
     for job in jobs:
@@ -2538,7 +2549,8 @@ def retire_secretary_jobs():
                 f"({job.get('name')}, {job.get('state')})")
         note = (f"claudesec: {what}; retired it so it can't hold the name" if removed else
                 f"claudesec: {what}; could NOT retire it, so `claude agents` still lists it as a second "
-                f"{job.get('name')!r} (`claude stop {jid}` then `claude rm {jid}` clear it)") + f": {'; '.join(said)}"
+                f"{job.get('name')!r} (`env -u CLAUDE_CODE_DISABLE_AGENT_VIEW claude stop {jid}`, then the same "
+                f"with `claude rm {jid}`, clear it)") + f": {'; '.join(said)}"
         print(note, file=sys.stderr)
         with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
             log.write(f"{now()} {note}\n")
@@ -4206,7 +4218,7 @@ def worker_name_for(s, conv, as_name):
 def stop_bg_job(conv):
     """Stopped through Claude Code, so its daemon doesn't respawn the host."""
     r = subprocess.run(["claude", "stop", conv["jobId"]], capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
+                       stdin=subprocess.DEVNULL, env=bg_cli_env(), timeout=60)
     if not wait_exit(conv["pid"], 15):
         sys.exit(f"`claude stop {conv['jobId']}` did not stop host pid {conv['pid']} "
                  f"(exit {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}). Nothing else was touched.")

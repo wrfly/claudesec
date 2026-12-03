@@ -1193,6 +1193,10 @@ hook 每次现跑 claudesec，在跑的 worker 不用重启；提示词没改。
   daemon 不在时 `claude stop` 没法确认一个没有宿主、状态还是 blocked 的 job 已经停了，就报失败，`claude rm` 先 stop 也一样。
   现在有要清的 job 时先 `ensure_claude_daemon`（`claude daemon status` 不通就 `claude daemon run` 拉起来，等它应答），再 stop、rm；
   daemon 在时 stop 一个它不托管的 job 直接算停了。清不掉时那行提示照实说「could NOT retire it」并给出手动命令，不再说已清掉。
+- 还有一层：0f90605 给秘书的 claude 设了 CLAUDE_CODE_DISABLE_AGENT_VIEW=1，秘书跑的每个 shell 都继承，这个变量下 `claude stop` / `rm`
+  直接拒绝（「'stop' is disabled by CLAUDE_CODE_DISABLE_AGENT_VIEW」，用户 12-03 在秘书窗口手动跑时撞上）。从秘书 Bash 起的 claudesec
+  （`start --restart`、`adopt`）也带着它。claudesec 调 stop / rm 时用 `bg_cli_env()` 去掉这个变量。变量本身留在秘书进程上：
+  它只挡 agents view 相关的子命令，claudesec 自己的调用已经去掉，没必要为它改秘书的启动方式。
 - 为什么会被转到后台：Claude Code 2.1.329 里，输入框为空时按 ←（全局选项 leftArrowOpensAgents，默认开）会打开 agents 视图并把当前会话
   转成后台 job；Ctrl+B 绑定 task:background（本机 tmux 前缀是 Ctrl+A，Ctrl+B 直达 Claude Code）。11-28 17:35（跑工具时，「Backgrounding
   after the current tool finishes…」）、11-28 18:23、11-29 13:30、11-30 09:34 各一次，都是秘书窗口里的按键，claudesec 不发这两个键。

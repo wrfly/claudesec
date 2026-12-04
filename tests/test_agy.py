@@ -3,6 +3,7 @@ background alert watcher, protobuf usage parsing, cache hit rate, weekly quota, 
 
     python3 -m unittest discover -s tests
 """
+import builtins
 import contextlib
 import datetime as dt
 import io
@@ -10,6 +11,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import symtable
 import sys
 import tempfile
 import time
@@ -226,6 +228,121 @@ class DualModeSecretary(AgyBase):
         self.assertEqual(exe, "/usr/bin/agy")
         self.assertEqual(argv, ["/usr/bin/agy", "--mode", "auto", "--model", "gemini-4-hydrogen-high",
                                 "--resume", "conv-9", "--sandbox"])
+
+    def test_run_agy_secretary_starts_clears_hold_and_cleans_up(self):
+        # Seed a pending Claude alert, a previously delivered event, and an active hold-off.
+        alerts = self.home / "alerts"
+        alerts.mkdir()
+        (alerts / "1.txt").write_text("worker w1 DONE")
+        self.cs.record_event("worker w2 DONE")
+        taken, _ = self.cs.pending_events()
+        self.assertIsNotNone(taken)
+        self.cs.take_event(taken, conv="old-conv", via="watch", flushed=True)
+        self.cs.hold_events(120)
+
+        detached = []
+        spawned = {}
+        state_while_running = {}
+        hold_while_running = {}
+        fake_pid = os.getpid() + 888888
+
+        class FakeChild:
+            def __init__(self, argv, preexec_fn=None, env=None):
+                spawned["argv"] = argv
+                spawned["env"] = env
+                self.pid = fake_pid
+                # Re-arm a hold right at spawn to verify post-spawn hold_events(0) clears it.
+                cs.hold_events(60)
+
+            def wait(self):
+                state_while_running.update(cs.read_agy_secretary_state())
+                hold_while_running["until"] = cs.event_hold_until()
+                return 0
+
+            def terminate(self):
+                pass
+
+        cs = self.cs
+        orig_cwd = os.getcwd()
+        orig_which = cs.shutil.which
+        orig_popen = cs.subprocess.Popen
+        orig_signal = cs.signal.signal
+        orig_lacking = cs.AGENTS["agy"].lacking
+        orig_pane = os.environ.get("TMUX_PANE")
+        os.environ["TMUX_PANE"] = ""
+        os.environ["CLAUDESEC_WORKER"] = "leaked-worker"
+        cs.shutil.which = lambda c: "/usr/bin/agy" if c == "agy" else orig_which(c)
+        cs.subprocess.Popen = FakeChild
+        cs.signal.signal = lambda *a, **kw: None
+        cs.AGENTS["agy"].lacking = lambda: ""
+        cs.install_agy_secretary_hooks = lambda: None
+        cs.stop_stale_event_watches = lambda *a, **kw: []
+        cs.has_session = lambda sess: False
+        cs.detach = lambda job, run_pid=None: detached.append(job)
+        try:
+            cs.run_agy_secretary(SimpleNamespace(new=True, claude_extra=[]), cs.config())
+        finally:
+            os.chdir(orig_cwd)
+            cs.shutil.which = orig_which
+            cs.subprocess.Popen = orig_popen
+            cs.signal.signal = orig_signal
+            cs.AGENTS["agy"].lacking = orig_lacking
+            if orig_pane is None:
+                os.environ.pop("TMUX_PANE", None)
+            else:
+                os.environ["TMUX_PANE"] = orig_pane
+            os.environ.pop("CLAUDESEC_WORKER", None)
+
+        self.assertEqual(spawned["argv"], ["/usr/bin/agy", "--mode", "auto", "--model", "gemini-4-hydrogen-high"])
+        self.assertEqual(spawned["env"]["CLAUDESEC_SECRETARY"], "1")
+        self.assertEqual(spawned["env"]["CLAUDESEC_SECRETARY_AGENT"], "agy")
+        self.assertEqual(spawned["env"]["CLAUDESEC_HOME"], str(self.home))
+        self.assertNotIn("CLAUDESEC_WORKER", spawned["env"])
+        self.assertEqual(state_while_running.get("pid"), fake_pid)
+        self.assertEqual(state_while_running.get("status"), "idle")
+        self.assertNotIn("quiet_until", state_while_running)
+        self.assertEqual(hold_while_running.get("until"), 0.0)
+        # Both the previously delivered event and migrated Claude alert are unread ("new")
+        statuses = {e["text"]: e["status"] for e in cs.all_events()}
+        self.assertEqual(statuses.get("worker w1 DONE"), "new")
+        self.assertEqual(statuses.get("worker w2 DONE"), "new")
+        # Clean exit removes state file and shelves workers
+        self.assertFalse((self.home / cs.AGY_SEC_STATE).exists())
+        self.assertEqual(detached, ["wake-all", "reminders", "shelve-all"])
+
+    def test_no_undefined_global_names_in_claudesec_and_agents(self):
+        repo = Path(__file__).resolve().parent.parent
+        files = [repo / "bin" / "claudesec", *sorted((repo / "agents").glob("*.py"))]
+        allowed = set(dir(builtins)) | {
+            "__file__", "__name__", "__doc__", "__package__", "__spec__", "__cached__", "__class__",
+        }
+        top_defs = set()
+        tables = {}
+        for path in files:
+            src = path.read_text()
+            st = symtable.symtable(src, str(path), "exec")
+            tables[path] = st
+            for sym in st.get_symbols():
+                if sym.is_assigned() or sym.is_imported() or sym.is_declared_global() or sym.is_namespace():
+                    top_defs.add(sym.get_name())
+
+        undefined = []
+        for path, root in tables.items():
+            def walk(table, enclosing):
+                local_defs = {
+                    s.get_name() for s in table.get_symbols()
+                    if s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace()
+                }
+                for s in table.get_symbols():
+                    if s.is_referenced() and (s.is_global() or s.is_free()):
+                        name = s.get_name()
+                        if name not in top_defs and name not in allowed and name not in enclosing:
+                            undefined.append(f"{path.name}:{table.get_lineno()} ({table.get_name()}): {name}")
+                next_enc = enclosing | (local_defs if table.get_type() != "class" else set())
+                for child in table.get_children():
+                    walk(child, next_enc)
+            walk(root, set())
+        self.assertEqual(undefined, [], f"Undefined global names found: {undefined}")
 
     def test_agy_secretary_resume_liveness_and_hooks(self):
         make_agy_db(self.cs.agy_dir() / "conversations" / "sec-conv.db",

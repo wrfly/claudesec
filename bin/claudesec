@@ -3316,9 +3316,6 @@ def run_agy_secretary(args, cfg):
     sid = None
     if not args.new:
         sid, stale = secretary_resume_id(cfg["secretary_name"], "agy")
-        recorded = None
-        with contextlib.suppress(OSError):
-            recorded = (HOME / "secretary.session").read_text().strip() or None
         if stale:
             note = (f"claudesec: agy secretary session {stale} has no conversation to resume; "
                     "starting a new secretary.")
@@ -3353,8 +3350,8 @@ def run_agy_secretary(args, cfg):
         sys.exit(f"claudesec: could not start {exe}: {e}. The workers were left as they are.")
     update_agy_secretary_state(pid=child.pid, run_pid=os.getpid(), session_id=sid or "",
                                status="idle", updated_at=time.time(), pane=pane,
-                               quiet_until=0, prompt_injected_run=0)
-    set_watch_quiet(0)  # a new secretary reads what is waiting at once
+                               prompt_injected_run=0)
+    hold_events(0)  # a new secretary reads what is waiting at once
     stop_event = threading.Event()
     if pane:  # the workspace-trust prompt only; alerts reach it through `claudesec watch`, not the pane
         threading.Thread(target=answer_agy_secretary_dialogs, args=(pane, stop_event), daemon=True).start()

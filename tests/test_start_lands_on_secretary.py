@@ -64,26 +64,27 @@ class StartLandsOnSecretary(unittest.TestCase):
     def test_restart_respawns_the_wrapper_without_requesting_a_new_conversation(self):
         self.start(restart=True, detach=True)
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
-        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run")
+        # --replace: the new run stops any older one left behind, which would otherwise keep watch.lock.
+        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --replace")
         self.assertTrue((self.home / "restarting").exists())
 
     def test_a_restored_bare_pane_is_wrapped_without_requesting_a_new_conversation(self):
         self.cs.secretary_runs_claudesec = lambda sess, pane: False
         self.start(detach=True)
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
-        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run")
+        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --replace")
         self.assertFalse((self.home / "restarting").exists())
 
     def test_an_explicit_new_start_requests_a_new_conversation(self):
         self.start(new=True, detach=True)
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
-        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --new")
+        self.assertEqual(respawn[-1], f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --new --replace")
 
     def test_restart_passes_old_secretary_pids_to_the_replacement_wait(self):
         self.live = [{"pid": 1234, "name": "secretary", "sessionId": "s", "tmux": "claudesec:@1.%286"}]
         self.start(restart=True, detach=True)
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
-        self.assertTrue(respawn[-1].endswith(" run --wait-pid 1234"), respawn)
+        self.assertTrue(respawn[-1].endswith(" run --replace --wait-pid 1234"), respawn)
 
     def test_restart_captures_start_ticks_and_an_old_wrapper_without_session_metadata(self):
         self.live = [{"pid": 1234, "procStart": "111", "name": "secretary", "sessionId": "s",

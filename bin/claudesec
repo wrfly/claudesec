@@ -380,8 +380,9 @@ def pad(s, n):
     return s + " " * (n - width(s))
 
 
-def tmux(*args, check=True):
-    return subprocess.run(["tmux", *args], capture_output=True, text=True, check=check).stdout
+def tmux(*args, check=True, timeout=None):
+    # timeout: an alert watcher must not hang on a wedged tmux server while holding the delivery lock.
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, check=check, timeout=timeout).stdout
 
 
 SGR = re.compile(r"\x1b\[([0-9;:]*)m")
@@ -410,13 +411,13 @@ def dim_runs(line):
     return [(t, d) for t, d in runs if t]
 
 
-def pane_text(target, suggestion="mark"):
+def pane_text(target, suggestion="mark", timeout=None):
     """A pane's text. In the input box after ❯, Claude Code shows the prompt it suggests next (or
     a placeholder) dimmed, which plain text can't tell from a draft the user typed and didn't
     send. Dimmed text there is dropped; with suggestion="mark", a box holding only that shows it
     as 「CC 建议」."""
     out = []
-    for line in tmux("capture-pane", "-p", "-e", "-t", target, check=False).splitlines():
+    for line in tmux("capture-pane", "-p", "-e", "-t", target, check=False, timeout=timeout).splitlines():
         runs = dim_runs(line)
         plain = "".join(t for t, _ in runs)
         if plain.startswith("❯"):
@@ -533,10 +534,12 @@ def ttadk_secretary_model(cfg=None):
     return str(cfg.get("ttadk_secretary_model") or cfg.get("secretary_model") or "gemini-4-neon")
 
 
-def secretary_run_cmd(new=False, wait_pids=(), extra_args=(), agent=None):
+def secretary_run_cmd(new=False, wait_pids=(), extra_args=(), agent=None, replace=False):
     parts = [f"CLAUDESEC_HOME={shlex.quote(str(HOME))}", shlex.quote(str(SELF)), "run"]
     if new:
         parts.append("--new")
+    if replace:
+        parts.append("--replace")
     if agent:
         parts += ["--secretary-agent", shlex.quote(str(agent))]
     for identity in dict.fromkeys(wait_pids):
@@ -555,7 +558,7 @@ def cmd_start(args):
         secretary_agent(override=sec_agent)  # validate early
     remember_claude_dir()
     extra = list(getattr(args, "claude_extra", None) or [])
-    run = secretary_run_cmd(new=args.new, extra_args=extra, agent=sec_agent)
+    run = secretary_run_cmd(new=args.new, extra_args=extra, agent=sec_agent, replace=bool(args.restart))
     pane = secretary_pane(sess) if has_session(sess) else None
     refuse_secretary_conflicts(pane, spare_jobs=True)
     if pane is None and has_session(sess) and "secretary" in tmux(
@@ -588,7 +591,8 @@ def cmd_start(args):
             if old_run and old_run != os.getpid():
                 stat = process_stat(old_run)
                 wait_for.append(f"{old_run}:{stat[1]}" if stat else str(old_run))
-            restart_run = secretary_run_cmd(new=args.new, wait_pids=wait_for, extra_args=extra, agent=sec_agent)
+            restart_run = secretary_run_cmd(new=args.new, wait_pids=wait_for, extra_args=extra, agent=sec_agent,
+                                            replace=True)
             # --restart: same conversation, freshly loaded prompt and hooks. Not wrapped: a restored
             # tmux layout left a shell or a bare `claude --resume` in the window; take it over.
             if wrapped:  # the exiting `claudesec run` sees this and leaves the workers running
@@ -2271,6 +2275,10 @@ def notices_blocks(cols):
 def secretary_start_failed(message):
     """Keep a refused/failed startup visible and logged instead of closing its tmux window."""
     print(message, file=sys.stderr)
+    with contextlib.suppress(OSError):
+        # A run claims run.pid before it stops the old ones; a start that then fails must give it back.
+        if (HOME / "run.pid").read_text() == str(os.getpid()):
+            (HOME / "run.pid").unlink()
     with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
         log.write(f"{now()} {message}\n")
     with contextlib.suppress(EOFError, OSError):
@@ -3392,13 +3400,36 @@ def run_secretary(args):
                  f"Anywhere else it would take the workers over: wake the shelved ones now, and shelve every "
                  f"worker when its claude exits. Start the secretary with `claudesec`, reload it with "
                  f"`claudesec --restart`. Nothing was started.")
+    # Two runs for one state directory must never coexist. Each would wake and shelve the same
+    # workers, and an older one can keep alert locks — 12-04 a run left from an earlier secretary
+    # survived `--restart` because `run.pid` names only the newest run. Scan /proc for leftovers.
+    identities = getattr(args, "wait_pid", None) or []
+    replace = bool(getattr(args, "replace", False))
+    others = other_runs()
+    if others and not replace:
+        pids = ", ".join(str(p) for p, _ in others)
+        sys.exit(f"claudesec: another `claudesec run` (pid {pids}) is already the secretary for {HOME}; "
+                 f"two would fight over the workers and the alert lock, so nothing was started. Use "
+                 f"`claudesec --restart` to replace it, or stop pid {others[0][0]} first.")
     # tmux respawn kills the old pane, not necessarily every old Claude process immediately.
     # Run the wait here, including for a restart requested by the secretary's own Bash.
-    identities = getattr(args, "wait_pid", None) or []
     if not wait_secretary_exit(identities, 30):
         sys.exit(f"claudesec: previous secretary pid(s) {', '.join(map(str, identities))} have not exited after "
                  "30 seconds; no replacement was started. Check these old processes, stop the old secretary "
                  "when safe, then run claudesec again.")
+    HOME.mkdir(parents=True, exist_ok=True)
+    # Claim run.pid before stopping leftover runs: a leaving run's shelve-all spares the workers
+    # when it sees a newer run in run.pid, rather than shelving workers about to be woken.
+    (HOME / "run.pid").write_text(str(os.getpid()))  # a newer one tells an older shelve-all to stop
+    if replace:
+        stuck = stop_other_runs()
+        if stuck:
+            with contextlib.suppress(OSError):
+                if (HOME / "run.pid").read_text() == str(os.getpid()):
+                    (HOME / "run.pid").unlink()
+            sys.exit(f"claudesec: could not stop an old `claudesec run` (pid {', '.join(map(str, stuck))}) left "
+                     f"by a previous secretary; no replacement was started. Stop it by hand "
+                     f"(kill -KILL {' '.join(map(str, stuck))}) and run claudesec again.")
     if sec_agent == "agy":
         refuse_secretary_conflicts(os.environ.get("TMUX_PANE"), include_here=True)
         run_agy_secretary(args, cfg)
@@ -3497,7 +3528,7 @@ def run_secretary(args):
     # Fixed cwd: the secretary is cross-project, and Claude Code's auto memory is keyed by cwd,
     # so a fixed cwd gives it one stable memory directory.
     os.chdir(HOME)
-    (HOME / "run.pid").write_text(str(os.getpid()))  # a newer one tells an older shelve-all to stop
+    (HOME / "run.pid").write_text(str(os.getpid()))  # claimed above, before the old runs were stopped
     if os.environ.get("TMUX_PANE") and has_session(cfg["tmux_session"]):
         with contextlib.suppress(Exception):  # every secretary start, however it was started
             arrange_dashboard(cfg["tmux_session"])
@@ -3872,13 +3903,104 @@ def current_run():
     return pid if is_claudesec_run(pid) else None  # after a reboot the pid may be someone else's
 
 
+def process_start(pid):
+    """The start ticks that tell this process from a later one reusing its pid, or None."""
+    stat = process_stat(pid)
+    return stat[1] if stat else None
+
+
+def run_home_of(pid):
+    """The state directory a live `claudesec run` works against, or None when it cannot be told.
+    Both are read from the run's own environment, the same way the run itself picks its home."""
+    try:
+        env = Path(f"/proc/{int(pid)}/environ").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return None  # another user's process: not ours, and not ours to guess about
+    stated = dict(item.split(b"=", 1) for item in env if b"=" in item)
+    if stated.get(b"CLAUDESEC_HOME"):
+        return Path(stated[b"CLAUDESEC_HOME"].decode("utf-8", "replace"))
+    if stated.get(b"HOME"):  # the default the run would have computed for itself
+        return Path(stated[b"HOME"].decode("utf-8", "replace")) / ".claudesec"
+    return None
+
+
+def same_home(a, b):
+    """Do two stated homes mean the same directory? Compared as resolved paths, so a symlinked or
+    trailing-slash spelling of this home is still this home — and any other home is not."""
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def other_runs():
+    """Live `claudesec run` processes for this state directory other than us, with their start
+    ticks: [(pid, start)]. Scanned from /proc, not found through run.pid — run.pid names only the
+    newest run, so a run left behind by an earlier secretary is invisible to anything that reads
+    it. Only a run whose own environment names this home counts: another user's, or the same
+    user's other state directory, is never touched."""
+    me, found = os.getpid(), []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return found  # no /proc: nothing to scan, and nothing to be sure about
+    for d in entries:
+        if not d.name.isdigit():
+            continue
+        pid = int(d.name)
+        if pid == me or not is_claudesec_run(pid) or not process_alive(pid):
+            continue
+        stated = run_home_of(pid)
+        if stated is None or not same_home(stated, HOME):
+            continue
+        stat = process_stat(pid)
+        if not stat:
+            continue  # exited mid-scan; never weaken start-ticks verification with None
+        found.append((pid, stat[1]))
+    return sorted(found)
+
+
+def run_still_ours(pid, start):
+    """Right before signalling: is pid still the same process, still a `claudesec run`, and still
+    one for this home? A pid reused in the meantime must not get a signal aimed at the old run."""
+    if not process_alive(pid, start) or not is_claudesec_run(pid):
+        return False
+    stated = run_home_of(pid)
+    return stated is not None and same_home(stated, HOME)
+
+
+def stop_other_runs(secs=20, me=None):
+    """Make every other `claudesec run` for this state directory exit, so exactly one survives a
+    restart. SIGTERM first (a run turns it into the secretary's termination and then cleans up); a
+    run that ignores it gets SIGKILL after `secs`. Every signal re-checks pid, start ticks, cmdline
+    and home first so a reused pid is never signalled. Returns the pids still alive (empty on success)."""
+    stale = [r for r in other_runs() if r[0] != (os.getpid() if me is None else me)]
+    if not stale:
+        return []
+    for pid, start in stale:
+        if not run_still_ours(pid, start):
+            continue
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+    left = [r for r in stale if not wait_exit(r[0], secs, r[1])]
+    for pid, start in left:  # ignored SIGTERM: the lock and wake/shelve jobs must not survive
+        if not run_still_ours(pid, start):
+            continue
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+    return [pid for pid, start in left if not wait_exit(pid, 5, start)]
+
+
 def is_claudesec_run(pid):
     """Is pid a `claudesec run`? Without /proc there is no telling; assume it is."""
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
     except OSError:
         return not Path("/proc/self").exists()
-    return b"run" in argv and any(a.endswith(b"claudesec") for a in argv)
+    for i, a in enumerate(argv):
+        if a == b"claudesec" or a.endswith(b"/claudesec"):
+            return i + 1 < len(argv) and argv[i + 1] == b"run"
+    return False
 
 
 def shelve_all(run_pid):
@@ -7850,7 +7972,9 @@ def check_reminders(run_pid):
                 did = check_watch()
                 if did:
                     lifecycle_note(f"{now()} secretary: " + {"escaped": "turn hung, pressed Esc",
-                                                            "typed": "alerts waiting with no watcher, typed a line to re-arm it"}[did])
+                                                            "typed": "alerts waiting with no watcher, typed a line to re-arm it",
+                                                            "killed": "stale alert watcher stopped, lock freed",
+                                                            "stuck": "current run holds watch.lock without beating; needs claudesec --restart"}.get(did, did))
             health.check("alert watcher", watch)
             health.check("agy worker watches", check_agy_worker_watches)
             health.check("stuck dialogs", check_stuck)
@@ -10122,6 +10246,7 @@ def watch_secretary_alerts(data, owner, delay, handles):
     deadline = time.monotonic() + WATCH_TIMEOUT - WATCH_MARGIN
     quiet_until = time.monotonic() + delay
     lock, ready, batch, fault = None, False, None, None
+    last_beat = None
     while True:
         try:
             try:
@@ -10142,6 +10267,11 @@ def watch_secretary_alerts(data, owner, delay, handles):
                     candidate.close()
                     raise
                 lock = candidate
+            if last_beat is None or time.monotonic() - last_beat >= WATCH_BEAT_SECS:
+                # Never let an unwritable beat file (e.g. ENOSPC) block polling or alert delivery.
+                with contextlib.suppress(OSError):
+                    watch_beat()  # "alive, polling": a holder with no beat is one left behind
+                last_beat = time.monotonic()
             if not ready:
                 (HOME / WATCH_PID).write_text(str(os.getpid()))
                 done.mkdir(parents=True, exist_ok=True)
@@ -10193,6 +10323,8 @@ def watch_secretary_alerts(data, owner, delay, handles):
                     save_alerts_again(alerts, remaining)
                 if fault:
                     entries.insert(0, ("error", f"[claudesec watchdog] Alert watcher recovered after storage failure: {fault}"))
+                with contextlib.suppress(OSError):
+                    watch_beat(delivered=True)
                 print(alert_payload(entries), file=sys.stderr)
                 sys.exit(2)
             if fault:
@@ -10217,6 +10349,9 @@ def watch_secretary_alerts(data, owner, delay, handles):
 # the secretary must still get them, it just keeps them from the user.
 
 WATCH_PID = "watch.pid"
+WATCH_BEAT = "watch-beat.json"     # heartbeat of whoever holds watch.lock: who, and when it last moved alerts
+WATCH_BEAT_SECS = 15               # beats this often; REMINDER_CHECK_SECS is the checker's own round
+WATCH_STALL_SECS = 120             # a lock holder that hasn't beaten this long while alerts wait is stuck
 WATCH_LOST_SECS = 120          # an alert waiting this long with no watcher: not between two turns
 TURN_HUNG_SECS = 30 * 60       # busy this long with nothing new in the transcript: hung, not working
 RESCUE_RETRY_SECS = 10 * 60    # the same remedy again only after this long
@@ -10388,10 +10523,209 @@ def rescue_agy_worker(name, w, dry_run=False):
     return "nudged"
 
 
+def watch_beat(delivered=False):
+    """Heartbeat of this process while it holds watch.lock: it is alive, and when it last moved
+    alerts. check_watch uses it to tell a watcher that is working from one left behind that holds
+    the lock to no purpose.
+
+    Raises OSError when it cannot be written: callers suppress it so delivery continues without a
+    heartbeat rather than dying, and check_watch treats a missing or unreadable beat as "no
+    evidence", never as "stalled" — a watcher delivering through a broken beat file is left alone."""
+    path = HOME / WATCH_BEAT
+    try:
+        old = json.loads(path.read_text())
+        old = old if isinstance(old, dict) and old.get("pid") == os.getpid() else {}
+    except (OSError, ValueError):
+        old = {}
+    now_t = time.time()
+    beat = {"pid": os.getpid(), "start": process_start(os.getpid()), "beat": now_t,
+            "delivered": now_t if delivered else float(old.get("delivered") or 0),
+            # Monotonic, so a wall clock that jumps (NTP, a resumed VM) cannot make a watcher that
+            # just beat look stalled. The checker compares this, not timestamps on its own clock.
+            "mono": time.monotonic()}
+    tmp = path.with_name(f".{WATCH_BEAT}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(beat))
+        tmp.replace(path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def read_watch_beat():
+    """The heartbeat as a dict, or {} when there is none to read (never an error to the caller)."""
+    try:
+        beat = json.loads((HOME / WATCH_BEAT).read_text())
+        return beat if isinstance(beat, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _pid_holds_watch_lock_fd(pid, st):
+    """True when `pid` has an open fd pointing to the exact (st_dev, st_ino) of watch.lock."""
+    fd_dir = Path(f"/proc/{pid}/fd")
+    try:
+        for fd in fd_dir.iterdir():
+            with contextlib.suppress(OSError):
+                fst = os.stat(fd)
+                if fst.st_dev == st.st_dev and fst.st_ino == st.st_ino:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def watch_lock_holder():
+    """(pid, start) of the process holding watch.lock, from /proc/locks; None if nobody holds it
+    or there is no /proc to ask."""
+    try:
+        st = (HOME / "watch.lock").stat()
+    except OSError:
+        return None
+    key = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    ino_suffix = f":{st.st_ino}"
+    try:
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        return None
+    ino_candidates = []
+    for line in lines:
+        fields = line.split()  # "1: FLOCK ADVISORY WRITE 2574869 fe:10:22682983 0 EOF"
+        if len(fields) < 6 or fields[1] != "FLOCK" or fields[3] != "WRITE":
+            continue
+        if fields[5] == key:
+            with contextlib.suppress(ValueError):
+                pid = int(fields[4])
+                return pid, process_start(pid)
+        elif fields[5].endswith(ino_suffix):
+            with contextlib.suppress(ValueError):
+                ino_candidates.append(int(fields[4]))
+    # Overlayfs / containers can report a different st_dev in stat() than in /proc/locks; confirm
+    # inode-only FLOCK holders via /proc/<pid>/fd so an unrelated filesystem's inode never matches.
+    for pid in ino_candidates:
+        if _pid_holds_watch_lock_fd(pid, st):
+            return pid, process_start(pid)
+    return None
+
+
+def watch_cmdline(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return b""
+
+
+def watch_beat_fresh(pid, start):
+    """The beat of exactly this process (pid and start ticks), or None when there is nothing that
+    speaks for it: no file, unreadable, never written by this pid, or a pid whose start ticks differ
+    (a reused pid is a different process). None is "no evidence", never "stalled"."""
+    beat = read_watch_beat()
+    if str(beat.get("pid") or "") != str(pid):
+        return None
+    if start is not None and str(beat.get("start") or "") != str(start):
+        return None
+    return beat
+
+
+def handing_over(pid, start):
+    """The current run is waiting for pid to exit (`--wait-pid pid:start`, or a bare `pid` when its
+    start ticks were unknown): a restart in progress, not a leftover. It must finish on its own."""
+    run = current_run()
+    if not run:
+        return False
+    parts = watch_cmdline(run).split(b"\0")
+    for i, arg in enumerate(parts[:-1]):
+        if arg != b"--wait-pid":
+            continue
+        got, _, got_start = parts[i + 1].partition(b":")
+        if got != str(pid).encode():
+            continue
+        if not got_start or start is None or got_start == str(start).encode():
+            return True
+    return False
+
+
+def still_the_same(pid, start):
+    """Right before signalling: is pid still the same process, and still a claudesec watcher? A pid
+    reused in the meantime must never receive a signal aimed at the old one."""
+    if not process_alive(pid, start):
+        return False
+    cmd = watch_cmdline(pid)
+    return is_claudesec_run(pid) or b"secretary-watch" in cmd
+
+
+def reclaim_stale_watch(waiting, seen, mono=None):
+    """watch.lock held by a process that cannot deliver: free it, or report if it is the current run.
+
+    Only /proc/locks is evidence that someone holds the lock, and it must name this very pid and
+    start. A beat file on its own proves nothing: it outlives its writer, and the pid in it need
+    not hold the lock at all. The clock is monotonic (a wall clock that jumps must not accelerate
+    a kill), and what is timed is the *heartbeat content*: a watcher that beats in between is
+    never stopped, and a beat that cannot be read or written is treated as no evidence, not as a
+    stall — a watcher that keeps delivering while its beat file is broken must not be killed.
+    Returns ("killed"|"stuck", pid) when it acted, None otherwise."""
+    holder = watch_lock_holder()
+    if not holder:
+        seen.pop("holder", None)
+        seen.pop("holder_mono", None)
+        return None
+    pid, start = holder
+    if pid == os.getpid() or not process_alive(pid, start):
+        seen.pop("holder", None)
+        seen.pop("holder_mono", None)
+        return None
+    beat = watch_beat_fresh(pid, start)
+    if beat is None:
+        seen.pop("holder", None)
+        seen.pop("holder_mono", None)
+        return None
+    mono = time.monotonic() if mono is None else mono
+    # What identifies "the same holder without progress": the process, and the exact heartbeat it
+    # has most recently written. A new beat restarts the clock; a reused pid starts over too. A
+    # string, not a tuple: this dict is written to watch-rescue.json between rounds, and a tuple
+    # comes back as a list that never compares equal.
+    key = f"{pid}:{start}:{json.dumps(beat, sort_keys=True)}"
+    if seen.get("holder") != key:
+        seen["holder"], seen["holder_mono"] = key, mono
+        return None
+    if mono - float(seen.get("holder_mono") or mono) < WATCH_STALL_SECS:
+        return None
+    cmd = watch_cmdline(pid)
+    ours = is_claudesec_run(pid)
+    if not ours and b"secretary-watch" not in cmd:
+        return None  # a stranger's process: not ours to stop, whatever its heartbeat says
+    if ours:
+        if pid == current_run():
+            # Stopping the current run would stop the secretary itself, so report instead of killing.
+            return "stuck", pid
+        if handing_over(pid, start):
+            return None  # a restart in progress: give it time
+    elif not waiting:
+        return None  # a hook with nothing to deliver is idle, not broken
+    shown = cmd.replace(b"\0", b" ").decode("utf-8", "replace").strip() or "gone"
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not still_the_same(pid, start):  # checked again before each signal
+            break
+        with contextlib.suppress(OSError):
+            os.kill(pid, sig)
+        deadline = time.monotonic() + (5 if sig == signal.SIGTERM else 1)
+        while time.monotonic() < deadline and process_alive(pid, start):
+            time.sleep(0.1)
+        if not process_alive(pid, start):
+            break
+    if process_alive(pid, start):
+        return None  # it would not die; the next round judges it again, on fresh evidence
+    lifecycle_note(f"{now()} secretary: stopped stale alert watcher pid {pid} ({shown}), "
+                   f"which held watch.lock without delivering")
+    seen.pop("holder", None)
+    seen.pop("holder_mono", None)
+    return "killed", pid
+
+
 def check_watch(now_t=None):
-    """Runs with the reminders. Returns what it did, for the log: None, "escaped", "typed".
+    """Runs with the reminders. Returns what it did, for the log: None, "escaped", "typed", "killed", "stuck".
     Both Claude and agy secretaries are rescued the same way: a turn that hangs busy with waiting
-    alerts/events gets cut off, and an idle secretary at an empty ❯ prompt with waiting alerts/events
+    alerts/events gets cut off, and an idle secretary at an empty ❯/> prompt with waiting alerts/events
     and no live watcher gets a line typed to start a turn (re-arming the watch and injecting any
     owed events). Never types when busy or when the transcript is still moving."""
     now_t = time.time() if now_t is None else now_t
@@ -10401,7 +10735,8 @@ def check_watch(now_t=None):
     agy = s.get("agent") == "agy"
     since = now_t - s["statusUpdatedAt"] / 1000
     alerts = sorted((HOME / "alerts").glob("*.txt"))
-    waiting = bool(alerts) and now_t - min(f.stat().st_mtime for f in alerts) >= WATCH_LOST_SECS
+    alerts_waiting = bool(alerts) and now_t - min(f.stat().st_mtime for f in alerts) >= WATCH_LOST_SECS
+    waiting = alerts_waiting
     if agy:
         owed = owed_events()
         waiting = waiting or bool(owed and now_t - pending_since(owed[0]) >= WATCH_LOST_SECS)
@@ -10410,6 +10745,32 @@ def check_watch(now_t=None):
     except (OSError, ValueError):
         done = {}
     pane = session_pane(s)
+
+    def save():
+        (HOME / WATCH_RESCUE).write_text(json.dumps(done))
+
+    before_holder = (done.get("holder"), done.get("holder_mono"))
+    reclaimed = reclaim_stale_watch(alerts_waiting, done)
+    if reclaimed:
+        what, pid = reclaimed
+        if what == "stuck":
+            if now_t - float(done.get("stuck_alert") or 0) < RESCUE_RETRY_SECS:
+                return None  # cooldown: don't spam lifecycle_note every round
+            done["stuck_alert"] = now_t
+            save()
+            raise_alert(tr(f"[claudesec] 告警投递卡住了：进程 {pid} 拿着 watch.lock 却已经两分钟没有心跳，"
+                           "它就是当前 secretary 自己的 `claudesec run`，杀掉它会连 secretary 一起停掉。"
+                           "告警还在 alerts/ 里没丢；要恢复投递，执行 `claudesec --restart`。",
+                           f"[claudesec] Alert delivery is stuck: pid {pid} holds watch.lock but has not beaten for "
+                           f"two minutes. It is this secretary's own `claudesec run`, and stopping it would stop the "
+                           f"secretary too. Nothing is lost — the alerts are still in alerts/; run "
+                           f"`claudesec --restart` to resume delivery."))
+            return "stuck"  # typing into the window would only arm a watcher that is locked out
+        done["typed"] = 0  # killed: the lock is free, so the re-arm goes out on the next round
+        save()
+        return "killed"
+    if (done.get("holder"), done.get("holder_mono")) != before_holder:
+        save()  # persist first sighting, beat refresh, or cleared holder
     if s.get("status") == "busy" and since >= TURN_HUNG_SECS:
         last, queued = transcript_tail(s["sessionId"])
         quiet = now_t - last if last else since
@@ -10452,7 +10813,7 @@ def check_watch(now_t=None):
         what = "typed"
     else:
         return None
-    (HOME / WATCH_RESCUE).write_text(json.dumps(done))
+    save()
     return what
 
 
@@ -10581,6 +10942,8 @@ def main():
     )
     s_start.set_defaults(fn=cmd_start)
     s_run = sub.add_parser("run"); s_run.add_argument("--new", action="store_true")
+    s_run.add_argument("--replace", action="store_true",
+                       help="this run replaces any older one for the same state directory")
     s_run.add_argument("--secretary-agent", dest="secretary_agent", choices=list(SECRETARY_AGENTS))
     s_run.add_argument("--wait-pid", action="append", help=argparse.SUPPRESS); s_run.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn"); s.add_argument("name"); s.add_argument("--dir")

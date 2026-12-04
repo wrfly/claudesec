@@ -96,7 +96,7 @@ class ClaudeArgs(unittest.TestCase):
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
         self.assertEqual(
             respawn[-1],
-            f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run -- "
+            f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --replace -- "
             "--dangerously-skip-permissions --allow-dangerously-skip-permissions",
         )
 
@@ -108,7 +108,7 @@ class ClaudeArgs(unittest.TestCase):
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
         self.assertEqual(
             respawn[-1],
-            f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run -- --new --help --verbose",
+            f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --replace -- --new --help --verbose",
         )
 
     def test_top_level_double_dash_passthrough(self):
@@ -133,7 +133,7 @@ class ClaudeArgs(unittest.TestCase):
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
         self.assertEqual(
             respawn[-1],
-            f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run -- "
+            f"CLAUDESEC_HOME={self.home} {self.cs.SELF} run --replace -- "
             "--dangerously-skip-permissions --allow-dangerously-skip-permissions --verbose",
         )
 
@@ -146,7 +146,7 @@ class ClaudeArgs(unittest.TestCase):
         ]):
             self.cs.main()
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
-        self.assertTrue(respawn[-1].endswith(" run --wait-pid 1234 -- --verbose"), respawn)
+        self.assertTrue(respawn[-1].endswith(" run --replace --wait-pid 1234 -- --verbose"), respawn)
 
     def test_run_parses_double_dash_extra_and_appends_to_claude_argv(self):
         (self.home / "config.json").write_text(json.dumps({"claude_args": []}))

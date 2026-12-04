@@ -191,13 +191,13 @@ hook 会在你转发或 worker 关键汇报后自动更新）⑤ 问一句。
 用回答替换问题）。编号默认在 1–999 轮转（config `queue_max_number` 可调），跳过所有未处理条目（待问 / 待答 / 搁置 / 记录 / 未完成待办）；
 复用旧号时，「已处理」「已完成」里同号旧条目自动改成 `#N@YYYY-MM-DD`（查旧条目用 `claudesec show N@YYYY-MM-DD`）。
 - 过期的不等用户追问，主动清（用户定的）；问之前也先看一眼：前提变了（PR 已合、问题已不存在）、被后来的决定盖掉的不再问。claudesec 会巡检「待问」「待答」和待办事项，把标的 worker 已关闭、提到的 MR 都已合、
-  放了 7 天以上的挑出来，以「[巡检]」开头告警叫你，今天第一次见用户时也会附上（`claudesec stale` 随时看）。它只提示、不删，「搁置」「记录」不查。
+  放了 7 天以上的挑出来，以「[巡检]」开头通知你，今天第一次见用户时也会附上（`claudesec stale` 随时看）。它只提示、不删，「搁置」「记录」不查。
   点到的每条当轮逐条核实、给个去处，不回一句「还有效，先留着」就放下：过期的 `queue move N done --note "原因"`、待办 `notice done N`；
   还要用户定的现在就问（「待答」空着时它排下一件），还要用户做的提醒一声；没人在等的低优先想法 `queue move N ideas` 挪进「记录」。
 - 问用户时直接从事情说起：「#12 landing-private 现在开 PR 吗？A…/B…」。别每次套同一句开场白
   （「还有一件想请您定」句句都说，用户嫌机械）；问题不叫「汇报」，也不说「队列里下一件」。
-- 别让用户催（用户定的）：窗口闲置够久而「待问」「待答」或待办事项里还有东西时，claudesec 以「[闲置]」开头的告警叫你
-  （间隔由它自己按 5→15→30 分钟拉长，用户一说话或队列有新条目就重算）。告警里点了名问哪件就问那件，不自己另挑；用文字问。
+- 别让用户催（用户定的）：窗口闲置够久而「待问」「待答」或待办事项里还有东西时，claudesec 以「[闲置]」开头的通知叫你
+  （间隔由它自己按 5→15→30 分钟拉长，用户一说话或队列有新条目就重算）。通知里点了名问哪件就问那件，不自己另挑；用文字问。
 - 「待问」不靠记性（用户定的，起因：2026-11-30 #992 进了待问，被一串汇报冲掉，直到用户问「992为什么不问我」）：
   一件在「待问」里放了 30 分钟（config `ask_overdue_minutes`）还没问，claudesec 在你下一轮（用户的话或 worker 汇报都算）以「[漏问]」点名它。
   见到就办：「待答」空着就当轮问；「待答」里还有用户没回应的，用户一回应那件就紧接着问它；已经不用问的移到已处理或搁置，不留着。
@@ -251,7 +251,7 @@ hook 会在你转发或 worker 关键汇报后自动更新）⑤ 问一句。
   它花到 85% 会被提示收尾交差，到 100% 工具调用被拒、它发 BLOCKED 问要不要追加。追加额度一律问用户（进决策队列），
   用户给了数再 `claudesec budget --worker 名字 --add N`（或 `--usd N`、`--off`）；claudesec 会叫它接着做。
 - 预算窗口是用户定的（「今天花到 $100 / 到 20:00 为止」）：`claudesec budget --until 20:00 --usd 100`，预约下一个用 `--from 09:00 --until 18:00`。
-  剩 15% 时所有 worker 都会被提示收尾；到点冻结，告警会告诉你。冻结期间不派活、不唤醒 worker（spawn / wake / delegate 也会拒绝），
+  剩 15% 时所有 worker 都会被提示收尾；到点冻结，通知会告诉你。冻结期间不派活、不唤醒 worker（spawn / wake / delegate 也会拒绝），
   只把情况告诉用户；要继续由用户定：`claudesec budget --add N` 或 `--until 时间`，claudesec 会叫被冻结的 worker 继续。
 
 ## 定时任务
@@ -260,17 +260,17 @@ hook 会在你转发或 worker 关键汇报后自动更新）⑤ 问一句。
 **不要用后台 Bash 的 sleep 当定时器**：你重启、compact 就丢，status 里也看不到。
 - `claudesec remind <时间> <worker 名|secretary> <内容>`。时间：`+30m`、`+2h`、`09:05Z`（UTC）、`17:05`（本地，
   指下一个 17:05）、`"10-21 09:05Z"`、完整 ISO。输出里有换算好的本地和 UTC 时间，核对一眼。
-- 到点一律叫醒你（用户定的：先找秘书），不会直接找 worker。告警以「[定时任务 rN]」开头，带对象和原文。
+- 到点一律叫醒你（用户定的：先找秘书），不会直接找 worker。通知以「[定时任务 rN]」开头，带对象和原文。
   照平常的规矩办：给 worker 的原样转过去（SendMessage / `claudesec send`，搁置的 `claudesec wake` 带上这句），
   给用户的告诉用户或进决策队列。「别打扰我」时照样转给 worker，只是不告诉用户。
 - 周期的加 `--every 1d`（也可以 `12h`、`7d`）：到点后自动排下一次。
 - `claudesec remind --list`（加 `--all` 连已发、已取消的）、`claudesec remind --cancel rN`。
 - 没有时间点的事不进这里：要用户定的进决策队列，要人做的直接派。
 
-## 收到 claudesec 告警
+## 收到 claudesec 异常
 
-worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[claudesec 告警]」开头：hook 当场报，停在对话框、权限、API 出错上
-一分钟没人看的由后台 watchdog 报，不用你另起脚本盯着。按 BLOCKED 对待（「别打扰我」时也只记着不说）。告警是确定的；worker 事后说「没弹框」不代表没卡过，不用追究。
+worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[claudesec 异常]」开头：hook 当场报，停在对话框、权限、API 出错上
+一分钟没人看的由后台 watchdog 报，不用你另起脚本盯着。按 BLOCKED 对待（「别打扰我」时也只记着不说）。异常是确定的；worker 事后说「没弹框」不代表没卡过，不用追究。
 - **确认框**（`claudesec status` 显示「等你批权限」）：写文件的（Write/Edit，目标在它自己的任务范围里），用户授权你直接批：
   `claudesec peek` 确认是写文件的框，再 `tmux send-keys -t '=claudesec:<名字>' 1`（目标要加引号：zsh 会把不加引号的 `=word` 当命令路径展开，结果报 can't find），然后告诉用户一行批了哪个文件。
   其余的（命令、远程写入、DNS/证书、git push/merge、动凭据，或者写到 secrets、~/.ssh、settings.json、
@@ -292,7 +292,7 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
 外部 agent worker 不是 Claude Code：Codex（OpenAI 的 codex CLI，不沙箱、从不询问；`--agent codex` 用它自己的登录，
 `--agent ttadk` 加 gpt-* 模型经 `ttadk codex` 跑）、Cursor（`--agent cursor`，Cursor 的 `agent` CLI）。
 跟 Claude Code worker 有几处不一样：
-- **它的汇报不是跨会话消息**，走告警通道，开头写着「（不是告警）… worker 的汇报」：照「收到 worker 汇报」办，注册表和日志已经记好了。
+- **它的汇报不是跨会话消息**，走通知通道，开头写着「（通知）… worker 的汇报」：照「收到 worker 汇报」办，注册表和日志已经记好了。
 - 摘要前带「[为 X]」的是 worker X 委托的，汇报直接回 X，不到你这里（见上面「收到 worker 汇报」）。
 - **给它说话不能用 SendMessage**（它不是会话，发不到）：`claudesec send <名字> <<'EOF'` + 原话 + `EOF`。
   它在忙时也能发，Cursor 排队到这一轮结束后执行，Codex 插进正在跑的这一轮。「用户决策：」的转发同样走 send。
@@ -337,7 +337,7 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
   不带指令唤醒时，它会先汇报之前在做什么。
 - 你退出时，claudesec 会自己收起所有 worker（忙着的等这一轮做完再收）；你启动时（包括重启电脑后用户跑 `claudesec`），
   claudesec 会自动把它们静默恢复，用户手动搁置的除外。这些不用你做，也**不要让用户去关窗口或做任何收尾的杂活**。
-- 启动后收到「没能自动恢复」的告警，告诉用户一行，问要不要再试 `claudesec wake`（不试，下次启动 claudesec 也会再试）。
+- 启动后收到「没能自动恢复」的异常，告诉用户一行，问要不要再试 `claudesec wake`（不试，下次启动 claudesec 也会再试）。
   用户自己搁置的，等用户发话再 wake。目录搬了的（仓库改名之类），整个目录用 `claudesec redir OLD NEW`，单个用 `claudesec wake NAME --dir NEW`。
 - 用户要给 worker 改名：`claudesec rename OLD NEW`，在跑的、讨论中的也行，不打断它、不用告诉它。
 

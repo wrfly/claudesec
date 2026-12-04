@@ -98,6 +98,11 @@ class English(unittest.TestCase):
         for a in self.alerts:
             self.no_chinese(a, "alert")
 
+    def test_delivery_prefixes_are_english(self):
+        payload = self.cs.alert_payload([("notice", "a report"), ("error", "w is stuck")])
+        self.assertEqual(payload, "[claudesec error]\nw is stuck\n\n[claudesec notice]\na report")
+        self.no_chinese(self.cs.CURSOR_REPORT_EN.format("Cursor"), "external report heads-up")
+
     def test_reads_english_answers_and_files(self):
         self.assertTrue(self.cs.is_user_decision("User decision: A"))
         self.assertTrue(self.cs.is_user_decision("用户决策：A"))
@@ -127,7 +132,7 @@ class ChineseStaysAsItWas(English):
         self.run_hook(self.cs.hook_worker_stop_failure, "w", stdin={"error": "overloaded"})
         self.assertEqual(self.alerts, ["worker w 这一轮因 API 错误中断，停在提示符上，不会自己汇报：overloaded"])
 
-    test_first_messages = test_reads_english_answers_and_files = None
+    test_first_messages = test_reads_english_answers_and_files = test_delivery_prefixes_are_english = None
 
 
 if __name__ == "__main__":

@@ -412,7 +412,7 @@ subagent 完成的任务没有第三层，所以 subagent 的返回值要秘书�
   用户 2026-11-21：「复盘三天一次, 不要一天一次.」原来是每个上班日一次。跟着用户出现走，不跟时钟：
   没人发消息就不复盘，隔很多天回来也只跑一次（原先的每日 08:30 定时提醒因此撤掉）。手动 `claudesec review` 也算一次，从它起数。
   当天第一条消息附上的巡检（过期条目）仍然每天都有，不跟复盘的周期走。
-  跨会话消息、后台任务通知、claudesec 告警不算用户的消息。用户说「复盘」时随时跑。
+  跨会话消息、后台任务通知、claudesec 异常不算用户的消息。用户说「复盘」时随时跑。
 - 每天开一个新 worker（`review-MMDD`，在 claudesec 仓库目录），不 wake 长期的 `claudesec` worker：
   复盘用不到昨天的上下文，长期 worker 会把每天的复盘都背在上下文里。
 - 记忆（经验层）直接整理落盘。`claudesec review` 派 worker 前自己把目录拷到 `~/.claudesec/reviews/<日期>-memory-before/`，
@@ -753,7 +753,7 @@ Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude C
   给秘书的告警和 hook 注入也跟着走（见下）；提示词不跟。
 - 提示词只有中文一份（`prompts/*.md`），设成 en 也读它：模型不挑语言（用户 2026-10-27 定；曾经的 `prompts/en/`
   英文版和中英对照测试一并删了）。
-  代码会产生或识别的短语（`User decision:`、`[claudesec alert]`、`[delegation receipt]`、`[reminder rN]`、`[for X]` 等）
+  代码会产生或识别的短语（`User decision:`、`[claudesec notice]` / `[claudesec error]`、`[delegation receipt]`、`[reminder rN]`、`[for X]` 等）
   两边固定对应；识别的地方中英都认（`is_user_decision`、lessons / queue 的 `## Done`、归档索引的 `for X: `）。
   代码里给模型看的字（首条消息、Stop hook 的理由、会话开始注入、告警、回执、归档正文）写成 `tr("中文", "English")`，
   中文分支原样不动；`tests/test_english.py` 查英文下这些都没有中文，中文下仍是原来的字。
@@ -1053,8 +1053,8 @@ SendMessage / `claudesec send` 告诉它，因为 worker 没有每轮注入的 h
   （hook 进程会继承 agent 的环境，已验证），用户别的 Cursor 会话里什么都不做。
 - 规则：sessionStart 返回 `additional_context`（prompts/worker-external.md）。只在新会话触发；`--resume` 不触发，
   但第一次注入的内容留在会话里。会话 id 也由 sessionStart 回写。
-- 汇报：worker 用 shell 跑 `claudesec report NAME`，记日志、注册表后经告警通道（alerts/ + 秘书的 watcher）叫醒秘书，
-  正文以「（不是告警）Cursor worker 的汇报」开头。
+- 汇报：worker 用 shell 跑 `claudesec report NAME`，记日志、注册表后经通知通道（alerts/ + 秘书的 watcher）叫醒秘书，
+  正文以「（通知）Cursor worker 的汇报」开头。
 - subagent：Cursor 的 subagent（Task 工具）继承 worker 的环境变量和规则，会自己跑 `claudesec report`（实际发生过：
   四个并行 subagent 各报一条 DONE，委托人的 wait 拿到的是 subagent 的 DONE，`finish` 标记还会让 worker 没写完就被
   归档关掉）。Cursor 给每个 shell 设 `CURSOR_CONVERSATION_ID`：worker 本人的等于 sessionStart 记下的会话 id，

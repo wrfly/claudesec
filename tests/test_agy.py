@@ -294,7 +294,7 @@ class DualModeSecretary(AgyBase):
         # Non-user turn (alert message) denies ask_question
         self.run_hook(
             self.cs.hook_agy_secretary_prompt,
-            {"conversationId": "sec-conv", "invocationNum": 1, "initialNumSteps": 5, "lastUserInput": "[claudesec alert]\nfoo"},
+            {"conversationId": "sec-conv", "invocationNum": 1, "initialNumSteps": 5, "lastUserInput": "[claudesec notice]\nfoo"},
             {"CLAUDESEC_SECRETARY": "1"})
         self.assertFalse((self.home / self.cs.USER_TURN).exists())
         ask_denied = json.loads(self.run_hook(
@@ -319,11 +319,45 @@ class DualModeSecretary(AgyBase):
         alerts.mkdir()
         (alerts / "1.txt").write_text("worker a DONE")
         payload = self.cs.format_and_take_alert_batch(sorted(alerts.glob("*.txt")))
-        self.assertTrue(payload.startswith("[claudesec alert]\n"))
+        self.assertTrue(payload.startswith("[claudesec notice]\n"))
         self.assertIn("worker a DONE", payload)
         self.assertFalse((alerts / "1.txt").exists())
         self.assertTrue((alerts / "delivered" / "1.txt").exists())
         self.assertEqual(json.loads((alerts / "inflight.json").read_text()), ["1.txt"])
+
+    def test_alert_batch_prefixes_notice_and_error_by_what_each_one_is(self):
+        alerts = self.home / "alerts"
+        alerts.mkdir()
+        (alerts / "1.txt").write_text("[定时任务 r7] due 09:00Z, for w: check the build")
+        (alerts / "2.txt").write_text("worker w is stuck on a confirmation dialog, waiting for the user")
+        (alerts / "3.txt").write_text("[budget] the window is frozen")
+        payload = self.cs.format_and_take_alert_batch(sorted(alerts.glob("*.txt")))
+        # errors first, then notices, each group under one prefix
+        self.assertTrue(payload.startswith("[claudesec error]\n"), payload)
+        lines = payload.splitlines()
+        self.assertIn("stuck on a confirmation dialog", lines[1])
+        self.assertEqual(lines[2], "")
+        self.assertEqual(lines[3], "[claudesec notice]")
+        self.assertIn("[定时任务 r7]", lines[4])
+        self.assertIn("[budget]", lines[5])
+
+    def test_a_batch_of_only_errors_takes_the_error_prefix(self):
+        alerts = self.home / "alerts"
+        alerts.mkdir()
+        (alerts / "1.txt").write_text("worker w 卡在一个确认对话框上，等用户在窗口 w 里处理：Bash rm -rf build")
+        payload = self.cs.format_and_take_alert_batch(sorted(alerts.glob("*.txt")))
+        self.assertTrue(payload.startswith("[claudesec error]\n"))
+        self.assertIn("Bash rm -rf build", payload)
+
+    def test_kinds_fall_back_to_notice_when_unsure(self):
+        self.assertEqual(self.cs.alert_kind("worker a DONE"), "notice")
+        self.assertEqual(self.cs.alert_kind(""), "notice")
+        self.assertEqual(self.cs.alert_kind("[闲置] 窗口闲置 15 分钟"), "notice")
+        self.assertEqual(self.cs.alert_kind("[claudesec 预算] 已恢复"), "notice")
+        self.assertEqual(self.cs.alert_kind("[残留] w 没在跑，但它留下的东西还在"), "error")
+        self.assertEqual(self.cs.alert_kind("[claudesec watchdog] heartbeat failed"), "error")
+        self.assertEqual(self.cs.alert_kind("worker w 这一轮因 API 错误中断"), "error")
+        self.assertEqual(self.cs.alert_kind("worker w 卡住 12 分钟以上了"), "error")
 
     def test_send_and_report_work_for_claude_workers_under_agy_secretary(self):
         (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {

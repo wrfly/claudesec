@@ -2331,6 +2331,7 @@ EVENT_STATE = "events-state.json"    # {"seq": N, "acked": N}: the last number h
 EVENT_LOCK = "events.lock"           # short: one writer of events/ at a time
 EVENT_WATCH = "events-watch.lock"    # held by the live `claudesec watch` while it waits
 EVENT_HOLD = "events-hold.json"      # {"quiet_until": t}: after a failed turn, nobody is woken
+EVENT_TURN = "events-turn.json"      # {conv: [id, ...]}: event ids confirmed/injected in the active turn
 EVENT_KEEP_SECS = 7 * 24 * 3600      # acked events older than this are pruned; their text is in
                                      # the secretary's log and history anyway
 AGY_RETRY_SECS = 60                  # a turn that died on an API error is left alone this long
@@ -2426,6 +2427,17 @@ def save_event_state(seq, acked, who=None):
             tmp.unlink(missing_ok=True)
 
 
+def _event_disk_max_id(who=None, existing=None):
+    """Largest numeric event id present on disk (from parsed events and numeric *.json filenames)."""
+    top = max((ev["id"] for ev in (existing or ())), default=0)
+    d = events_root(who)
+    if d.is_dir():
+        for p in d.glob("*.json"):
+            if p.stem.isdigit():
+                top = max(top, int(p.stem))
+    return top
+
+
 def record_event(text, kind=None, key=None, who=None):
     """Record one event for an agy session to be handed, and return its id ("000012") — or the
     id of the duplicate it matched. Never twice: the same text still unread, or handed over but
@@ -2436,14 +2448,29 @@ def record_event(text, kind=None, key=None, who=None):
     event_home(who).mkdir(parents=True, exist_ok=True)
     fp = key or event_fingerprint(text)
     with events_locked(who):
-        for ev in all_events(who):
+        existing = all_events(who)
+        for ev in existing:
             if ev.get("fp") == fp and (ev.get("status") in ("new", "delivered") or key):
                 return f"{ev['id']:06d}"
         seq, acked = event_state(who)
-        ev = {"id": seq + 1, "at": now(), "kind": kind or alert_kind(text), "status": "new",
+        d = events_root(who)
+        d.mkdir(parents=True, exist_ok=True)
+        next_id = max(seq, _event_disk_max_id(who, existing)) + 1
+        while True:
+            target = d / f"{next_id:06d}.json"
+            if not target.exists():
+                break
+            rec = read_event(target)
+            if rec and rec.get("fp") == fp and (rec.get("status") in ("new", "delivered") or key):
+                save_event_state(max(seq, next_id), acked, who)
+                return f"{rec['id']:06d}"
+            next_id += 1
+        # Commit the sequence number before writing the event file so a crash in between leaves an
+        # unused gap instead of letting the next event overwrite an existing file.
+        save_event_state(next_id, acked, who)
+        ev = {"id": next_id, "at": now(), "kind": kind or alert_kind(text), "status": "new",
               "fp": fp, "text": text}
         write_event(ev, who)
-        save_event_state(ev["id"], acked, who)
         return f"{ev['id']:06d}"
 
 
@@ -2466,56 +2493,121 @@ def conv_of(data):
     return str((data or {}).get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "")
 
 
-def take_event(ev, who=None, conv=None):
-    """Hand one event over: marked delivered durably before its text is printed, so a crash in
-    between, or a second watcher, never shows it twice. `conv` records the conversation it was
-    handed to; that conversation's turn acks it (a subagent's turn does not)."""
+def _conv_matches(ev_conv, conv):
+    """Strict conversation match for settling events: same non-empty conv, or both absent."""
+    return str(ev_conv or "") == str(conv or "")
+
+
+def _read_turn_events(who=None):
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        raw = json.loads((event_home(who) / EVENT_TURN).read_text())
+        if isinstance(raw, dict):
+            return {str(k): [int(i) for i in v if isinstance(i, int)]
+                    for k, v in raw.items() if isinstance(v, list)}
+    return {}
+
+
+def _save_turn_events(turn_map, who=None):
+    path = event_home(who) / EVENT_TURN
+    if not turn_map:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        return
+    tmp = path.with_name(f".{EVENT_TURN}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(turn_map))
+        tmp.replace(path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def _clear_delivery_fields(ev):
+    for k in ("delivered_at", "conv", "delivered_via", "flushed",
+              "delivered_pid", "delivered_proc_start", "turn_claimed"):
+        ev.pop(k, None)
+
+
+def _delivery_process_dead(ev):
+    pid = ev.get("delivered_pid")
+    if not pid:
+        return True
+    return not process_alive(pid, ev.get("delivered_proc_start"))
+
+
+def take_event(ev, who=None, conv=None, via="watch", flushed=True, turn_claimed=False):
+    """Mark one event delivered after it has been flushed (or is being injected into a turn).
+    `conv` records the conversation it was handed to; only that conversation's turn acks it."""
     with events_locked(who):
         rec = read_event(events_root(who) / f"{ev['id']:06d}.json")
         if not rec or rec.get("status") != "new":
             return None
-        rec.update(status="delivered", delivered_at=now())
+        stat = process_stat(os.getpid())
+        rec.update(
+            status="delivered",
+            delivered_at=now(),
+            delivered_via=via,
+            flushed=bool(flushed),
+            delivered_pid=os.getpid(),
+        )
+        if stat:
+            rec["delivered_proc_start"] = stat[1]
+        if turn_claimed:
+            rec["turn_claimed"] = True
         if conv:
             rec["conv"] = conv
         write_event(rec, who)
         return rec
 
 
-def ack_events(who=None, conv=None):
-    """The session's turn ended normally: everything handed over before now was put in front of
-    it (agy injects a finished background command's output into the turn, or wakes a new turn),
-    so nothing is shown twice. A turn that dies, or a process that is killed, never gets here:
-    that is requeue_delivered_events(), so nothing is lost either.
-
-    conv: the conversation whose turn this is. Only events handed to it are settled — an agy
-    subagent runs these hooks too, with the worker's own CLAUDESEC_WORKER, and settling the
-    worker's messages from it would lose them. Without a conversation (an older payload), or for
-    an event with none recorded, the turn that ends settles it."""
+def ack_events(who=None, conv=None, clear_hold=True):
+    """The session's turn ended normally: settle only events that match `conv` (or both have none),
+    were confirmed flushed, and (when PreInvocation tracked this turn) were actually seen/injected
+    by this turn. Unread or other-conversation events are never acked."""
     event_home(who).mkdir(parents=True, exist_ok=True)
+    conv_key = str(conv or "")
     with events_locked(who):
+        turn_map = _read_turn_events(who)
+        has_turn = conv_key in turn_map
+        allowed_ids = set(turn_map.pop(conv_key, [])) if has_turn else None
         for ev in all_events(who):
-            if ev.get("status") == "delivered" and (not conv or ev.get("conv") in (None, "", conv)):
-                ev.update(status="acked", acked_at=now())
-                write_event(ev, who)
+            if ev.get("status") != "delivered":
+                continue
+            if not _conv_matches(ev.get("conv"), conv):
+                continue
+            if not ev.get("flushed"):
+                continue
+            if has_turn and ev["id"] not in allowed_ids:
+                continue
+            ev.update(status="acked", acked_at=now())
+            write_event(ev, who)
+        if has_turn:
+            _save_turn_events(turn_map, who)
         seq, acked = event_state(who)
-        save_event_state(seq, max([acked, *(e["id"] for e in all_events(who))], default=acked), who)
-    hold_events(0, who)
+        acked_ids = [e["id"] for e in all_events(who) if e.get("status") == "acked"]
+        save_event_state(seq, max([acked, *acked_ids], default=acked), who)
+    if clear_hold:
+        hold_events(0, who)
 
 
 def requeue_delivered_events(hold=AGY_RETRY_SECS, who=None, conv=None):
-    """The turn that was handed events died on an API error, so they may never have been read:
-    back to unread, and no watcher fires for `hold` seconds so a rate limit isn't a busy loop.
-    (A repeat is possible and harmless; the text says these may have been shown once already.)
-    A new agy process requeues them with hold=0: whatever was in flight when the old one died
+    """The turn that was handed events died on an API error or was canceled, so they may never have
+    been read: back to unread, and no watcher fires for `hold` seconds so a rate limit isn't a busy
+    loop. A new agy process requeues them with hold=0: whatever was in flight when the old one died
     was never read either. conv: only what that conversation was handed (nothing for everything)."""
     event_home(who).mkdir(parents=True, exist_ok=True)
     with events_locked(who):
         for ev in all_events(who):
             if ev.get("status") == "delivered" and (not conv or ev.get("conv") in (None, "", conv)):
                 ev.update(status="new", redelivered=(ev.get("redelivered") or 0) + 1)
-                ev.pop("delivered_at", None)
-                ev.pop("conv", None)
+                _clear_delivery_fields(ev)
                 write_event(ev, who)
+        turn_map = _read_turn_events(who)
+        if not conv:
+            turn_map = {}
+        else:
+            turn_map.pop(str(conv), None)
+        _save_turn_events(turn_map, who)
     hold_events(hold, who)
 
 
@@ -2534,17 +2626,65 @@ def prune_events(now_t=None, who=None):
                 path.unlink(missing_ok=True)
 
 
+def prepare_turn_events(who=None, conv=None, first_in_turn=True, take_new=True, limit=5):
+    """Bookkeep events for an agy turn in PreInvocation.
+    - Claims watch deliveries that were confirmed flushed for this conversation (not yet claimed by an
+      earlier turn) so this turn's Stop knows to ack them.
+    - When no watch is alive on a fresh turn, requeues any other delivered event for this
+      conversation whose delivery process is dead (or that was never confirmed flushed, or was
+      claimed by an earlier turn that never reached Stop), then injects unread events directly.
+    Returns (injected_events, armed)."""
+    event_home(who).mkdir(parents=True, exist_ok=True)
+    conv_key = str(conv or "")
+    leaked = []
+    with events_locked(who):
+        armed = watcher_armed(who)
+        turn_map = _read_turn_events(who)
+        claimed_ids = [] if first_in_turn else list(turn_map.get(conv_key, []))
+        for ev in all_events(who):
+            if ev.get("status") != "delivered":
+                continue
+            same_conv = _conv_matches(ev.get("conv"), conv)
+            if (same_conv and ev.get("delivered_via") == "watch"
+                    and ev.get("flushed") is True and not ev.get("turn_claimed")):
+                ev["turn_claimed"] = True
+                write_event(ev, who)
+                claimed_ids.append(ev["id"])
+            elif not armed and first_in_turn:
+                orphan_unflushed = not ev.get("conv") and not ev.get("flushed") and _delivery_process_dead(ev)
+                if (same_conv and (not ev.get("flushed") or ev.get("turn_claimed")
+                                   or _delivery_process_dead(ev))) or orphan_unflushed:
+                    ev.update(status="new", redelivered=(ev.get("redelivered") or 0) + 1)
+                    _clear_delivery_fields(ev)
+                    write_event(ev, who)
+        if not armed and take_new:
+            stat = process_stat(os.getpid())
+            for ev in [e for e in all_events(who) if e.get("status") == "new"][:limit]:
+                ev.update(
+                    status="delivered",
+                    delivered_at=now(),
+                    delivered_via="turn",
+                    flushed=True,
+                    delivered_pid=os.getpid(),
+                    turn_claimed=True,
+                )
+                if stat:
+                    ev["delivered_proc_start"] = stat[1]
+                if conv:
+                    ev["conv"] = conv
+                write_event(ev, who)
+                leaked.append(ev)
+                claimed_ids.append(ev["id"])
+        turn_map[conv_key] = sorted(set(claimed_ids))
+        _save_turn_events(turn_map, who)
+    return leaked, armed
+
+
 def take_events_for_turn(limit=5, who=None, conv=None):
     """Unread events put into a turn's context (its PreInvocation hook) when no `claudesec watch`
-    was armed to wake it. Marked delivered, as if a watch had handed them over: the turn's normal
-    end acks them, one that dies on an error requeues them."""
-    event_home(who).mkdir(parents=True, exist_ok=True)
-    out = []
-    for ev in [ev for ev in all_events(who) if ev.get("status") == "new"][:limit]:
-        taken = take_event(ev, who, conv=conv)
-        if taken:
-            out.append(taken)
-    return out
+    was armed to wake it. Also reclaims stale delivered events whose delivery process is dead."""
+    leaked, _ = prepare_turn_events(who=who, conv=conv, first_in_turn=True, take_new=True, limit=limit)
+    return leaked
 
 
 def format_events_for_turn(events, arm_hint=None):
@@ -2607,20 +2747,175 @@ def pending_since(ev):
     return time.time()
 
 
-def wait_event(timeout, sleep=time.sleep, who=None, conv=None):
-    """Block until an event is unread, or timeout. ("event", ev, unread) — ev taken (delivered) and
-    ready to print; ("held", None, 0) — another `claudesec watch` already waits; ("timeout", None, 0).
-    One watcher at a time, through a lock of its own held while it waits, so a second watch is a
-    no-op rather than a second copy of the same event."""
+def _write_watch_lock_meta(f, who):
+    stat = process_stat(os.getpid())
+    meta = {"pid": os.getpid(), "proc_start": stat[1] if stat else None,
+            "ppid": os.getppid(), "who": who}
+    with contextlib.suppress(OSError):
+        f.seek(0)
+        f.truncate()
+        f.write(json.dumps(meta) + "\n")
+        f.flush()
+
+
+def _process_ppid(pid):
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text()
+        fields = raw[raw.rfind(")") + 2:].split()
+        return int(fields[1])
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def is_descendant_of(pid, ancestor_pid):
+    """True when `pid` is `ancestor_pid` or has `ancestor_pid` in its parent chain."""
+    try:
+        cur, target = int(pid), int(ancestor_pid)
+    except (ValueError, TypeError):
+        return False
+    if cur <= 0 or target <= 0:
+        return False
+    seen = set()
+    for _ in range(64):
+        if cur == target:
+            return True
+        if cur <= 1 or cur in seen:
+            return False
+        seen.add(cur)
+        parent = _process_ppid(cur)
+        if not parent:
+            return False
+        cur = parent
+    return False
+
+
+def _is_claudesec_watch_proc(pid):
+    """Verify via /proc/<pid>/cmdline that `pid` is a `claudesec watch` process (never a Claude
+    `secretary-watch` hook or an unrelated process that reused the PID)."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, ValueError, TypeError):
+        return not Path("/proc/self").exists()  # non-Linux fallback: rely on lock-file metadata
+    argv = [a.decode("utf-8", "replace") for a in raw.split(b"\x00") if a]
+    if not argv or "hook" in argv or "watch" not in argv:
+        return False
+    return any(os.path.basename(a) == "claudesec" or a == str(SELF) for a in argv)
+
+
+def _event_watch_holders(who=None):
+    """Return [(pid, expected_proc_start)] currently holding EVENT_WATCH for `who`."""
+    path = event_home(who) / EVENT_WATCH
+    if not path.exists():
+        return []
+    candidates = {}
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        meta = json.loads(path.read_text().strip())
+        if isinstance(meta, dict) and isinstance(meta.get("pid"), int):
+            candidates[meta["pid"]] = meta.get("proc_start")
+    try:
+        st = path.stat()
+    except OSError:
+        return list(candidates.items())
+    # Linux /proc/locks lists every live FLOCK holder by inode, catching watches that did not write
+    # metadata or children that inherited the fd.
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/locks").read_text().splitlines():
+            parts = line.split()
+            if len(parts) < 6 or parts[1] != "FLOCK":
+                continue
+            dev_ino = parts[5].split(":")
+            if len(dev_ino) != 3:
+                continue
+            try:
+                pid = int(parts[4])
+                ino = int(dev_ino[2])
+            except ValueError:
+                continue
+            if ino == st.st_ino and pid not in candidates:
+                candidates[pid] = None
+    # Fallback fd scan in case /proc/locks omits or maps device numbers differently (e.g. overlayfs)
+    proc = Path("/proc")
+    if proc.is_dir():
+        with contextlib.suppress(OSError):
+            for entry in proc.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid in candidates or pid == os.getpid():
+                    continue
+                if not _is_claudesec_watch_proc(pid):
+                    continue
+                fd_dir = entry / "fd"
+                with contextlib.suppress(OSError):
+                    for fd in fd_dir.iterdir():
+                        with contextlib.suppress(OSError):
+                            fst = os.stat(fd)
+                            if fst.st_dev == st.st_dev and fst.st_ino == st.st_ino:
+                                candidates[pid] = None
+                                break
+    return list(candidates.items())
+
+
+def stop_stale_event_watches(who=None, keep_root_pid=None):
+    """Stop any `claudesec watch` still holding EVENT_WATCH for `who` that is not a descendant of
+    the current agy process (`keep_root_pid`). Must run before requeue_delivered_events() on
+    restart/wake so a surviving grandchild watch cannot steal events or block a new watch."""
+    if keep_root_pid is None and who is None:
+        st = read_agy_secretary_state()
+        if st.get("run_pid") == os.getpid() and st.get("pid") and process_alive(st["pid"]):
+            keep_root_pid = st["pid"]
+    stopped = []
+    targets = []
+    for pid, proc_start in _event_watch_holders(who):
+        if pid == os.getpid() or not process_alive(pid, proc_start):
+            continue
+        if keep_root_pid and process_alive(keep_root_pid) and is_descendant_of(pid, keep_root_pid):
+            continue
+        if not _is_claudesec_watch_proc(pid):
+            continue
+        targets.append((pid, proc_start))
+    for pid, proc_start in targets:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+    if targets:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if all(not process_alive(pid, ps) for pid, ps in targets):
+                break
+            time.sleep(0.05)
+        still = [(pid, ps) for pid, ps in targets if process_alive(pid, ps)]
+        for pid, _ in still:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        if still:
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if all(not process_alive(pid, ps) for pid, ps in still):
+                    break
+                time.sleep(0.05)
+        stopped = [pid for pid, _ in targets]
+    return stopped
+
+
+def wait_event(timeout, sleep=time.sleep, who=None, conv=None, deliver=None):
+    """Block until an event is unread, or timeout. ("event", ev, unread) — ev delivered and ready
+    (or already flushed via `deliver`); ("held", None, 0) — another `claudesec watch` already waits;
+    ("timeout", None, 0). One watcher at a time, through a lock of its own held while it waits, so
+    a second watch is a no-op rather than a second copy of the same event.
+
+    When `deliver` is provided, it is called with `(ev, more_unread)` BEFORE marking the event
+    delivered, while EVENT_WATCH is still held. If `deliver` raises (broken pipe) or the process is
+    killed before flush completes, the event stays "new"."""
     deadline = time.monotonic() + timeout
     home = event_home(who)
     home.mkdir(parents=True, exist_ok=True)
     with contextlib.ExitStack() as handles:
-        watch = handles.enter_context(open(home / EVENT_WATCH, "a"))
+        watch = handles.enter_context(open(home / EVENT_WATCH, "a+"))
         try:
             fcntl.flock(watch, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return "held", None, 0
+        _write_watch_lock_meta(watch, who)
         while True:
             try:
                 remaining = event_hold_until(who) - time.time()
@@ -2630,16 +2925,20 @@ def wait_event(timeout, sleep=time.sleep, who=None, conv=None):
                     sleep(min(remaining, 1.0))
                     continue
                 ev, more = pending_events(who)
-                if ev:
-                    taken = take_event(ev, who, conv=conv)
-                    if taken:
-                        return "event", taken, more - 1
-                if time.monotonic() >= deadline:
-                    return "timeout", None, 0
-                sleep(1)
             except (OSError, ValueError) as e:
                 lifecycle_note(f"[claudesec watch] retrying: {type(e).__name__}: {e}")
                 sleep(1)
+                continue
+            if ev:
+                if deliver is not None:
+                    # Flush to stdout while still holding EVENT_WATCH, BEFORE marking delivered.
+                    deliver(ev, more - 1)
+                taken = take_event(ev, who, conv=conv, via="watch", flushed=True, turn_claimed=False)
+                if taken:
+                    return "event", taken, more - 1
+            if time.monotonic() >= deadline:
+                return "timeout", None, 0
+            sleep(1)
 
 
 def watch_session():
@@ -2678,10 +2977,17 @@ def cmd_watch(args):
     # The conversation this watch serves, so its turn (not a subagent's) is what settles the event.
     conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or (
         read_agy_secretary_state().get("session_id") if who is None else "")
-    how, ev, more = wait_event(args.timeout, who=who, conv=conv or None)
-    if how == "event":
+
+    def _deliver(ev, more):
         sys.stdout.write(format_event(ev, more))
         sys.stdout.flush()
+
+    try:
+        how, ev, more = wait_event(args.timeout, who=who, conv=conv or None, deliver=_deliver)
+    except OSError:
+        # BrokenPipeError or dead stdout: event was NOT marked delivered, so it stays "new".
+        sys.exit(1)
+    if how == "event":
         return
     if how == "held":
         return  # another watch is already waiting; nothing to hand over here
@@ -2700,6 +3006,7 @@ def cmd_watch(args):
 def events_to_alerts():
     """The secretary is switched from agy back to Claude Code: what its `watch` never read becomes
     alerts/ again, so the Claude Code watcher hands each one over exactly once."""
+    stop_stale_event_watches()
     owed = [ev for ev in all_events() if ev.get("status") in ("new", "delivered")]
     if not owed:
         hold_events(0)
@@ -2715,17 +3022,22 @@ def events_to_alerts():
     with events_locked():
         seq, acked = event_state()
         save_event_state(seq, max(acked, max(ev["id"] for ev in owed)))
+        _save_turn_events({})
     hold_events(0)
     return len(owed)
 
 
 def alerts_to_events():
     """The secretary is switched from Claude Code to agy: alerts the Claude Code watcher never
-    delivered become events. Each file is moved to delivered/ as it is recorded, so switching back
-    never announces it twice; an alert already shown once (`again.json`) is not repeated."""
+    delivered (including any in-flight batch moved to delivered/ whose turn never finished) become
+    events. Each file is moved to delivered/ as it is recorded, so switching back never announces
+    it twice; an alert already shown once (`again.json`) is not repeated."""
     alerts, done = HOME / "alerts", HOME / "alerts" / "delivered"
     if not alerts.is_dir():
         return 0
+    # Restore any in-flight alerts moved to delivered/ by Claude's watcher before unlinking the
+    # receipt, without marking them in again.json (agy has never seen them).
+    requeue_inflight_alerts(mark_again=False)
     again, made = alerts_again(alerts), 0
     for f in sorted(alerts.glob("*.txt")):
         with contextlib.suppress(OSError):
@@ -2737,7 +3049,7 @@ def alerts_to_events():
                 made += 1
             done.mkdir(parents=True, exist_ok=True)
             f.rename(done / f.name)  # moved, not copied: claude's watcher must not see it again
-    (alerts / "inflight.json").unlink(missing_ok=True)  # the failed claude turn's receipt, spent
+    (alerts / "inflight.json").unlink(missing_ok=True)  # fallback if receipt was malformed
     return made
 
 
@@ -2853,7 +3165,7 @@ def format_and_take_alert_batch(batch):
     return alert_payload(entries)
 
 
-def requeue_inflight_alerts(backoff=15):
+def requeue_inflight_alerts(backoff=15, mark_again=True):
     """Return in-flight alerts back to alerts/ after a failed secretary turn (mirrors StopFailure)."""
     alerts, done = HOME / "alerts", HOME / "alerts" / "delivered"
     inflight = alerts / "inflight.json"
@@ -2863,7 +3175,8 @@ def requeue_inflight_alerts(backoff=15):
         names = json.loads(inflight.read_text())
     except (OSError, ValueError):
         return False
-    save_alerts_again(alerts, alerts_again(alerts) | set(names))
+    if mark_again:
+        save_alerts_again(alerts, alerts_again(alerts) | set(names))
     for name in names:
         source = done / name
         if source.exists():
@@ -2919,6 +3232,9 @@ def run_agy_secretary(args, cfg):
         (HOME / "queue.md").write_text(queue_template())
     install_agy_secretary_hooks()
     secretary_prompt(agent="agy")
+    # Reclaim any orphaned `claudesec watch` left behind by a previous agy secretary before
+    # migrating alerts or requeuing delivered events, so it cannot steal events or block a new watch.
+    stop_stale_event_watches()
     # Coming from a Claude Code secretary: what its watcher never delivered becomes events, and
     # is moved out of alerts/ so the Claude watcher (if one is re-armed) can't hand it over twice.
     alerts_to_events()
@@ -3743,9 +4059,13 @@ def prepare_worker(name, cfg, initial, cwd, fresh_log=True, agent=None, memory=N
     for mark in ("reported", "finish", AFTER_REPORT):
         (d / mark).unlink(missing_ok=True)
     if agent.protocol == "agy":
+        # Stop any surviving `claudesec watch` from the previous process before clearing/requeuing.
+        stop_stale_event_watches(who=name)
         if fresh_log:  # a reused name starts with an empty queue: the old worker's are not its
             with contextlib.suppress(OSError, ValueError):
                 shutil.rmtree(events_root(name))
+            for stale in (EVENT_STATE, EVENT_TURN, EVENT_HOLD):
+                (d / stale).unlink(missing_ok=True)
         # What the previous process of this worker was handed but never got to read (it died
         # mid-turn or was killed) goes back unread, at once: nothing is lost across a restart.
         requeue_delivered_events(hold=0, who=name)
@@ -8609,22 +8929,26 @@ def agy_worker_watch_context(name, first_turn=True, conv=None):
     same two things the secretary's does: what reached no armed watch goes into this turn instead
     of waiting for one that would never fire, and a turn that starts with nothing waiting is told
     to arm the watch. Returns the reply for agy, or None when there is nothing to inject."""
-    if not watcher_armed(name):  # the watch exits with the message that woke this turn
-        leaked = take_events_for_turn(who=name, conv=conv)
-        if leaked:
-            text = format_events_for_turn(leaked, arm_hint=tr(
-                "处理完这一轮结束前用后台命令挂上 `claudesec watch`（不要等它），否则下一条消息没人送：",
-                "Arm `claudesec watch` in the background before this turn ends (don't wait on it), or the next "
-                "message reaches nobody:"))
-        elif first_turn:
-            text = tr("[claudesec] 现在没有 `claudesec watch` 在等（给完上一条它就退出了）。这一轮结束前用后台命令"
-                      "再挂一次 `claudesec watch`，否则秘书的下一条消息没人送；它阻塞到你有一条消息，打印出来就退出。",
-                      "[claudesec] No `claudesec watch` is waiting (the one that brought the last message exited with "
-                      "it). Arm another `claudesec watch` in the background before this turn ends, or the secretary's "
-                      "next message reaches nobody; it blocks until you have one, prints it and exits.")
-        else:
-            return
-        reply({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+    w = read_registry()[1].get(name) or {}
+    if w.get("session") and conv and conv != w["session"]:
+        return  # an agy subagent: never touch the worker's own event queue
+    leaked, armed = prepare_turn_events(who=name, conv=conv, first_in_turn=first_turn, take_new=True)
+    if armed:
+        return
+    if leaked:
+        text = format_events_for_turn(leaked, arm_hint=tr(
+            "处理完这一轮结束前用后台命令挂上 `claudesec watch`（不要等它），否则下一条消息没人送：",
+            "Arm `claudesec watch` in the background before this turn ends (don't wait on it), or the next "
+            "message reaches nobody:"))
+    elif first_turn:
+        text = tr("[claudesec] 现在没有 `claudesec watch` 在等（给完上一条它就退出了）。这一轮结束前用后台命令"
+                  "再挂一次 `claudesec watch`，否则秘书的下一条消息没人送；它阻塞到你有一条消息，打印出来就退出。",
+                  "[claudesec] No `claudesec watch` is waiting (the one that brought the last message exited with "
+                  "it). Arm another `claudesec watch` in the background before this turn ends, or the secretary's "
+                  "next message reaches nobody; it blocks until you have one, prints it and exits.")
+    else:
+        return
+    reply({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
 
 
 def hook_agent_stop(protocol):
@@ -8646,11 +8970,15 @@ def hook_agent_stop(protocol):
     if proto.protocol == "agy":
         # Only what this conversation's turn was handed is settled: an agy subagent runs this hook
         # too (it inherits CLAUDESEC_WORKER), and settling the worker's messages from it would lose
-        # them.
+        # them. USER_CANCELED (aborted, e.g. rescue C-c) must requeue rather than ack.
+        conv = conv_of(data)
+        is_subagent = bool(w.get("session") and conv and conv != w["session"])
         if status == "error":
-            requeue_delivered_events(who=name, conv=conv_of(data))
+            requeue_delivered_events(who=name, conv=conv)
+        elif status == "aborted":
+            requeue_delivered_events(hold=0, who=name, conv=conv)
         else:
-            ack_events(who=name, conv=conv_of(data))
+            ack_events(who=name, conv=conv, clear_hold=not is_subagent)
 
     def idle():
         (d / "busy").unlink(missing_ok=True)
@@ -8922,9 +9250,9 @@ def hook_agy_secretary_prompt():
                     context.insert(0, daily)
             except OSError as e:
                 context.append(f"[claudesec watchdog] Could not record user activity: {e}")
-        if not watcher_armed():  # the watch exits with the event that woke this turn
+        leaked, armed = prepare_turn_events(who=None, conv=conv_of(data), first_in_turn=True, take_new=True)
+        if not armed:  # the watch exits with the event that woke this turn
             # nothing was armed to bring these: into this turn instead
-            leaked = take_events_for_turn(conv=conv_of(data))
             if leaked:
                 context.append(format_events_for_turn(leaked))
             else:
@@ -8937,6 +9265,9 @@ def hook_agy_secretary_prompt():
             overdue = overdue_ask_note()
             if overdue:
                 context.append(overdue)
+    else:
+        # Subsequent invocation in the same turn: claim any mid-turn watch output that woke it.
+        prepare_turn_events(who=None, conv=conv_of(data), first_in_turn=False, take_new=False)
     if context:
         reply({"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(context)}}]})
     else:
@@ -8985,6 +9316,8 @@ def hook_agy_secretary_stop():
     reason = str(data.get("terminationReason") or "")
     if reason == "ERROR":
         requeue_delivered_events(conv=conv_of(data))
+    elif reason == "USER_CANCELED":
+        requeue_delivered_events(hold=0, conv=conv_of(data))
     else:
         ack_events(conv=conv_of(data))
     update_agy_secretary_state(status="idle", updated_at=time.time())
@@ -9810,6 +10143,11 @@ WATCH_LOST = ("[claudesec] 告警监听断了（上一轮没有正常结束）�
               "什么都不用做、不用回复，直接结束这一轮；积压的告警随后就到。")
 WATCH_LOST_EN = ("[claudesec] The alert watcher was lost (the last turn didn't end normally); claudesec typed this to "
                  "re-arm it, the user didn't: do nothing and don't reply, just end this turn; the waiting alerts follow.")
+AGY_WATCH_LOST = ("[claudesec] 你有未读事件但没有 `claudesec watch` 在等，这一条是 claudesec 打进来起一轮的，"
+                  "不是用户说的话：按本轮注入的事件处理，处理完结束前记得用后台命令挂上 `claudesec watch`。")
+AGY_WATCH_LOST_EN = ("[claudesec] You have unread events with no `claudesec watch` waiting; claudesec typed this to "
+                     "start a turn, the user didn't: handle the events injected into this turn and arm `claudesec "
+                     "watch` in the background before ending it.")
 # What a turn writes to its transcript as it goes; queue-operation lines are messages queued for
 # later, written while the turn is stuck too.
 TURN_ENTRIES = ("user", "assistant", "system", "attachment", "api-request")
@@ -9832,10 +10170,19 @@ def secretary_session():
 
 def transcript_tail(sid, size=1 << 20):
     """(last time the turn wrote something, a message still queued) from the transcript's end,
-    and its subagents' files (a foreground subagent works there). (None, False) if not found."""
+    and its subagents' files (a foreground subagent works there). Falls back to an agy conversation
+    SQLite DB (and its -wal) when no Claude transcript exists. (None, False) if not found."""
     path = transcript(sid)
     if path is None:
-        return None, False
+        db = agy_conversation_db(sid)
+        if db is None:
+            return None, False
+        last = None
+        for p in (db, db.with_name(db.name + "-wal")):
+            with contextlib.suppress(OSError):
+                t = p.stat().st_mtime
+                last = t if last is None else max(last, t)
+        return last, False
     last, queued = None, False
     with contextlib.suppress(OSError):
         with open(path, "rb") as f:
@@ -9862,6 +10209,12 @@ def session_pane(s):
     return (s.get("tmux") or "").rpartition(".")[2] or secretary_pane(config()["tmux_session"])
 
 
+def empty_prompt_box(pane):
+    """True when `pane` shows an empty ❯ input box (no unsent user draft)."""
+    box = [line for line in pane_text(pane, suggestion="drop").splitlines() if line.startswith("❯")]
+    return bool(box) and box[-1].strip() == "❯"
+
+
 def agy_worker_events_waiting(name, w, now_t):
     """An agy worker has messages nobody will hand over: unread for WATCH_LOST_SECS with no
     `claudesec watch` waiting. Its rules arm one every turn, and its PreInvocation hook hands over
@@ -9874,31 +10227,44 @@ def agy_worker_events_waiting(name, w, now_t):
 
 
 def rescue_agy_worker(name, w, dry_run=False):
-    """Hand an agy worker what nobody is waiting to give it, by cutting its turn off: the turn
-    that ends (C-c, or already idle) runs its Stop hook, and its next prompt takes the events in
-    through its PreInvocation hook (agy_worker_watch_context). Returns what it did."""
+    """Hand an agy worker what nobody is waiting to give it: cut off a busy turn, or start a new
+    turn when idle with an empty ❯ input box. Returns "escape" / "nudged", or None if skipped or
+    sending failed (so the caller does not record a 10-minute cooldown on a failed paste)."""
     if dry_run:
         return "escape"
     busy = (worker_dir(name) / "busy").exists() or worker_busy(name, w)
     if busy:
-        agent_of(w).interrupt(name, w)  # a subagent's or a tool's turn ends with it
-    else:
-        # Idle already: a no-op line starts its next turn, and its prompt hook supplies the messages
-        # before the model runs. Pasted, not queued: a queued line would wait for the very watch
-        # that is missing.
-        with contextlib.suppress(Exception):
-            send_text(name, w, tr("[claudesec] 你有消息没人送来，这一轮会交给你；不用回复这句话。",
-                                  "[claudesec] You have messages nothing was waiting to hand over; this turn brings "
-                                  "them. No reply to this line is needed."), by="claudesec", force_paste=True)
+        try:
+            agent_of(w).interrupt(name, w)  # a subagent's or a tool's turn ends with it
+        except Exception as e:
+            lifecycle_note(f"{now()} {name}: watch-rescue interrupt failed: {type(e).__name__}: {e}")
+            return None
+        append_log(name, "watch-rescue", tr("有消息没挂监听，已催它起一轮", "messages with no watch: started a turn"))
+        return "escape"
+    if not empty_prompt_box(w["window"]):
+        return None  # the user has a draft (or prompt isn't ready): don't paste over it
+    # Idle already: a no-op line starts its next turn, and its prompt hook supplies the messages
+    # before the model runs. Pasted, not queued: a queued line would wait for the very watch
+    # that is missing.
+    try:
+        how = send_text(name, w, tr("[claudesec] 你有消息没人送来，这一轮会交给你；不用回复这句话。",
+                                    "[claudesec] You have messages nothing was waiting to hand over; this turn brings "
+                                    "them. No reply to this line is needed."), by="claudesec", force_paste=True)
+    except Exception as e:
+        lifecycle_note(f"{now()} {name}: watch-rescue paste failed: {type(e).__name__}: {e}")
+        return None
+    if how != "pasted":
+        return None
     append_log(name, "watch-rescue", tr("有消息没挂监听，已催它起一轮", "messages with no watch: started a turn"))
-    return "escape" if busy else "nudged"
+    return "nudged"
 
 
 def check_watch(now_t=None):
     """Runs with the reminders. Returns what it did, for the log: None, "escaped", "typed".
-    An agy secretary is never typed into: its events go through `claudesec watch`, and a re-arm
-    it forgot is asked for in its next turn (hook_agy_secretary_prompt). A turn that hangs with
-    events waiting is still cut off — that is a rescue, not a message pushed into its window."""
+    Both Claude and agy secretaries are rescued the same way: a turn that hangs busy with waiting
+    alerts/events gets cut off, and an idle secretary at an empty ❯ prompt with waiting alerts/events
+    and no live watcher gets a line typed to start a turn (re-arming the watch and injecting any
+    owed events). Never types when busy or when the transcript is still moving."""
     now_t = time.time() if now_t is None else now_t
     s = secretary_session()
     if not s or not s.get("statusUpdatedAt"):
@@ -9932,16 +10298,27 @@ def check_watch(now_t=None):
                            "never came back), so claudesec pressed Esc to cut it off. What it was doing may be unfinished: "
                            "look above and carry on. The alerts and messages piled up while it was stuck."))
         what = "escaped"
-    elif not agy and s.get("status") in AT_PROMPT and waiting and since >= WATCH_LOST_SECS \
+    elif s.get("status") in AT_PROMPT and waiting and since >= WATCH_LOST_SECS \
             and not watcher_armed():
         if now_t - done.get("typed", 0) < RESCUE_RETRY_SECS:
             return None
-        box = [line for line in pane_text(pane, suggestion="drop").splitlines() if line.startswith("❯")]
-        if not box or box[-1].strip() != "❯":
+        if not empty_prompt_box(pane):
             return None  # the user has a draft there: their message's turn end arms one
-        tmux("send-keys", "-t", pane, "-l", tr(WATCH_LOST, WATCH_LOST_EN), check=False)
-        time.sleep(0.5)  # Enter apart from the text, as when typed by hand
-        tmux("send-keys", "-t", pane, "Enter", check=False)
+        if agy:
+            last, _ = transcript_tail(s.get("sessionId"))
+            if last and now_t - last < WATCH_LOST_SECS:
+                return None  # transcript still moving: do not type into an active turn
+            try:
+                tmux("send-keys", "-t", pane, "-l", tr(AGY_WATCH_LOST, AGY_WATCH_LOST_EN))
+                time.sleep(0.5)  # Enter apart from the text, as when typed by hand
+                tmux("send-keys", "-t", pane, "Enter")
+            except Exception as e:
+                lifecycle_note(f"{now()} agy secretary watch-rescue failed: {type(e).__name__}: {e}")
+                return None
+        else:
+            tmux("send-keys", "-t", pane, "-l", tr(WATCH_LOST, WATCH_LOST_EN), check=False)
+            time.sleep(0.5)  # Enter apart from the text, as when typed by hand
+            tmux("send-keys", "-t", pane, "Enter", check=False)
         done["typed"] = now_t
         what = "typed"
     else:
@@ -9954,16 +10331,18 @@ def check_agy_worker_watches(now_t=None):
     """The reminder checker's look at the agy workers: a message waiting with no watch to hand it
     over gets a turn that takes it in. Returns what it did, for the log."""
     now_t = time.time() if now_t is None else now_t
-    done = None
     for name, w in read_registry()[1].items():
         if w.get("status") == "SHELVED" or not agy_worker_events_waiting(name, w, now_t):
             continue
         mark = HOME / "workers" / name / "watch-rescue"
+        done = None
         with contextlib.suppress(OSError, ValueError):
             done = json.loads(mark.read_text())
         if done and now_t - float(done.get("at") or 0) < RESCUE_RETRY_SECS:
             continue
         did = rescue_agy_worker(name, w)
+        if not did:
+            continue
         with contextlib.suppress(OSError):
             mark.parent.mkdir(parents=True, exist_ok=True)
             mark.write_text(json.dumps({"at": now_t, "what": did}))

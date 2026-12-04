@@ -11,6 +11,7 @@ import datetime as dt
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -25,6 +26,12 @@ class EventsBase(unittest.TestCase):
     LANG = "en"
 
     def setUp(self):
+        self.saved_env = {k: os.environ.get(k) for k in (
+            "CLAUDESEC_WORKER", "CLAUDESEC_SECRETARY", "CLAUDESEC_SECRETARY_AGENT",
+            "ANTIGRAVITY_CONVERSATION_ID", "CURSOR_CONVERSATION_ID",
+        )}
+        for k in self.saved_env:
+            os.environ.pop(k, None)
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.cs = load(self.home)
@@ -38,6 +45,11 @@ class EventsBase(unittest.TestCase):
 
     def tearDown(self):
         self.cs.lang.cache_clear()
+        for k, v in self.saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self.tmp.cleanup()
 
     def records(self):
@@ -178,6 +190,181 @@ class EventQueue(EventsBase):
         self.cs.prune_events()
         self.assertEqual([e["text"] for e in self.records()], ["owed alarm"])
 
+    def test_watch_does_not_mark_delivered_when_flush_fails(self):
+        self.cs.raise_alert("must not be lost on broken pipe")
+
+        class BrokenStdout:
+            def write(self, s):
+                return len(s)
+
+            def flush(self):
+                raise BrokenPipeError("pipe closed")
+
+        with contextlib.redirect_stdout(BrokenStdout()):
+            with self.assertRaises(SystemExit) as cm:
+                self.cs.cmd_watch(SimpleNamespace(timeout=1, once=True))
+        self.assertEqual(cm.exception.code, 1)
+        # Event remained "new" because flush never succeeded
+        self.assertEqual([e["status"] for e in self.records()], ["new"])
+        # A subsequent normal Stop cannot ack it
+        self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["new"])
+        # Next healthy watch delivers it
+        self.assertIn("must not be lost on broken pipe", self.watch_once())
+
+    def test_stop_without_conv_does_not_ack_event_with_conv(self):
+        self.cs.raise_alert("belongs to conv-own")
+        ev, _ = self.cs.pending_events()
+        self.cs.take_event(ev, conv="conv-own")
+        # Stop missing conversationId must NOT ack an event bound to conv-own
+        self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["delivered"])
+        # Matching conversationId settles it
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "conv-own", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+
+    def test_user_canceled_stop_requeues_instead_of_acking(self):
+        self.cs.raise_alert("interrupted by ctrl-c")
+        self.watch_once()
+        self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "USER_CANCELED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["new"])
+        self.assertEqual(self.cs.event_hold_until(), 0.0)
+        self.assertIn("interrupted by ctrl-c", self.watch_once())
+
+    def test_stop_only_acks_events_claimed_or_injected_in_this_turn(self):
+        # Turn 1 starts with an empty queue
+        self.run_hook(self.cs.hook_agy_secretary_prompt,
+                      {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 1, "lastUserInput": "hi"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        # Before Turn 1 stops, a watch flushes a brand-new event (not seen by Turn 1)
+        self.cs.raise_alert("arrived right before turn 1 stopped")
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "c1"
+        try:
+            self.assertIn("arrived right before turn 1 stopped", self.watch_once())
+        finally:
+            os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        # Turn 1 stops normally: must NOT ack the unseen event
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["delivered"])
+        # Turn 2 starts (woken by that watch output): claims it without re-injecting a duplicate
+        out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 2, "lastUserInput": "wake"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("arrived right before turn 1 stopped", msg)
+        # Turn 2 stops normally: now it IS acked
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+
+    def test_unflushed_or_dead_delivered_event_is_requeued_and_injected(self):
+        self.cs.raise_alert("left delivered by dead process")
+        ev, _ = self.cs.pending_events()
+        # Simulate an unflushed delivered event from a dead PID
+        ev.update(status="delivered", conv="c1", flushed=False, delivered_pid=999999999)
+        self.cs.write_event(ev)
+        # Normal Stop must not ack an unflushed event
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["delivered"])
+        # Next turn's PreInvocation (no live watch) requeues and injects it
+        out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "hi"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("left delivered by dead process", msg)
+        # And now that this turn saw it, Stop acks it
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+
+    def test_record_event_syncs_seq_from_disk_and_never_overwrites(self):
+        # Simulate a crash window where 000001.json is on disk while events-state.json still says seq=0
+        self.cs.save_event_state(0, 0)
+        self.cs.write_event({"id": 1, "at": self.cs.now(), "kind": "notice", "status": "new",
+                             "fp": self.cs.event_fingerprint("first surviving event"),
+                             "text": "first surviving event"})
+        eid = self.cs.record_event("second distinct event")
+        self.assertEqual(eid, "000002")
+        recs = self.records()
+        self.assertEqual([r["id"] for r in recs], [1, 2])
+        self.assertEqual([r["text"] for r in recs], ["first surviving event", "second distinct event"])
+        self.assertEqual(self.cs.event_state()[0], 2)
+
+    def test_record_event_commits_seq_before_writing_event_file(self):
+        order = []
+        real_save = self.cs.save_event_state
+        real_write = self.cs.write_event
+
+        def spy_save(*a, **kw):
+            order.append("save_state")
+            return real_save(*a, **kw)
+
+        def spy_write(*a, **kw):
+            order.append("write_event")
+            return real_write(*a, **kw)
+
+        self.cs.save_event_state = spy_save
+        self.cs.write_event = spy_write
+        self.cs.record_event("ordered commit")
+        self.assertEqual(order, ["save_state", "write_event"])
+
+    def test_record_event_skips_preexisting_file_with_different_fingerprint(self):
+        # Even if _event_disk_max_id were bypassed and target id already exists with a different fp,
+        # record_event must advance to the next id and never overwrite it.
+        self.cs.save_event_state(0, 0)
+        self.cs.write_event({"id": 1, "at": self.cs.now(), "kind": "notice", "status": "acked",
+                             "fp": "other-fp", "text": "existing file"})
+        orig_max = self.cs._event_disk_max_id
+        self.cs._event_disk_max_id = lambda who=None, existing=None: 0
+        try:
+            eid = self.cs.record_event("new text")
+        finally:
+            self.cs._event_disk_max_id = orig_max
+        self.assertEqual(eid, "000002")
+        self.assertEqual([r["text"] for r in self.records()], ["existing file", "new text"])
+
+    def test_stop_stale_event_watches_kills_orphan_and_keeps_current_agy_child(self):
+        env = {**os.environ, "CLAUDESEC_HOME": str(self.home)}
+        env.pop("CLAUDESEC_WORKER", None)
+        proc = subprocess.Popen(
+            [sys.executable, str(self.cs.SELF), "watch", "--timeout", "60"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.time() + 5
+            while time.time() < deadline and not self.cs.watcher_armed():
+                time.sleep(0.05)
+            self.assertTrue(self.cs.watcher_armed(), "watch process did not acquire lock")
+            # Keeping descendants of our own PID (the watch's parent) must NOT kill it
+            self.assertEqual(self.cs.stop_stale_event_watches(keep_root_pid=os.getpid()), [])
+            self.assertIsNone(proc.poll())
+            # Restart (no current agy parent) MUST kill it and release the lock
+            stopped = self.cs.stop_stale_event_watches(keep_root_pid=None)
+            self.assertIn(proc.pid, stopped)
+            proc.wait(timeout=5)
+            self.assertFalse(self.cs.watcher_armed())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
 
 class ModeSwitch(EventsBase):
     def test_switching_to_agy_turns_waiting_alerts_into_events(self):
@@ -190,6 +377,25 @@ class ModeSwitch(EventsBase):
         self.assertEqual(self.cs.alerts_to_events(), 1)
         self.assertEqual([e["text"] for e in self.records()], ["claude never delivered this"])
         self.assertFalse((self.alerts / "1.txt").exists())  # moved, so a switch back can't double it
+
+    def test_switching_to_agy_recovers_claude_inflight_alerts_in_delivered(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "claude"}))
+        self.cs.lang.cache_clear()
+        self.alerts.mkdir()
+        (self.alerts / "1.txt").write_text("inflight alert one\n")
+        (self.alerts / "2.txt").write_text("inflight alert two\n")
+        # Claude watcher took them into delivered/ and recorded inflight.json, then turn never finished
+        self.cs.format_and_take_alert_batch(sorted(self.alerts.glob("*.txt")))
+        self.assertEqual(list(self.alerts.glob("*.txt")), [])
+        self.assertTrue((self.alerts / "inflight.json").exists())
+        self.assertTrue((self.alerts / "delivered" / "1.txt").exists())
+        # Switch to agy: alerts_to_events must restore inflight alerts before unlinking the receipt
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "agy"}))
+        self.cs.lang.cache_clear()
+        self.assertEqual(self.cs.alerts_to_events(), 2)
+        self.assertEqual([e["text"] for e in self.records()], ["inflight alert one", "inflight alert two"])
+        self.assertFalse((self.alerts / "inflight.json").exists())
+        self.assertEqual(list(self.alerts.glob("*.txt")), [])
 
     def test_switching_back_to_claude_puts_unread_events_in_alerts(self):
         self.cs.raise_alert("the agy secretary never read this")
@@ -348,6 +554,11 @@ class AgyWorkerMessages(EventsBase):
                       {"conversationId": "conv-subagent", "terminationReason": "NO_TOOL_CALL",
                        "continuationActive": False}, {"CLAUDESEC_WORKER": "w"})
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["delivered"])
+        # Even a subagent Stop missing conversationId must NOT ack an event bound to conv-own
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"terminationReason": "NO_TOOL_CALL", "continuationActive": False},
+                      {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["delivered"])
         # The worker's own turn then settles it.
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"conversationId": "conv-own", "terminationReason": "NO_TOOL_CALL",
@@ -370,16 +581,50 @@ class AgyWorkerMessages(EventsBase):
         self.assertEqual(self.cs.all_events(who="w")[0].get("conv"), "conv-own")
 
     def test_a_subagents_prompt_takes_no_message_into_its_own_turn(self):
-        # A subagent's own conversation gets nothing out of the worker's queue: what it took would be
-        # settled by the subagent's turn, and the worker would never see it.
+        # A subagent's own conversation gets nothing out of the worker's queue even when no watch is
+        # armed: what it took would be settled by the subagent's turn, and the worker would never see it.
         self.worker(status="PROGRESS", session="conv-own")
-        self.armed()  # a watch is waiting: nothing is taken into any turn
         self.cs.record_event("for the worker", kind=self.cs.MESSAGE_KIND, who="w")
         out = self.run_hook(lambda: self.cs.hook_agent_prompt("agy"),
                             {"conversationId": "conv-subagent", "invocationNum": 1},
                             {"CLAUDESEC_WORKER": "w"})
         self.assertEqual(out, "")
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+
+    def test_a_canceled_worker_turn_requeues_instead_of_acking(self):
+        self.worker(status="PROGRESS", session="conv-1")
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        self.cs.take_event(self.cs.pending_events(who="w")[0], who="w", conv="conv-1")
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"conversationId": "conv-1", "terminationReason": "USER_CANCELED",
+                       "continuationActive": False}, {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+        self.assertEqual(self.cs.event_hold_until(who="w"), 0.0)
+
+    def test_prepare_worker_stops_stale_worker_watch_before_requeue(self):
+        self.worker(status="PROGRESS", session="conv-1")
+        env = {**os.environ, "CLAUDESEC_HOME": str(self.home), "CLAUDESEC_WORKER": "w"}
+        proc = subprocess.Popen(
+            [sys.executable, str(self.cs.SELF), "watch", "--timeout", "60"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.time() + 5
+            while time.time() < deadline and not self.cs.watcher_armed("w"):
+                time.sleep(0.05)
+            self.assertTrue(self.cs.watcher_armed("w"))
+            self.cs.prepare_worker("w", self.cs.config(), "task", str(self.home), fresh_log=False,
+                                   agent=self.cs.AGENTS["agy"])
+            proc.wait(timeout=5)
+            self.assertFalse(self.cs.watcher_armed("w"))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
     def test_an_agy_workers_stop_acks_what_its_watch_handed_it(self):
         self.worker(status="PROGRESS", session="conv-1")
@@ -505,6 +750,8 @@ class RescuedWorker(EventsBase):
         (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
             "w": {"status": "PROGRESS", "agent": "agy", "window": self.arm_window(), "dir": str(self.home),
                   "task": "t"}}}))
+        self.screen = "● done\n────\n❯ \n────"
+        self.cs.pane_text = lambda target, suggestion="mark": self.screen
 
     def arm_window(self):
         """A worker whose window counts as alive, without a tmux server."""
@@ -557,6 +804,30 @@ class RescuedWorker(EventsBase):
         self.cs.record_event("for a cursor worker", who="w")
         self.assertIsNone(self.cs.check_agy_worker_watches(time.time() + 10_000))
 
+    def test_failed_rescue_paste_does_not_record_cooldown_or_return_nudged(self):
+        def boom(*a, **kw):
+            raise RuntimeError("tmux transient failure")
+        self.cs.send_text = boom
+        self.cs.record_event("needs retry soon", kind=self.cs.MESSAGE_KIND, who="w")
+        self.age_worker_event(1)
+        now = time.time()
+        self.assertIsNone(self.cs.check_agy_worker_watches(now))
+        self.assertFalse((self.home / "workers" / "w" / "watch-rescue").exists())
+        # Immediately retriable once tmux recovers (not blocked for 10 minutes)
+        self.cs.send_text = lambda n, w, text, by=None, force_paste=False: "pasted"
+        self.assertEqual(self.cs.check_agy_worker_watches(now + 1), "nudged")
+        self.assertTrue((self.home / "workers" / "w" / "watch-rescue").exists())
+
+    def test_idle_worker_rescue_skips_when_user_has_a_draft(self):
+        self.screen = "────\n❯ user is typing a draft\n────"
+        pasted = []
+        self.cs.send_text = lambda *a, **kw: pasted.append(a) or "pasted"
+        self.cs.record_event("waiting behind draft", kind=self.cs.MESSAGE_KIND, who="w")
+        self.age_worker_event(1)
+        self.assertIsNone(self.cs.check_agy_worker_watches(time.time()))
+        self.assertEqual(pasted, [])
+        self.assertFalse((self.home / "workers" / "w" / "watch-rescue").exists())
+
 
 class Supervision(EventsBase):
     def test_a_turn_that_hangs_with_events_waiting_is_cut_off(self):
@@ -576,16 +847,99 @@ class Supervision(EventsBase):
         self.assertEqual(what, "escaped")
         self.assertIn(("send-keys", "-t", "%0", "C-c"), [(k[0], *k[1:4]) for k in keys])
 
-    def test_check_watch_never_types_into_an_agy_pane(self):
+    def age_secretary_event(self, ev_id, minutes=5):
+        old = (dt.datetime.now().astimezone() - dt.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+        path = self.home / self.cs.EVENTS / f"{ev_id:06d}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "at": old}))
+
+    def test_idle_agy_secretary_with_empty_prompt_and_no_watch_starts_a_turn(self):
         self.cs.raise_alert("an event the secretary forgot to read")
+        self.age_secretary_event(1, minutes=5)
+        now = time.time()
         self.cs.secretary_session = lambda: {"agent": "agy", "status": "idle", "sessionId": "s",
-                                             "statusUpdatedAt": (time.time() - 3600) * 1000}
+                                             "statusUpdatedAt": (now - 3600) * 1000}
+        self.cs.transcript_tail = lambda sid: (None, False)
+        self.cs.session_pane = lambda s: "%0"
+        self.cs.pane_text = lambda target, suggestion="mark": "● done\n────\n❯ \n────"
+        self.cs.watcher_armed = lambda: False
+        keys = []
+        self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+        self.assertEqual(self.cs.check_watch(now), "typed")
+        typed = [k for k in keys if k[:1] == ("send-keys",) and "-l" in k]
+        self.assertEqual(len(typed), 1)
+        self.assertTrue(typed[0][-1].startswith("[claudesec]"))
+        self.assertEqual(keys[-1], ("send-keys", "-t", "%0", "Enter"))
+
+    def test_idle_agy_secretary_does_not_type_over_draft_or_with_live_watch(self):
+        self.cs.raise_alert("owed event")
+        self.age_secretary_event(1, minutes=5)
+        now = time.time()
+        self.cs.secretary_session = lambda: {"agent": "agy", "status": "idle", "sessionId": "s",
+                                             "statusUpdatedAt": (now - 3600) * 1000}
+        self.cs.transcript_tail = lambda sid: (None, False)
         self.cs.session_pane = lambda s: "%0"
         keys = []
         self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+        # User draft in input box: do not type
+        self.cs.pane_text = lambda target, suggestion="mark": "────\n❯ 正在打字\n────"
         self.cs.watcher_armed = lambda: False
-        self.assertIsNone(self.cs.check_watch(time.time()))
+        self.assertIsNone(self.cs.check_watch(now))
+        # Armed watch: do not type even on empty box
+        self.cs.pane_text = lambda target, suggestion="mark": "────\n❯ \n────"
+        self.cs.watcher_armed = lambda: True
+        self.assertIsNone(self.cs.check_watch(now))
         self.assertEqual(keys, [])
+
+    def test_busy_agy_secretary_with_active_transcript_is_not_typed_into(self):
+        self.cs.raise_alert("owed while busy")
+        self.age_secretary_event(1, minutes=5)
+        now = time.time()
+        self.cs.secretary_session = lambda: {"agent": "agy", "status": "busy", "sessionId": "s",
+                                             "statusUpdatedAt": (now - 3600) * 1000}
+        self.cs.transcript_tail = lambda sid: (now - 10, False)  # transcript still moving
+        self.cs.session_pane = lambda s: "%0"
+        self.cs.pane_text = lambda target, suggestion="mark": "────\n❯ \n────"
+        self.cs.watcher_armed = lambda: False
+        keys = []
+        self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+        self.assertIsNone(self.cs.check_watch(now))
+        self.assertEqual(keys, [])
+        # Also if state says idle but agy transcript just moved, do not type
+        self.cs.secretary_session = lambda: {"agent": "agy", "status": "idle", "sessionId": "s",
+                                             "statusUpdatedAt": (now - 3600) * 1000}
+        self.assertIsNone(self.cs.check_watch(now))
+        self.assertEqual(keys, [])
+
+    def test_agy_secretary_rescue_failure_does_not_record_cooldown(self):
+        self.cs.raise_alert("owed event")
+        self.age_secretary_event(1, minutes=5)
+        now = time.time()
+        self.cs.secretary_session = lambda: {"agent": "agy", "status": "idle", "sessionId": "s",
+                                             "statusUpdatedAt": (now - 3600) * 1000}
+        self.cs.transcript_tail = lambda sid: (None, False)
+        self.cs.session_pane = lambda s: "%0"
+        self.cs.pane_text = lambda target, suggestion="mark": "────\n❯ \n────"
+        self.cs.watcher_armed = lambda: False
+
+        def fail_tmux(*a, **k):
+            raise RuntimeError("tmux error")
+
+        self.cs.tmux = fail_tmux
+        self.assertIsNone(self.cs.check_watch(now))
+        self.assertFalse((self.home / self.cs.WATCH_RESCUE).exists())
+
+    def test_transcript_tail_reads_agy_db_and_wal_mtime(self):
+        conv_dir = self.cs.agy_dir() / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        db = conv_dir / "agy-s1.db"
+        wal = conv_dir / "agy-s1.db-wal"
+        db.write_bytes(b"")
+        wal.write_bytes(b"")
+        os.utime(db, (1000.0, 1000.0))
+        os.utime(wal, (2000.0, 2000.0))
+        last, queued = self.cs.transcript_tail("agy-s1")
+        self.assertEqual(last, 2000.0)
+        self.assertFalse(queued)
 
     def test_a_restart_requeues_what_the_old_process_was_handed(self):
         self.cs.raise_alert("handed over just as it died")

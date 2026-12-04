@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Custom Antigravity CLI (`agy`) statusLine renderer for claudesec.
+"""Custom Antigravity CLI (`agy`) statusLine renderer for claudesec (secretary and workers).
 
-Reads agy's statusLine JSON payload from stdin and prints a compact ANSI-styled status line:
-  auto · Gemini 4 Neon (High) │ ctx 14% │ ⛁ 74% │ ↑159k ↓8.0k ⛁461k │ $0.75 │ 5h 37% ⟳25m · 7d 63% ⟳6d14h
+Reads agy's statusLine JSON payload from stdin and prints a compact two-line ANSI-styled status bar:
+  Line 1: auto · Gemini 4 Neon (High) │ ctx 18% │ ⛁ 89%
+  Line 2: 5h ▰▰▰▰▰▰▱▱ 73% ⟳4h07m │ 7d ▰▰▰▰▱▱▱▱ 54% ⟳6d13h │ ↑882k ↓42.7k ⛁7.27M │ $4.72
 
 - Cumulative session tokens & cache hit rate come from agy's per-conversation SQLite DB
   (WAL-aware and cached by (mtime, size) so redraws take only a few milliseconds), falling back
   to `context_window.current_usage` before the DB is populated.
-- Background task count subtracts 1 when `claudesec watch` holds `$CLAUDESEC_HOME/events-watch.lock`,
-  hiding the routine event-watch task while still surfacing any other real background tasks.
+- Quota buckets come from agy's stdin `quota` payload, falling back to `$CLAUDESEC_HOME/agy-quota.json`.
+- Background task count subtracts 1 when `claudesec watch` holds the session's `events-watch.lock`
+  (`$CLAUDESEC_HOME/workers/$CLAUDESEC_WORKER/events-watch.lock` for workers, or
+  `$CLAUDESEC_HOME/events-watch.lock` for the secretary), hiding the routine watch task while still
+  surfacing any other real background tasks.
 """
 import contextlib
 import datetime as dt
@@ -308,6 +312,52 @@ def _c(text, code, use_color):
     return f"\033[{code}m{text}\033[0m" if (use_color and code) else text
 
 
+def _read_quota_fallback():
+    """Read cached buckets from $CLAUDESEC_HOME/agy-quota.json when agy omits `quota` on stdin."""
+    home = os.environ.get("CLAUDESEC_HOME")
+    if not home:
+        return None
+    path = Path(home) / "agy-quota.json"
+    with contextlib.suppress(OSError, ValueError):
+        rec = json.loads(path.read_text())
+        buckets = rec.get("buckets")
+        if not isinstance(buckets, list) or not buckets:
+            return None
+        out = {}
+        for b in buckets:
+            if not isinstance(b, dict):
+                continue
+            bid = b.get("id") or b.get("window") or ""
+            rem = b.get("remaining")
+            if not bid or rem is None:
+                continue
+            out[bid] = {
+                "remaining_fraction": rem,
+                "reset_time": b.get("reset_time") or "",
+            }
+        return out or None
+    return None
+
+
+def _fmt_quota_item(lbl, rem_pct, dur, cells, use_color):
+    qc = "32" if rem_pct >= 40 else ("33" if rem_pct >= 15 else "31")
+    ps = _fmt_pct(rem_pct)
+    p_parts = [f"{lbl} "]
+    a_parts = [_c(f"{lbl} ", "2", use_color)]
+    if cells > 0:
+        filled = min(cells, max(0, int(rem_pct / 100.0 * cells + 0.5)))
+        bar = "▰" * filled
+        rest = "▱" * (cells - filled)
+        p_parts.append(bar + rest + " ")
+        a_parts.append(_c(bar, qc, use_color) + _c(rest, "2", use_color) + " ")
+    p_parts.append(ps)
+    a_parts.append(_c(ps, qc, use_color))
+    if dur:
+        p_parts.append(f" ⟳{dur}")
+        a_parts.append(_c(f" ⟳{dur}", "2", use_color))
+    return "".join(p_parts), "".join(a_parts)
+
+
 def _pick_quota_buckets(quota, model_id):
     if not isinstance(quota, dict) or not quota:
         return []
@@ -425,41 +475,81 @@ def render(data, use_color=True):
         cs = f"${float(cost_usd):.2f}"
         segs["cost"] = (cs, _c(cs, "1", use_color))
 
-    # 6: quota buckets
-    q_items = _pick_quota_buckets(data.get("quota"), model.get("id") or model_name)
-    if q_items:
-        qp, qa = [], []
-        for lbl, rem_pct, dur in q_items:
-            qc = "32" if rem_pct >= 40 else ("33" if rem_pct >= 15 else "31")
-            ps = _fmt_pct(rem_pct)
-            p_str = f"{lbl} {ps}" + (f" ⟳{dur}" if dur else "")
-            a_str = _c(f"{lbl} ", "2", use_color) + _c(ps, qc, use_color) + (_c(f" ⟳{dur}", "2", use_color) if dur else "")
-            qp.append(p_str)
-            qa.append(a_str)
-        segs["quota"] = (" · ".join(qp), _c(" · ", "2", use_color).join(qa))
+    # 6: quota buckets (stdin `quota` first, fallback to $CLAUDESEC_HOME/agy-quota.json)
+    model_key = model.get("id") or model_name
+    q_items = _pick_quota_buckets(data.get("quota"), model_key)
+    if not q_items:
+        q_items = _pick_quota_buckets(_read_quota_fallback(), model_key)
 
     width = int(data.get("terminal_width") or 0)
     budget = max(0, width - 2) if width > 0 else 0
     sep_p, sep_a = " │ ", _c(" │ ", "2", use_color)
 
-    # Progressive fallback order: keep cache + tokens + cost as highest priority on narrow terminals.
-    layouts = (
-        ("head", "ctx", "cache", "tokens", "cost", "quota"),
-        ("head", "ctx", "cache", "tokens", "cost"),
-        ("ctx", "cache", "tokens", "cost", "quota"),
-        ("ctx", "cache", "tokens", "cost"),
-        ("cache", "tokens", "cost"),
-        ("cache", "cost"),
-    )
-    for layout in layouts:
-        chosen = [segs[k] for k in layout if k in segs]
+    def _join(keys, cells=0):
+        chosen = []
+        for k in keys:
+            if k == "q0" and len(q_items) >= 1:
+                chosen.append(_fmt_quota_item(*q_items[0], cells, use_color))
+            elif k == "q1" and len(q_items) >= 2:
+                chosen.append(_fmt_quota_item(*q_items[1], cells, use_color))
+            elif k in segs:
+                chosen.append(segs[k])
         if not chosen:
+            return "", ""
+        return sep_p.join(p for p, _ in chosen), sep_a.join(a for _, a in chosen)
+
+    # Two-line layout (consistent across secretary and workers):
+    #   Line 1: mode/model/tasks + ctx + cache hit rate
+    #   Line 2: 5h/7d quota bars + cumulative tokens + cost
+    lines = []
+
+    line1_layouts = (
+        ("head", "ctx", "cache"),
+        ("ctx", "cache"),
+        ("head", "cache"),
+        ("head", "ctx"),
+        ("head",),
+        ("cache",),
+        ("ctx",),
+    )
+    line1_ansi = ""
+    for keys in line1_layouts:
+        plain, ansi = _join(keys)
+        if not plain:
             continue
-        plain = sep_p.join(p for p, _ in chosen)
         if not budget or _disp_width(plain) <= budget:
-            return sep_a.join(a for _, a in chosen)
-    chosen = [segs[k] for k in layouts[-1] if k in segs]
-    return sep_a.join(a for _, a in chosen) if chosen else ""
+            line1_ansi = ansi
+            break
+    if not line1_ansi:
+        _, line1_ansi = _join(("ctx", "cache"))
+    if line1_ansi:
+        lines.append(line1_ansi)
+
+    # Line 2 follows Claude Code's progressive degradation: shrink/drop bars first,
+    # then tokens, then 7d — keeping 5h quota + cost at highest priority.
+    line2_layouts = (
+        (8, ("q0", "q1", "tokens", "cost")),
+        (5, ("q0", "q1", "tokens", "cost")),
+        (0, ("q0", "q1", "tokens", "cost")),
+        (0, ("q0", "q1", "cost")),
+        (0, ("q0", "cost")),
+        (0, ("tokens", "cost")),
+        (0, ("cost",)),
+    )
+    line2_ansi = ""
+    for cells, keys in line2_layouts:
+        plain, ansi = _join(keys, cells=cells)
+        if not plain:
+            continue
+        if not budget or _disp_width(plain) <= budget:
+            line2_ansi = ansi
+            break
+    if not line2_ansi:
+        _, line2_ansi = _join(("q0", "cost"), cells=0)
+    if line2_ansi:
+        lines.append(line2_ansi)
+
+    return "\n".join(lines)
 
 
 def main():

@@ -485,7 +485,14 @@ class Agy(Agent):
         args = ["agy"]
         if model not in (None, "default"):
             args += ["--model", model]
-        args += [str(a) for a in (cfg.get("agy_args") if cfg.get("agy_args") is not None else ["--mode", "auto"])]
+        raw_args = cfg.get("agy_args")
+        agy_args = (["--mode", "auto"] if raw_args is None
+                    else (shlex.split(raw_args) if isinstance(raw_args, str) else [str(a) for a in raw_args]))
+        args += agy_args
+        if not _has_cli_flag(agy_args, "--settings"):
+            settings_path = agy_secretary_settings_file(cfg)
+            if settings_path:
+                args += ["--settings", str(settings_path)]
         if resume:
             args += ["--resume", resume]
         if prompt:

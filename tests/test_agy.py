@@ -157,9 +157,25 @@ class AgyWorker(AgyBase):
         self.assertTrue(cmd.startswith("CLAUDESEC_WORKER=w "))
         self.assertIn("--model gemini-4-hydrogen-high", cmd)
         self.assertIn("--mode auto", cmd)
+        self.assertIn("--settings ", cmd)
+        self.assertIn("agy-secretary-settings.json", cmd)
         self.assertIn("--resume conv-1", cmd)
         self.assertIn("-i ", cmd)
         self.assertIn(str(d / "initial.md"), cmd)
+        # Disabling both settings omits --settings; explicit --settings in agy_args is preserved
+        cmd_off = self.cs.AGENTS["agy"].command(
+            "w", "gemini-4-hydrogen-high", d,
+            {**cfg, "agy_secretary_statusline": False, "agy_hide_active_items": False},
+            resume="conv-1", prompt=False,
+        )
+        self.assertNotIn("--settings", cmd_off)
+        cmd_custom = self.cs.AGENTS["agy"].command(
+            "w", "gemini-4-hydrogen-high", d,
+            {**cfg, "agy_args": ["--mode", "auto", "--settings", "/tmp/custom.json"]},
+            prompt=False,
+        )
+        self.assertIn("--settings /tmp/custom.json", cmd_custom)
+        self.assertNotIn("agy-secretary-settings.json", cmd_custom)
 
         self.cs.secretary_alive = lambda: True
         self.workers(w={"status": "STARTING", "agent": "agy", "window": "@1", "dir": str(d), "task": "t"})
@@ -800,13 +816,33 @@ class AgyUsageQuotaAndCost(AgyBase):
                 r = subprocess.run([str(sl_bin)], input=json.dumps(payload),
                                    capture_output=True, text=True, env=env)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                # 900k / (100k + 900k) = 90%; cost = 0.1*3 + 0.9*0.15 + 0.03*15 = $0.885 -> $0.89
-                self.assertIn("⛁ 90%", r.stdout)
-                self.assertIn("↑100k ↓30k ⛁900k", r.stdout)
-                self.assertIn("$0.89", r.stdout)
-                self.assertIn("ctx 22%", r.stdout)
-                self.assertIn("5h 42% ⟳30m", r.stdout)
-                self.assertNotIn("task", r.stdout)  # watch task subtracted out
+                lines = r.stdout.splitlines()
+                self.assertEqual(len(lines), 2, r.stdout)
+                # Line 1: head + ctx + cache (900k / (100k + 900k) = 90%)
+                self.assertIn("ctx 22%", lines[0])
+                self.assertIn("⛁ 90%", lines[0])
+                self.assertNotIn("task", lines[0])  # secretary watch task subtracted out
+                # Line 2: 5h/7d quota bars + cumulative tokens + cost ($0.885 -> $0.89)
+                self.assertIn("5h ", lines[1])
+                self.assertIn("42% ⟳30m", lines[1])
+                self.assertIn("7d ", lines[1])
+                self.assertIn("71%", lines[1])
+                self.assertIn("↑100k ↓30k ⛁900k", lines[1])
+                self.assertIn("$0.89", lines[1])
+
+                # Secretary width (87 cols) keeps both lines and 5h/7d quota + tokens + cost
+                payload_87 = {**payload, "terminal_width": 87}
+                r87 = subprocess.run([str(sl_bin)], input=json.dumps(payload_87),
+                                     capture_output=True, text=True, env=env)
+                self.assertEqual(r87.returncode, 0, r87.stderr)
+                l87 = r87.stdout.splitlines()
+                self.assertEqual(len(l87), 2, r87.stdout)
+                self.assertIn("ctx 22%", l87[0])
+                self.assertIn("⛁ 90%", l87[0])
+                self.assertIn("42% ⟳30m", l87[1])
+                self.assertIn("71%", l87[1])
+                self.assertIn("↑100k ↓30k ⛁900k", l87[1])
+                self.assertIn("$0.89", l87[1])
 
                 # When a second real background task runs, show 1 task
                 payload["task_count"] = 2
@@ -814,14 +850,51 @@ class AgyUsageQuotaAndCost(AgyBase):
                                     capture_output=True, text=True, env=env)
                 self.assertIn("1 task", r2.stdout)
 
-                # Explicit cost.total_usd from agy takes precedence; narrow width keeps core metrics
+                # Explicit cost.total_usd from agy takes precedence; narrow width drops tokens before quota
                 payload["cost"] = {"total_usd": 1.66}
                 payload["terminal_width"] = 50
                 r3 = subprocess.run([str(sl_bin)], input=json.dumps(payload),
                                     capture_output=True, text=True, env=env)
-                self.assertIn("⛁ 90%", r3.stdout)
-                self.assertIn("↑100k ↓30k ⛁900k", r3.stdout)
-                self.assertIn("$1.66", r3.stdout)
+                l3 = r3.stdout.splitlines()
+                self.assertEqual(len(l3), 2, r3.stdout)
+                self.assertIn("⛁ 90%", l3[0])
+                self.assertIn("5h 42% ⟳30m", l3[1])
+                self.assertIn("7d 71%", l3[1])
+                self.assertIn("$1.66", l3[1])
+
+                # Worker mode checks workers/<name>/events-watch.lock (NOT secretary's lock)
+                # and falls back to $CLAUDESEC_HOME/agy-quota.json when stdin omits `quota`
+                (self.home / "agy-quota.json").write_text(json.dumps({
+                    "fetched_at": time.time(),
+                    "buckets": [
+                        {"group": "Gemini Models", "id": "gemini-5h", "window": "5h",
+                         "remaining": 0.65, "reset_time": "2099-01-01T00:00:00Z"},
+                        {"group": "Gemini Models", "id": "gemini-weekly", "window": "weekly",
+                         "remaining": 0.80, "reset_time": "2099-01-07T00:00:00Z"},
+                    ],
+                }))
+                worker_payload = {k: v for k, v in payload.items() if k != "quota"}
+                worker_payload["task_count"] = 1
+                worker_payload["terminal_width"] = 140
+                worker_env = {**env, "CLAUDESEC_WORKER": "w1"}
+                # Without worker's own watch lock, task_count=1 is NOT subtracted
+                rw1 = subprocess.run([str(sl_bin)], input=json.dumps(worker_payload),
+                                     capture_output=True, text=True, env=worker_env)
+                self.assertIn("1 task", rw1.stdout)
+                self.assertIn("65%", rw1.stdout)
+                self.assertIn("80%", rw1.stdout)
+                # With worker's own watch lock held, task_count=1 IS subtracted
+                w_lock = self.home / "workers" / "w1" / "events-watch.lock"
+                w_lock.parent.mkdir(parents=True, exist_ok=True)
+                w_lock.write_text("5678\n")
+                with open(w_lock, "r+") as wlf:
+                    fcntl.flock(wlf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        rw2 = subprocess.run([str(sl_bin)], input=json.dumps(worker_payload),
+                                             capture_output=True, text=True, env=worker_env)
+                        self.assertNotIn("task", rw2.stdout)
+                    finally:
+                        fcntl.flock(wlf, fcntl.LOCK_UN)
             finally:
                 fcntl.flock(lf, fcntl.LOCK_UN)
 

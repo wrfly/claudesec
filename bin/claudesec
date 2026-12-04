@@ -2,9 +2,12 @@
 """claudesec — a Claude secretary in tmux. See DESIGN.md.
 
 Commands (the secretary calls these; you mostly only run `claudesec`):
-  claudesec [start] [--new|--restart] [-d]   open the secretary in its own tmux session "claudesec"
+  claudesec [start] [--new|--restart] [-d] [--claude-arg ARG ...] [-- CLAUDE_ARG ...]
+                                    open the secretary in its own tmux session "claudesec"
                                     (resumes the last secretary; --new starts fresh; --restart reloads
-                                    prompt and hooks keeping the conversation; -d don't switch)
+                                    prompt and hooks keeping the conversation; -d don't switch;
+                                    args after `--`, repeatable `--claude-arg`, or unrecognized flags
+                                    are passed through to claude in addition to config `claude_args`)
   claudesec spawn NAME [--dir DIR] [--model M] [--discuss] [--agent A] [--for WORKER] [--budget USD] < task.txt
                                     (no --dir: ~/.claudesec/work/NAME, made if missing;
                                     --discuss: a discussion window the user is switched into;
@@ -179,6 +182,8 @@ DEFAULT_CONFIG = {
     # worker_model: plain Claude Code. The *_worker_model keys below are per-agent (None: its own default).
     "worker_model": "claude-sonnet-5-5",
     "worker_permission_mode": "auto",
+    # Extra CLI arguments for every Claude Code session (secretary and workers). Set to [] to omit.
+    "claude_args": ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
     "cursor_worker_model": "gemini-4-neon[context=1m,reasoning_effort=high]",  # Gemini 4 Neon, the user's pick
     "codex_worker_model": None,       # None: codex's own default
     "ttadk_worker_model": "deepseek-v4.1-flash",  # `ttadk models` lists what it has; gpt-* runs Codex, the rest Claude Code
@@ -480,11 +485,34 @@ def extended_keys():
         tmux("set-option", "-as", "terminal-features", "xterm*:extkeys", check=False)
 
 
+def claude_extra_args(cfg):
+    """Configured extra CLI arguments for Claude Code (secretary and workers)."""
+    raw = cfg.get("claude_args")
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return shlex.split(raw)
+    return [str(a) for a in raw]
+
+
+def secretary_run_cmd(new=False, wait_pids=(), extra_args=()):
+    parts = [f"CLAUDESEC_HOME={shlex.quote(str(HOME))}", shlex.quote(str(SELF)), "run"]
+    if new:
+        parts.append("--new")
+    for identity in dict.fromkeys(wait_pids):
+        parts += ["--wait-pid", shlex.quote(str(identity))]
+    if extra_args:
+        parts.append("--")
+        parts += [shlex.quote(str(a)) for a in extra_args]
+    return " ".join(parts)
+
+
 def cmd_start(args):
     """Put the secretary in its own tmux session, then switch or attach to it."""
     sess = config()["tmux_session"]
     remember_claude_dir()
-    run = f"CLAUDESEC_HOME={shlex.quote(str(HOME))} {shlex.quote(str(SELF))} run" + (" --new" if args.new else "")
+    extra = list(getattr(args, "claude_extra", None) or [])
+    run = secretary_run_cmd(new=args.new, extra_args=extra)
     pane = secretary_pane(sess) if has_session(sess) else None
     refuse_secretary_conflicts(pane, spare_jobs=True)
     if pane is None and has_session(sess) and "secretary" in tmux(
@@ -513,7 +541,7 @@ def cmd_start(args):
             if old_run and old_run != os.getpid():
                 stat = process_stat(old_run)
                 wait_for.append(f"{old_run}:{stat[1]}" if stat else str(old_run))
-            restart_run = run + "".join(f" --wait-pid {identity}" for identity in dict.fromkeys(wait_for))
+            restart_run = secretary_run_cmd(new=args.new, wait_pids=wait_for, extra_args=extra)
             # --restart: same conversation, freshly loaded prompt and hooks. Not wrapped: a restored
             # tmux layout left a shell or a bare `claude --resume` in the window; take it over.
             if wrapped:  # the exiting `claudesec run` sees this and leaves the workers running
@@ -2246,6 +2274,7 @@ def run_secretary(args):
     # without the launcher's CLAUDE_CONFIG_DIR: "No conversation found", and the secretary was gone.
     exe = shutil.which("claude") or sys.exit("claude is not on PATH; nothing was started")
     argv = [exe, "-n", cfg["secretary_name"],
+            *claude_extra_args(cfg),
             "--settings", str(settings),
             "--append-system-prompt-file", str(secretary_prompt()), *fresh_prompt(),
             "--allowedTools", "Bash(claudesec *)"]
@@ -2275,6 +2304,7 @@ def run_secretary(args):
         if sid:
             record_secretary_session(sid)  # restore a missing/blank marker before workers wake
             argv += ["--resume", sid]
+    argv += [str(a) for a in (getattr(args, "claude_extra", None) or [])]
     # Fixed cwd: the secretary is cross-project, and Claude Code's auto memory is keyed by cwd,
     # so a fixed cwd gives it one stable memory directory.
     os.chdir(HOME)
@@ -3216,6 +3246,7 @@ class ClaudeCode(Agent):
         context_window(d / "settings.json", model)
         return " ".join(shlex.quote(a) for a in [
             *self.launcher(model), "-n", name, "--permission-mode", cfg["worker_permission_mode"],
+            *claude_extra_args(cfg),
             "--settings", str(d / "settings.json"),
             "--append-system-prompt-file", str(d / "prompt.md"), *fresh_prompt(),
             *plugin_args(cfg, worker_who(name, self.name, d)),
@@ -8770,16 +8801,63 @@ def cmd_hook(args):
 
 # ---------- cli ----------
 
+def _split_passthrough(tokens):
+    """Split tokens at the first `--` into (before, after)."""
+    if "--" in tokens:
+        idx = tokens.index("--")
+        return tokens[:idx], tokens[idx + 1:]
+    return list(tokens), []
+
+
+def _normalize_claude_arg_flags(tokens):
+    """Rewrite `--claude-arg VAL` as `--claude-arg=VAL` so values starting with `-` aren't
+    misread by argparse as separate flags."""
+    out = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--claude-arg" and i + 1 < len(tokens):
+            out.append(f"--claude-arg={tokens[i + 1]}")
+            i += 2
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(prog="claudesec", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd")
 
-    s = sub.add_parser("start"); s.add_argument("--new", action="store_true")
-    s.add_argument("--restart", action="store_true")
-    s.add_argument("-d", "--detach", action="store_true"); s.set_defaults(fn=cmd_start)
-    s = sub.add_parser("run"); s.add_argument("--new", action="store_true")
-    s.add_argument("--wait-pid", action="append", help=argparse.SUPPRESS); s.set_defaults(fn=cmd_run)
+    s_start = sub.add_parser(
+        "start",
+        allow_abbrev=False,
+        usage="%(prog)s [-h] [--new] [--restart] [-d] [--claude-arg ARG ...] [-- CLAUDE_ARG ...]",
+        help="open or reload the secretary (extra flags / args after `--` pass through to claude)",
+        description=(
+            "Open the secretary in its tmux session (default when `claudesec` is run with no subcommand).\n\n"
+            "Passing extra arguments to claude:\n"
+            "  - config.json `claude_args` (default: [\"--dangerously-skip-permissions\",\n"
+            "    \"--allow-dangerously-skip-permissions\"]; set [] to disable) applies to both\n"
+            "    the secretary and Claude Code workers.\n"
+            "  - `-- CLAUDE_ARG ...`: everything after `--` is passed verbatim to the secretary's claude.\n"
+            "  - `--claude-arg ARG` (repeatable): append one argument for the secretary's claude.\n"
+            "  - Unrecognized flags before `--` (e.g. `claudesec --restart --dangerously-skip-permissions`)\n"
+            "    are also forwarded to the secretary's claude."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    s_start.add_argument("--new", action="store_true", help="start a fresh secretary conversation")
+    s_start.add_argument("--restart", action="store_true", help="reload prompt and hooks, keeping the conversation")
+    s_start.add_argument("-d", "--detach", action="store_true", help="don't switch or attach to tmux")
+    s_start.add_argument(
+        "--claude-arg", dest="claude_arg", action="append", default=[], metavar="ARG",
+        help="extra argument passed through to claude (repeatable)",
+    )
+    s_start.set_defaults(fn=cmd_start)
+    s_run = sub.add_parser("run"); s_run.add_argument("--new", action="store_true")
+    s_run.add_argument("--wait-pid", action="append", help=argparse.SUPPRESS); s_run.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn"); s.add_argument("name"); s.add_argument("--dir")
     s.add_argument("--model"); s.add_argument("--discuss", action="store_true")
     s.add_argument("--agent", choices=list(AGENTS))  # named: delegate_model if listed in delegate_agent
@@ -8867,9 +8945,20 @@ def main():
     add_plugin_commands(s.add_subparsers(dest="plugin"))
 
     argv = sys.argv[1:]
-    if not argv or argv[0].startswith("-") and argv[0] not in ("-h", "--help"):
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
         argv = ["start", *argv]
-    args = p.parse_args(argv)
+    if argv[0] == "start":
+        before, after = _split_passthrough(argv[1:])
+        args, unknown = s_start.parse_known_args(_normalize_claude_arg_flags(before))
+        args.cmd = "start"
+        args.claude_extra = [*args.claude_arg, *unknown, *after]
+    elif argv[0] == "run":
+        before, after = _split_passthrough(argv[1:])
+        args = s_run.parse_args(before)
+        args.cmd = "run"
+        args.claude_extra = after
+    else:
+        args = p.parse_args(argv)
     if not getattr(args, "fn", None):
         p.print_help()
         return

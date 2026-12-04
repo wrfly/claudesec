@@ -183,6 +183,27 @@ checks and repairs it at session start and each new message, with a warning for 
 heartbeat. Storage failures are retried; undelivered reminders remain in a durable outbox, and
 failure/recovery notices are sent when storage is writable again.
 
+An `agy` secretary (`secretary_agent: "agy"`) has no asyncRewake hook, so it is woken differently:
+every alert and worker report is recorded as an event in `~/.claudesec/events/`, and the secretary
+arms `claudesec watch` as a background command. It blocks until an event is unread, prints that one
+and exits, which makes agy wake the secretary with the command's output; the secretary acks it and
+re-arms the watch when the turn ends. The heading says whether it is a worker's report
+(`[claudesec 通知]` / `[claudesec notice]`) or a real error (`[claudesec 异常]` / `[claudesec error]`),
+the same split a Claude Code secretary's batch uses. Nothing is ever typed into the agy pane;
+acked events are not handed over twice, a turn that died on an API error gives its events back
+unread after a short backoff, and unread events survive a restart or a switch back to `claude`.
+
+An `agy` **worker** is woken the same way, which is why `claudesec send` no longer pastes into its
+window: the message is an event of that worker's own queue (in its `workers/<name>/` directory,
+which goes with it when the name is closed and reused), and the worker arms `claudesec watch` in the
+background every turn because its rules say to. A message sent while the turn is still running is
+not lost and never interleaved with what the model is typing: it waits for the next turn, whose
+`PreInvocation` hook puts what no watch was waiting for in front of it. Every other agent still
+gets the paste, a Claude Code secretary is unchanged, and `"agy_worker_events": false` in
+`config.json` puts the paste back (a worker started on rules older than this gets a paste anyway,
+since those rules have no watch step). If a worker ends a turn without re-arming, the reminder
+checker notices the waiting message after two minutes and starts a turn that takes it in.
+
 `install.sh` links `~/.local/bin/claudesec` to this checkout's `bin/claudesec`, so the secretary, every
 worker's hooks and the dashboard run whatever that file holds at the moment: a half-done edit or a rebase
 stopped on a conflict breaks all of them at once. Make changes, rebases and merges in a separate

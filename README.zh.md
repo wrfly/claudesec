@@ -141,6 +141,21 @@ repo 里的是对谁都适用的部分：`prompts/secretary.md`（秘书宪法�
 不重启秘书或 worker。秘书每次会话开始、每次新消息也会自检并恢复，异常或心跳过期会直接提示秘书。
 磁盘满等写入失败会重试，未完成投递的提醒保存在 outbox；磁盘恢复后补送故障/恢复通知。
 
+agy 秘书（`secretary_agent: "agy"`）没有 asyncRewake hook，唤醒方式不同：每条告警和 worker 汇报都记成
+`~/.claudesec/events/` 里的一个事件，秘书用后台命令挂 `claudesec watch`。它阻塞到有一条未读事件，打印那一条
+就退出，agy 拿这个后台命令的输出唤醒秘书；秘书确认已读，并在这一轮结束时再挂一次。开头写明是 worker 汇报
+（`[claudesec 通知]` / `[claudesec notice]`）还是真异常（`[claudesec 异常]` / `[claudesec error]`），
+和 Claude Code 秘书那一批用的是同一套前缀。不再往 agy 窗口里贴任何东西；已读的不会重复给，
+因 API 错误中断的那一轮会把事件退回未读、退避一小段再给，未读事件在重启、切回 `claude` 后都不丢。
+
+agy **worker** 也是这么唤醒的，所以 `claudesec send` 不再往它的窗口里粘贴：消息记成那个 worker 自己的队列
+（在它的 `workers/<名字>/` 目录里，名字被关掉重用时一并挪走）里的一条事件，worker 按规则每一轮都在后台挂
+`claudesec watch`。turn 还没结束时到达的消息既不会丢，也不会插进模型正在打的字里：它等到下一轮，由那一轮的
+`PreInvocation` hook 把「没有 watch 在等」的事件放进这一轮。其他 agent 照旧粘贴；Claude Code 秘书完全不变；
+`config.json` 里 `"agy_worker_events": false` 可退回粘贴（规则比这套机制旧的 worker 本来也只会收到粘贴，
+那些规则里没有挂 watch 这一步）。worker 万一结束一轮时忘了重挂，后台检查两分钟后会发现那条没人送的消息，
+起一轮把它送进去。
+
 `install.sh` 把 `~/.local/bin/claudesec` 软链到这份 checkout 的 `bin/claudesec`，秘书、每个 worker 的 hook、面板跑的都是这个文件此刻的内容：
 改到一半、rebase 停在冲突上，它们会一起挂掉。改代码、rebase、合并都在单独的 worktree 里做（`git worktree add ../claudesec-dev`），
 在那边跑完测试（`python3 -m unittest discover -s tests`），全部做完确认能用后，再一次性快进更新这份 checkout（`git merge --ff-only`）。

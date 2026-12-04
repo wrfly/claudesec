@@ -1216,3 +1216,23 @@ hook 每次现跑 claudesec，在跑的 worker 不用重启；提示词没改。
 - 11-30 useregress：`spawn --dir` 指向不存在的目录，tmux 把窗口开在家目录，卡在家目录的信任框上。现在直接报错，不自动建
   （拼错的路径不该变成一个新目录），提示先建好或不传 --dir 用 `work/<名字>/`。delegate、wake --dir 本来就查。
 - 测试：tests/test_delegate_trust.py；测试里的 `claude_json` 指到临时目录，不碰真配置。
+
+### agy 会话靠后台监听收消息，不靠往窗口里粘贴（2026-12-04）
+
+- 起因：agy 没有 asyncRewake hook，以前只能往它的 tmux 窗口里贴字：秘书的告警由 `claudesec run`
+  的线程贴，`claudesec send` 给 agy worker 的消息也是贴。贴只在它正好停在空提示符时成立，且所有东西都顶着同一个开头。
+- 机制：每条告警 / 汇报 / 发给 agy worker 的消息记成一个事件文件（`events/NNNNNN.json`，带指纹去重），agy 自己在后台挂
+  `claudesec watch`：阻塞到有一条未读，打印那一条就退出，agy 拿这个后台命令的输出唤醒会话。打印时用的是和 Claude Code
+  秘书一批一样的前缀（`[claudesec 异常]` 出了事，`[claudesec 通知]` 例行消息，都走 `alert_kind`）。秘书在 `HOME/events/`，
+  worker 在 `workers/<名字>/events/`（跟着名字走，名字重用前清空）。事件记 `conv`（交给哪一次会话），只有那一次会话的
+  Stop 才 ack 它 —— agy 子代理继承 `CLAUDESEC_WORKER`、跑同一套 hook，否则子代理的 Stop 会把主会话还没读的消息 ack 掉。
+- 真机验证（agy 1.5.24，隔离 `CLAUDESEC_HOME` + 真 tmux）：后台命令哪怕不打印任何东西，结束时 agy 也会唤醒会话并让模型继续；
+  Stop 在后台命令结束前就触发了（所以一有输出就 ack 是对的）。端到端跑通三件：消息入队→被 watch 输出唤醒→delivered→acked
+  且不重复；连发三条按序逐条投递、逐条 ack；杀掉 watch 模拟「忘了重挂」后 `check_agy_worker_watches` 救回（粘贴一行不要求回复的
+  提示起一轮，消息随后 delivered→acked 并自动重挂）。
+- 真机抓出的三个 bug（单测之前都没覆盖）：子代理 Stop 误 ack（改为按 `conv` 归属）；消息在 turn 中到达时因「当前没 watch」
+  被降级成粘贴（改为只看那个 worker 的规则里有没有挂 watch 这一步，有就一律入队，下一轮的 PreInvocation 会把它交进去）；
+  补救提示自己进了队列、永远等不到（补救改 `force_paste=True` 直接贴）。
+- 兜底：worker 结束一轮时忘了重挂，后台检查发现「有未读事件、没人挂 watch、已等 2 分钟」就起一轮把它送进去（10 分钟不重复）。
+- 开关：`config.json` 的 `"agy_worker_events": false` 把 agy worker 退回粘贴（默认 true）。Claude Code 秘书、其他 agent 完全不变。
+- 测试：tests/test_agy_events.py（49 项，含 worker 侧、子代理、救援、Claude 模式零变化）。

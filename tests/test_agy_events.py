@@ -1,0 +1,660 @@
+"""An agy secretary is woken by a blocking `claudesec watch` in the background, not by pasting
+"[claudesec 告警]" into its tmux pane: one unread event per watch, its heading says whether it is
+a worker's report or a real alarm, nothing is handed over twice (acked on the turn's normal end,
+requeued after an API error), and what is waiting survives a restart or a switch of
+secretary_agent. A Claude Code secretary keeps its asyncRewake watcher and alerts/ files.
+
+    python3 -m unittest discover -s tests
+"""
+import contextlib
+import datetime as dt
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from test_external_sessions import load
+
+
+class EventsBase(unittest.TestCase):
+    LANG = "en"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.cs = load(self.home)
+        (self.home / "config.json").write_text(json.dumps({"language": self.LANG, "secretary_agent": "agy"}))
+        self.cs.lang.cache_clear()
+        self.cs.in_secretary_pane = lambda sess: True
+        self.cs.secretary_pane = lambda sess: "%0"
+        self.cs.ensure_reminder_checker = lambda: ""
+        self.events = self.home / "events"
+        self.alerts = self.home / "alerts"
+
+    def tearDown(self):
+        self.cs.lang.cache_clear()
+        self.tmp.cleanup()
+
+    def records(self):
+        return self.cs.all_events()
+
+    def watch_once(self, timeout=5):
+        """Run cmd_watch as the secretary's background command would; its stdout, or None."""
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                self.cs.cmd_watch(SimpleNamespace(timeout=timeout, once=True))
+        except SystemExit as e:
+            if e.code not in (0, 1, None):
+                raise
+        return out.getvalue() or None
+
+    def run_hook(self, fn, payload, env_extra=None):
+        saved = {k: os.environ.get(k) for k in (env_extra or {})}
+        for k, v in (env_extra or {}).items():
+            os.environ[k] = v
+        out, old = io.StringIO(), sys.stdin
+        sys.stdin = io.StringIO(json.dumps(payload))
+        try:
+            with contextlib.redirect_stdout(out):
+                fn()
+        finally:
+            sys.stdin = old
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return out.getvalue()
+
+
+class EventQueue(EventsBase):
+    def test_an_alert_is_an_event_not_a_tmux_paste(self):
+        raised = []
+        real = self.cs.raise_alert
+
+        def spy(text, key=None):
+            raised.append(text)
+            return real(text, key=key)
+        self.cs.raise_alert = spy
+        self.cs.raise_alert("worker w 卡在一个确认对话框上")
+        self.assertFalse(self.alerts.exists())  # nothing for a Claude watcher: there is none
+        events = self.records()
+        self.assertEqual([e["kind"] for e in events], ["error"])  # it broke; someone must deal with it
+        self.assertEqual(events[0]["status"], "new")
+        self.assertIn("确认对话框", events[0]["text"])
+
+    def test_a_worker_report_is_a_notice_event(self):
+        self.cs.raise_alert(self.cs.CURSOR_REPORT.format("Cursor") + '"name":\nTYPE: DONE\nDID: x\nRESULT: y\n')
+        self.assertEqual([e["kind"] for e in self.records()], ["notice"])
+
+    def test_the_prefix_says_error_or_notice(self):
+        self.cs.raise_alert("worker w is stuck on a confirmation dialog")
+        self.cs.raise_alert(self.cs.CURSOR_REPORT.format("Cursor") + '"w":\nTYPE: DONE\nDID: x\n')
+        first = self.watch_once()
+        second = self.watch_once()
+        self.assertTrue(first.startswith("[claudesec error]"), first)
+        self.assertTrue(second.startswith("[claudesec notice]"), second)
+        self.assertIn("TYPE: DONE", second)
+
+    def test_watch_prints_one_event_and_exits(self):
+        for text in ("first alarm", "second alarm"):
+            self.cs.raise_alert(text)
+        out = self.watch_once()
+        self.assertIn("first alarm", out)
+        self.assertNotIn("second alarm", out)
+        self.assertIn("1 more unread", out)
+        self.assertIn("second alarm", self.watch_once())  # one per watch, in order
+        self.assertIsNone(self.watch_once(timeout=0))  # nothing left: a timeout, no output
+
+    def test_a_duplicate_raise_is_one_event(self):
+        self.cs.raise_alert("worker w is stuck")
+        self.cs.raise_alert("worker w is stuck")
+        self.assertEqual(len(self.records()), 1)
+
+    def test_a_keyed_alert_fires_once_however_often_delivered(self):
+        self.cs.raise_alert("[reminder r1] check the release", key="reminder-abc")
+        out = self.watch_once()
+        self.assertIn("check the release", out)
+        self.cs.record_event("[reminder r1] check the release", key="reminder-abc")
+        self.assertEqual(len(self.records()), 1)  # an outbox retry does not re-fire it
+
+    def test_an_acked_event_is_never_handed_over_again(self):
+        self.cs.raise_alert("worker w is stuck")
+        self.assertIsNotNone(self.watch_once())
+        self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+        self.assertIsNone(self.watch_once(timeout=0))
+
+    def test_a_failed_turn_requeues_events_with_a_backoff(self):
+        self.cs.raise_alert("worker w is stuck")
+        self.watch_once()
+        self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "ERROR"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        ev = self.records()[0]
+        self.assertEqual(ev["status"], "new")
+        self.assertEqual(ev["redelivered"], 1)
+        self.assertGreater(self.cs.event_hold_until(), time.time())
+        self.assertIsNone(self.watch_once(timeout=0))  # held: nothing handed over during the backoff
+        self.cs.hold_events(0)
+        out = self.watch_once()
+        self.assertIn("worker w is stuck", out)
+        self.assertIn("may have been shown once already", out)
+
+    def test_unread_events_survive_a_restart(self):
+        self.cs.raise_alert("waiting for a new secretary")
+        reloaded = load(self.home)  # a fresh process, same state directory
+        reloaded.config()
+        self.assertEqual([e["status"] for e in reloaded.all_events()], ["new"])
+
+    def test_one_watcher_at_a_time(self):
+        self.assertEqual(self.cs.watcher_armed(), False)
+        self.cs.raise_alert("one alarm")
+        (self.home / self.cs.EVENT_WATCH).write_text("live")
+        with open(self.home / self.cs.EVENT_WATCH, "a") as held:
+            import fcntl
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)  # as the live watcher holds it
+            self.assertEqual(self.cs.wait_event(0.2)[0], "held")
+            self.assertTrue(self.cs.watcher_armed())
+        self.assertFalse(self.cs.watcher_armed())  # nothing holds it now
+        self.assertIn("one alarm", self.watch_once())
+
+    def test_an_old_acked_event_is_pruned_but_a_delivered_one_is_kept(self):
+        self.cs.raise_alert("old alarm")
+        self.watch_once()
+        self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.cs.raise_alert("owed alarm")
+        self.watch_once()  # delivered, never acked
+        old = time.time() - self.cs.EVENT_KEEP_SECS - 60
+        for path in self.events.glob("*.json"):
+            os.utime(path, (old, old))
+        self.cs.prune_events()
+        self.assertEqual([e["text"] for e in self.records()], ["owed alarm"])
+
+
+class ModeSwitch(EventsBase):
+    def test_switching_to_agy_turns_waiting_alerts_into_events(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "claude"}))
+        self.cs.lang.cache_clear()
+        self.alerts.mkdir()
+        (self.alerts / "1.txt").write_text("claude never delivered this\n")
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "agy"}))
+        self.cs.lang.cache_clear()
+        self.assertEqual(self.cs.alerts_to_events(), 1)
+        self.assertEqual([e["text"] for e in self.records()], ["claude never delivered this"])
+        self.assertFalse((self.alerts / "1.txt").exists())  # moved, so a switch back can't double it
+
+    def test_switching_back_to_claude_puts_unread_events_in_alerts(self):
+        self.cs.raise_alert("the agy secretary never read this")
+        self.assertEqual(self.cs.events_to_alerts(), 1)
+        (alert,) = self.alerts.glob("*.txt")
+        self.assertIn("never read this", alert.read_text())
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+        self.assertEqual(self.cs.event_hold_until(), 0)
+
+    def test_a_claude_secretary_keeps_the_alert_files(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "claude"}))
+        self.cs.lang.cache_clear()
+        self.cs.raise_alert("for the claude watcher")
+        self.assertTrue(list(self.alerts.glob("*.txt")))
+        self.assertEqual(self.records(), [])
+
+    def test_watch_refuses_under_a_claude_secretary(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "claude"}))
+        self.cs.lang.cache_clear()
+        with self.assertRaises(SystemExit) as cm:
+            self.cs.cmd_watch(SimpleNamespace(timeout=1, once=True))
+        self.assertIn("agy session", str(cm.exception))
+
+
+class AgyWorkerMessages(EventsBase):
+    """`claudesec send` to an agy worker is not pasted into its window: it is an event of its own
+    queue, which the worker's background `claudesec watch` prints into its next turn. Every other
+    agent keeps the paste, and a Claude Code secretary keeps exactly what it had."""
+
+    LANG = "zh"
+
+    def setUp(self):
+        super().setUp()
+        self.pasted, self.panes, self._watch_lock = [], [], None
+        # Only the paste and the tmux calls are watched. `subprocess` is the real module, shared with
+        # every other test file, so its run is put back when the test ends; real commands (git, sh)
+        # still run.
+        real_run = self.cs.subprocess.run
+
+        def run(cmd, *a, **kw):
+            if "load-buffer" in cmd:
+                self.pasted.append(kw.get("input"))
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return real_run(cmd, *a, **kw)
+        self.cs.subprocess.run = run
+        self.addCleanup(setattr, self.cs.subprocess, "run", real_run)
+        real_tmux = self.cs.tmux
+        self.cs.tmux = lambda *a, **kw: self.panes.append(a) or ""
+        self.addCleanup(setattr, self.cs, "tmux", real_tmux)
+        self.cs.worker_dir("w").mkdir(parents=True, exist_ok=True)
+
+    def worker(self, **w):
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "STARTING", "agent": "agy", "window": "@1", "dir": str(self.home),
+                  "task": "t", **w}}}))
+        d = self.cs.worker_dir("w")
+        if not (d / "prompt.md").exists():  # the rules a spawned agy worker really gets
+            (d / "prompt.md").write_text(self.cs.agy_worker_addendum("w"))
+
+    def armed(self):
+        """As the live `claudesec watch` has it: it holds this lock for as long as it waits."""
+        import fcntl
+        path = self.home / "workers" / "w" / self.cs.EVENT_WATCH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._watch_lock = open(path, "a")
+        fcntl.flock(self._watch_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(self._watch_lock.close)
+        return self._watch_lock
+
+    def disarm(self):
+        """The watch exits with the event that woke the turn: the lock is let go."""
+        import fcntl
+        fcntl.flock(self._watch_lock, fcntl.LOCK_UN)
+
+    def watch_as(self, worker):
+        out = io.StringIO()
+        saved = os.environ.get("CLAUDESEC_WORKER")
+        os.environ["CLAUDESEC_WORKER"] = worker
+        try:
+            with contextlib.redirect_stdout(out):
+                self.cs.cmd_watch(SimpleNamespace(timeout=5, once=True))
+        finally:
+            os.environ.pop("CLAUDESEC_WORKER", None)
+            if saved is not None:
+                os.environ["CLAUDESEC_WORKER"] = saved
+        return out.getvalue()
+
+    def test_send_to_an_agy_worker_is_an_event_not_a_paste(self):
+        self.worker()
+        self.armed()
+        self.assertEqual(self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A", by="secretary"),
+                         "queued")
+        self.assertEqual(self.pasted, [])  # nothing loaded into tmux, no keys sent
+        self.assertEqual(self.panes, [])
+        queued = self.cs.all_events(who="w")
+        self.assertEqual([e["kind"] for e in queued], [self.cs.MESSAGE_KIND])
+        self.assertIn("用户决策：A", queued[0]["text"])
+        self.assertIn("不是用户在你窗口里打的字", queued[0]["text"])
+        # The secretary's own queue is untouched: a worker's messages are not its events
+        self.assertEqual(self.cs.all_events(), [])
+
+    def test_the_worker_watch_prints_the_message_without_a_heading(self):
+        self.worker()
+        self.armed()
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        self.disarm()
+        text = self.watch_as("w")
+        self.assertTrue(text.startswith("[claudesec] 秘书转来的消息"), text)  # its own opening line
+        self.assertNotIn("[claudesec 告警]", text)
+        self.assertNotIn("[claudesec 汇报]", text)
+        self.assertIn("用户决策：A", text)
+
+    def test_a_message_is_queued_even_between_turns_when_no_watch_is_armed(self):
+        # Between two turns there is no watch (it exits with the message that woke the turn); the
+        # next turn's PreInvocation hook hands over what nobody was waiting for. Never a paste into
+        # a turn that is under way.
+        self.worker()
+        d = self.cs.prepare_worker("w", self.cs.config(), "task", str(self.home), agent=self.cs.AGENTS["agy"])
+        self.assertIn("claudesec watch", (d / "prompt.md").read_text())
+        self.assertEqual(self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A"), "queued")
+        self.assertEqual(self.pasted, [])
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+
+    def test_a_worker_older_rules_than_the_watch_still_gets_the_paste(self):
+        self.worker()
+        (self.cs.worker_dir("w") / "prompt.md").write_text("old rules, no watch\n")
+        self.assertEqual(self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A"), "pasted")
+        self.assertTrue(self.pasted and "用户决策：A" in self.pasted[0])
+        self.assertEqual(self.cs.all_events(who="w"), [])
+
+    def test_a_cursor_worker_still_gets_the_paste(self):
+        self.worker(agent="cursor")
+        self.armed()
+        self.assertEqual(self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A"), "pasted")
+        self.assertEqual(self.cs.all_events(who="w"), [])
+
+    def test_the_switch_turns_the_queue_off_and_the_paste_back_on(self):
+        self.worker()
+        self.armed()
+        (self.home / "config.json").write_text(json.dumps(
+            {"language": "en", "secretary_agent": "agy", "agy_worker_events": False}))
+        self.cs.lang.cache_clear()
+        self.assertFalse(self.cs.agy_worker_events())
+        self.assertEqual(self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A"), "pasted")
+        self.assertEqual(self.cs.all_events(who="w"), [])
+
+    def test_a_subagents_stop_does_not_ack_the_workers_messages(self):
+        # An agy subagent inherits CLAUDESEC_WORKER and runs the same hooks; its Stop must not settle
+        # what the worker's own turn has not read yet. Each event remembers the conversation it was
+        # handed to, and only that turn settles it.
+        self.worker(status="PROGRESS", session="conv-own")
+        self.armed()
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        self.cs.take_event(self.cs.pending_events(who="w")[0], who="w", conv="conv-own")
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"conversationId": "conv-subagent", "terminationReason": "NO_TOOL_CALL",
+                       "continuationActive": False}, {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["delivered"])
+        # The worker's own turn then settles it.
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"conversationId": "conv-own", "terminationReason": "NO_TOOL_CALL",
+                       "continuationActive": False}, {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["acked"])
+
+    def test_the_worker_watch_records_the_conversation_it_serves(self):
+        self.worker(status="PROGRESS", session="conv-own")
+        self.armed()
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        self.disarm()
+        saved = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "conv-own"
+        try:
+            self.watch_as("w")
+        finally:
+            os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            if saved is not None:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = saved
+        self.assertEqual(self.cs.all_events(who="w")[0].get("conv"), "conv-own")
+
+    def test_a_subagents_prompt_takes_no_message_into_its_own_turn(self):
+        # A subagent's own conversation gets nothing out of the worker's queue: what it took would be
+        # settled by the subagent's turn, and the worker would never see it.
+        self.worker(status="PROGRESS", session="conv-own")
+        self.armed()  # a watch is waiting: nothing is taken into any turn
+        self.cs.record_event("for the worker", kind=self.cs.MESSAGE_KIND, who="w")
+        out = self.run_hook(lambda: self.cs.hook_agent_prompt("agy"),
+                            {"conversationId": "conv-subagent", "invocationNum": 1},
+                            {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual(out, "")
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+
+    def test_an_agy_workers_stop_acks_what_its_watch_handed_it(self):
+        self.worker(status="PROGRESS", session="conv-1")
+        self.armed()
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        taken, _ = self.cs.pending_events(who="w")
+        self.cs.take_event(taken, who="w")  # its watch printed it into that turn
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"terminationReason": "NO_TOOL_CALL", "continuationActive": False},
+                      {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["acked"])
+
+    def test_an_agy_workers_failed_turn_requeues_the_message(self):
+        self.worker(status="PROGRESS", session="conv-1")
+        self.armed()
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        self.cs.take_event(self.cs.pending_events(who="w")[0], who="w")
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"terminationReason": "ERROR", "continuationActive": False},
+                      {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+        self.assertGreater(self.cs.event_hold_until(who="w"), time.time())
+        self.cs.hold_events(0, who="w")
+        self.assertIn("用户决策：A", self.cs.format_event(self.cs.all_events(who="w")[0]))
+
+    def test_a_restart_requeues_what_the_old_process_was_handed(self):
+        self.worker(status="PROGRESS", session="conv-1")
+        self.armed()
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        self.cs.take_event(self.cs.pending_events(who="w")[0], who="w")
+        self.cs.prepare_worker("w", self.cs.config(), "task", str(self.home), fresh_log=False,
+                               agent=self.cs.AGENTS["agy"])
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+
+    def test_a_reused_name_starts_with_an_empty_queue(self):
+        self.worker(status="PROGRESS", session="conv-1")
+        self.armed()
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "for the old worker")
+        self.cs.prepare_worker("w", self.cs.config(), "task", str(self.home), fresh_log=True,
+                               agent=self.cs.AGENTS["agy"])
+        self.assertEqual(self.cs.all_events(who="w"), [])
+
+    def test_the_worker_rules_say_to_arm_and_rearm_the_watch(self):
+        self.worker()
+        d = self.cs.prepare_worker("w", self.cs.config(), "task", str(self.home), agent=self.cs.AGENTS["agy"])
+        text = (d / "prompt.md").read_text()
+        self.assertIn("claudesec watch", text)
+        self.assertIn("再挂一次", text)
+
+    def test_a_claude_workers_rules_have_no_watch_step(self):
+        # Claude Code's own worker rules, as prepare_worker renders them, carry no watch step
+        text = self.cs.render_prompt((self.cs.PROMPTS / "worker.md").read_text())
+        self.assertNotIn("claudesec watch", text)
+
+    def test_unarmed_messages_reach_the_workers_turn_by_its_prompt_hook(self):
+        self.worker(status="PROGRESS", session="conv-1")
+        self.armed()
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        self.disarm()  # the watch that brought it exited
+        out = json.loads(self.run_hook(
+            lambda: self.cs.hook_agent_prompt("agy"),
+            {"conversationId": "conv-1", "invocationNum": 1, "lastUserInput": "hi"},
+            {"CLAUDESEC_WORKER": "w"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("用户决策：A", msg)
+        self.assertIn("claudesec watch", msg)
+
+    def test_a_turn_with_nothing_waiting_is_told_to_arm_the_watch(self):
+        self.worker(status="PROGRESS", session="conv-1")
+        out = json.loads(self.run_hook(
+            lambda: self.cs.hook_agent_prompt("agy"),
+            {"conversationId": "conv-1", "invocationNum": 1, "lastUserInput": "hi"},
+            {"CLAUDESEC_WORKER": "w"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("claudesec watch", msg)
+        self.assertIn("没有", msg)
+
+
+class ClaudeModeUnchanged(EventsBase):
+    """With the default secretary_agent (claude), nothing new happens: no events/ at all, alerts
+    still go to alerts/, send still pastes, and the hooks a worker already had answer as before."""
+
+    LANG = "en"
+
+    def test_a_claude_secretary_and_its_workers_create_no_events(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en"}))
+        self.cs.lang.cache_clear()
+        self.assertEqual(self.cs.secretary_agent(), "claude")
+        self.cs.raise_alert("for the claude watcher")
+        self.assertTrue(list((self.home / "alerts").glob("*.txt")))
+        self.assertFalse((self.home / "events").exists())
+        self.assertEqual(self.cs.pending_events(), (None, 0))
+        self.assertFalse(self.cs.event_hold_until())
+
+    def test_a_claude_workers_prompt_hook_answers_nothing(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en"}))
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "PROGRESS", "agent": "cursor", "window": "@1", "dir": str(self.home),
+                  "task": "t", "session": "c1"}}}))
+        out = self.run_hook(lambda: self.cs.hook_agent_prompt("cursor"),
+                            {"conversationId": "c1", "invocationNum": 1}, {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual(out, "")
+        self.assertFalse((self.home / "workers" / "w" / "events").exists())
+
+    def test_a_claude_workers_stop_hook_creates_no_queue(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en"}))
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "PROGRESS", "agent": "cursor", "window": "@1", "dir": str(self.home),
+                  "task": "t", "session": "c1"}}}))
+        self.cs.secretary_alive = lambda: False  # nothing to report to: no nag, no alert
+        self.run_hook(lambda: self.cs.hook_agent_stop("cursor"),
+                      {"status": "success", "conversation_id": "c1"}, {"CLAUDESEC_WORKER": "w"})
+        self.assertFalse((self.home / "workers" / "w" / "events").exists())
+        self.assertFalse((self.home / "events").exists())
+
+
+class RescuedWorker(EventsBase):
+    """A message waiting with nothing armed to hand it over gets a turn that takes it in: the
+    worker may have ended a turn without re-arming its watch, and then nothing would wake it."""
+
+    def setUp(self):
+        super().setUp()
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "PROGRESS", "agent": "agy", "window": self.arm_window(), "dir": str(self.home),
+                  "task": "t"}}}))
+
+    def arm_window(self):
+        """A worker whose window counts as alive, without a tmux server."""
+        self.cs.alive_windows = lambda: {"@1"}
+        return "@1"
+
+    def test_a_message_with_no_watch_gets_a_turn(self):
+        self.cs.tmux = lambda *a, **kw: ""
+        pasted = []
+        self.cs.send_text = lambda n, w, text, by=None, force_paste=False: pasted.append((by, force_paste)) or "pasted"
+        self.cs.record_event("nobody would hand this over", kind=self.cs.MESSAGE_KIND, who="w")
+        self.age_worker_event(1)
+
+        self.assertEqual(self.cs.check_agy_worker_watches(time.time()), "nudged")
+        # Pasted, not queued: a queued line would wait on the very watch that is missing.
+        self.assertEqual(pasted, [("claudesec", True)])
+
+    def age_worker_event(self, ev_id, minutes=5):
+        """As if the message had arrived that long ago."""
+        old = (dt.datetime.now().astimezone() - dt.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+        path = self.home / "workers" / "w" / self.cs.EVENTS / f"{ev_id:06d}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "at": old}))
+
+    def test_a_fresh_message_is_left_for_the_next_turn(self):
+        self.cs.record_event("just arrived", kind=self.cs.MESSAGE_KIND, who="w")
+        self.assertIsNone(self.cs.check_agy_worker_watches(time.time()))
+
+    def test_a_worker_with_a_watch_waiting_is_left_alone(self):
+        import fcntl
+        (self.home / "workers" / "w").mkdir(parents=True, exist_ok=True)
+        lock = open(self.home / "workers" / "w" / self.cs.EVENT_WATCH, "a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.cs.record_event("handed over already", kind=self.cs.MESSAGE_KIND, who="w")
+        self.age_worker_event(1)
+        self.assertIsNone(self.cs.check_agy_worker_watches(time.time()))
+
+    def test_the_same_rescue_is_not_repeated_at_once(self):
+        self.cs.tmux = lambda *a, **kw: ""
+        self.cs.send_text = lambda n, w, text, by=None, force_paste=False: "pasted"
+        self.cs.record_event("waiting", kind=self.cs.MESSAGE_KIND, who="w")
+        self.age_worker_event(1)
+        now = time.time()
+        self.assertEqual(self.cs.check_agy_worker_watches(now), "nudged")
+        self.assertIsNone(self.cs.check_agy_worker_watches(now + 5))
+
+    def test_a_claude_worker_is_not_touched(self):
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "PROGRESS", "agent": "cursor", "window": "@1", "dir": str(self.home), "task": "t"}}}))
+        self.cs.record_event("for a cursor worker", who="w")
+        self.assertIsNone(self.cs.check_agy_worker_watches(time.time() + 10_000))
+
+
+class Supervision(EventsBase):
+    def test_a_turn_that_hangs_with_events_waiting_is_cut_off(self):
+        self.cs.raise_alert("waiting for the hung turn")
+        ev, _ = self.cs.pending_events()
+        old = (dt.datetime.now().astimezone() - dt.timedelta(minutes=30)).isoformat(timespec="seconds")
+        path = self.home / self.cs.EVENTS / f"{ev['id']:06d}.json"
+        path.write_text(json.dumps({**ev, "at": old}))  # it has waited half an hour
+        self.cs.take_event({**ev, "at": old})  # that turn was handed it, and hung
+        self.cs.secretary_session = lambda: {"agent": "agy", "status": "busy", "sessionId": "s",
+                                             "statusUpdatedAt": (time.time() - 3600) * 1000}
+        self.cs.transcript_tail = lambda sid: (time.time() - 3600, False)
+        self.cs.session_pane = lambda s: "%0"
+        keys = []
+        self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+        what = self.cs.check_watch(time.time())
+        self.assertEqual(what, "escaped")
+        self.assertIn(("send-keys", "-t", "%0", "C-c"), [(k[0], *k[1:4]) for k in keys])
+
+    def test_check_watch_never_types_into_an_agy_pane(self):
+        self.cs.raise_alert("an event the secretary forgot to read")
+        self.cs.secretary_session = lambda: {"agent": "agy", "status": "idle", "sessionId": "s",
+                                             "statusUpdatedAt": (time.time() - 3600) * 1000}
+        self.cs.session_pane = lambda s: "%0"
+        keys = []
+        self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+        self.cs.watcher_armed = lambda: False
+        self.assertIsNone(self.cs.check_watch(time.time()))
+        self.assertEqual(keys, [])
+
+    def test_a_restart_requeues_what_the_old_process_was_handed(self):
+        self.cs.raise_alert("handed over just as it died")
+        ev, _ = self.cs.pending_events()
+        self.cs.take_event(ev)
+        self.cs.requeue_delivered_events(hold=0)  # what run_agy_secretary does
+        self.assertEqual(self.cs.pending_events()[1], 1)
+        self.assertIn("handed over just as it died", self.watch_once())
+
+    def test_watchdog_shows_the_agy_queue(self):
+        self.cs.raise_alert("one alarm")
+        out = io.StringIO()
+        self.cs.current_run = lambda: 12345
+        self.cs.reminder_checker_running = lambda: True
+        with contextlib.redirect_stdout(out):
+            self.cs.cmd_watchdog(SimpleNamespace(repair=False))
+        self.assertIn("1 unread", out.getvalue())
+
+
+class Prompt(EventsBase):
+    def test_the_agy_rules_tell_it_to_arm_and_rearm_the_watch(self):
+        text = self.cs.secretary_prompt(agent="agy").read_text()
+        self.assertIn("claudesec watch", text)
+        self.assertIn("[claudesec 通知]", text)
+        self.assertIn("[claudesec 异常]", text)
+        self.assertIn("再挂一次", text)
+
+    def test_the_claude_rules_have_no_watch_step(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "claude"}))
+        self.cs.lang.cache_clear()
+        text = self.cs.secretary_prompt(agent="claude").read_text()
+        self.assertNotIn("## 你是 agy 秘书", text)
+        self.assertNotIn("claudesec watch", text)
+
+
+class English(EventsBase):
+    """With "language": "en" the headings and the re-arm line are English too."""
+    LANG = "en"
+
+    def test_english_headings(self):
+        self.cs.raise_alert("worker w is stuck")
+        self.cs.raise_alert(self.cs.CURSOR_REPORT.format("Cursor") + '"w":\nTYPE: DONE\nDID: x\n')
+        import re
+        cjk = re.compile(r"[　-〿一-鿿＀-￯]")
+        for out in (self.watch_once(), self.watch_once()):
+            self.assertIsNone(cjk.search(out.splitlines()[0]), out)
+        self.assertTrue(self.watch_once(timeout=0) is None)
+
+
+class UnarmedTurn(EventsBase):
+    """Nothing was armed to wake it: the events go into the turn itself, and are not lost."""
+
+    def test_unread_events_enter_the_turn_when_no_watch_waits(self):
+        self.cs.raise_alert("an alarm nobody was waiting for")
+        out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c", "invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "hi"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("an alarm nobody was waiting for", msg)
+        self.assertIn("claudesec watch", msg)
+        self.assertIsNone(self.watch_once(timeout=0))  # handed over in the turn, not again by a watch
+
+    def test_a_lost_turn_requeues_what_the_turn_was_given(self):
+        self.cs.raise_alert("given to a turn that then died")
+        self.run_hook(self.cs.hook_agy_secretary_prompt,
+                      {"conversationId": "c", "invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "hi"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "ERROR"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.cs.hold_events(0)
+        self.assertIn("given to a turn that then died", self.watch_once())

@@ -236,8 +236,8 @@ DEFAULT_CONFIG = {
     "language": None,                 # what the panes, status and queue say: "zh", "en"; None = see lang()
 }
 TERMINAL = {"DONE", "FAILED", "BLOCKED", "NEED_DECISION"}
-CURSOR_REPORT = "（不是告警）{} worker 的汇报，经告警通道送达，按普通汇报处理"
-CURSOR_REPORT_EN = "(not an alert) {} worker report, come by the alert channel; handle it as an ordinary report"
+CURSOR_REPORT = "（通知）{} worker 的汇报，经通知通道送达，按普通汇报处理"
+CURSOR_REPORT_EN = "(a notice, not an error) {} worker report, come by the notice channel; handle it as an ordinary report"
 WAITING = {"BLOCKED", "NEED_DECISION", "WAITING_PERMISSION"}
 LABELS = {"WAITING_PERMISSION": "等你批权限", "API_ERROR": "API 出错"}  # English: STATUS_LOOK
 
@@ -1778,7 +1778,9 @@ def agy_secretary_addendum():
         "- 选择框工具名是 `ask_question`（对应规则里的 `AskUserQuestion`）；只在用户刚说话的那一轮用。"
         "用户答完选择框后，由你自行执行 `claudesec queue move <编号> done --note \"...\"` 归档，并把涉及 worker 的决策用 "
         "`claudesec send <名字>` 以「用户决策：…」开头转过去。\n"
-        "- worker 汇报与系统告警会以 `[claudesec 告警]` / `[claudesec alert]` 开头推送进来，那是系统通知不是用户在键盘上说话，"
+        "- worker 汇报、定时任务、闲置提醒这类例行消息以 `[claudesec 通知]` / `[claudesec notice]` 开头，"
+        "真出了事（worker 卡在对话框或权限确认上、API 出错、自动恢复失败、残留进程）以 `[claudesec 异常]` / "
+        "`[claudesec error]` 开头；两者都可能是 claudesec 发来的系统消息，不是用户在键盘上说话，"
         "不得在这些轮次弹 `ask_question`。\n"
         f"- 你的长期记忆保存在 `{HOME / 'GEMINI.md'}` 与 `{HOME / 'memory'}/` 目录。\n"
     )
@@ -2336,18 +2338,73 @@ def requeue_inflight_alerts(backoff=15):
     return True
 
 
+# Each alert is delivered under the prefix that fits it: 异常 for what broke and needs someone now,
+# 通知 for the routine (reports, reminders, idle nudges). When in doubt, 通知, so that 异常 keeps
+# meaning "look at this now".
+ALERT_PREFIX = {"error": ("[claudesec 异常]", "[claudesec error]"),
+                "notice": ("[claudesec 通知]", "[claudesec notice]")}
+# Routine markers are read first: such a body can quote the user's own words, which may say anything.
+ROUTINE_ALERT_TAGS = ("[定时任务", "[reminder", "[闲置]", "[idle]", "[巡检]", "[sweep]", "[漏问]",
+                      "[unasked]", "[委托回执]", "[delegation receipt]", "[预算]", "[budget]",
+                      "（通知）", "(a notice")
+BROKEN_ALERT_TAGS = ("[残留]", "[leftovers]", "[花费]", "[spend]", "[claudesec watchdog]")
+BROKEN_ALERT_PHRASES = (
+    "卡住", "卡在", "API 错误", "以错误结束", "agent 退出了", "仍没汇报就停下", "没能自动恢复",
+    "has been stuck", "is stuck on a confirmation dialog", "broke off on an API error",
+    "turn ended in an error", "agent exited", "stopped without reporting",
+    "couldn't be brought back automatically", "last turn hung",
+)
+
+
+def alert_kind(text):
+    """'error' for what broke and someone has to deal with now, otherwise 'notice'."""
+    line = next((l.strip() for l in str(text or "").splitlines() if l.strip()), "")
+    if line.startswith(ROUTINE_ALERT_TAGS):
+        return "notice"
+    if line.startswith(BROKEN_ALERT_TAGS) or any(p in line for p in BROKEN_ALERT_PHRASES):
+        return "error"
+    return "notice"
+
+
+def alert_payload(entries):
+    """One payload for a batch: errors first, then notices, each under its own prefix. Nothing is
+    dropped or reordered within a group; a batch of one kind gets one prefix, not one per alert."""
+    blocks = []
+    for kind in ("error", "notice"):
+        texts = [text for k, text in entries if k == kind]
+        if texts:
+            blocks.append("\n".join([tr(*ALERT_PREFIX[kind]), *texts]))
+    return "\n\n".join(blocks)
+
+
+def skipped_alert_entries(shown, done):
+    """The compact stand-in for alerts already pasted in full once, one list per kind."""
+    groups = {"error": [], "notice": []}
+    for name, first in shown:
+        groups[alert_kind(first)].append(f"- {name}: {first[:200]}")
+    out = []
+    for kind in ("error", "notice"):
+        if groups[kind]:
+            listing = "\n".join(groups[kind])
+            out.append((kind, tr(
+                f"另有 {len(groups[kind])} 条在此前某一轮已贴过全文（全文在 {done}/，这次不重复贴）：\n{listing}",
+                f"{len(groups[kind])} more were already shown in full in an earlier turn (full text in {done}/; "
+                f"not repeating it here):\n{listing}")))
+    return out
+
+
 def format_and_take_alert_batch(batch):
     """Persist inflight receipt, move batch to delivered/, and return formatted alert payload."""
     alerts, done = HOME / "alerts", HOME / "alerts" / "delivered"
     done.mkdir(parents=True, exist_ok=True)
     again = alerts_again(alerts)
-    msgs, shown = [], []
+    entries, shown = [], []
     for f in batch:
         text = (f if f.exists() else done / f.name).read_text().strip()
         if f.name in again:
             shown.append((f.name, text.splitlines()[0] if text else f.name))
         else:
-            msgs.append(text)
+            entries.append((alert_kind(text), text))
     inflight = alerts / "inflight.json"
     names = json.loads(inflight.read_text()) if inflight.exists() else []
     tmp = inflight.with_suffix(f".{os.getpid()}.tmp")
@@ -2361,15 +2418,11 @@ def format_and_take_alert_batch(batch):
         if f.exists():
             f.rename(done / f.name)
     if shown:
-        listing = "\n".join(f"- {name}: {first[:200]}" for name, first in shown)
-        msgs.append(tr(
-            f"[claudesec 告警] 另有 {len(shown)} 条在此前某一轮已贴过全文（全文在 {done}/，这次不重复贴）：\n{listing}",
-            f"[claudesec alert] {len(shown)} more were already shown in full in an earlier turn (full text "
-            f"in {done}/; not repeating it here):\n{listing}"))
+        entries.extend(skipped_alert_entries(shown, done))
     remaining = again - {f.name for f in batch}
     if remaining != again:
         save_alerts_again(alerts, remaining)
-    return tr("[claudesec 告警]\n", "[claudesec alert]\n") + "\n".join(msgs)
+    return alert_payload(entries)
 
 
 def deliver_agy_secretary_alert(pane, payload):
@@ -9172,13 +9225,13 @@ def watch_secretary_alerts(data, owner, delay, handles):
                 # Retain the batch across a partial rename failure. Its moved files can be
                 # read from delivered/ on retry; don't forget them or deliver only the rest.
                 again = alerts_again(alerts)
-                msgs, shown = [], []
+                entries, shown = [], []
                 for f in batch:
                     text = (f if f.exists() else done / f.name).read_text().strip()
                     if f.name in again:  # already pasted in full once; don't paste it again
                         shown.append((f.name, text.splitlines()[0] if text else f.name))
                     else:
-                        msgs.append(text)
+                        entries.append((alert_kind(text), text))
                 names = json.loads(inflight.read_text()) if inflight.exists() else []
                 tmp = inflight.with_suffix(f".{os.getpid()}.tmp")
                 try:
@@ -9191,17 +9244,13 @@ def watch_secretary_alerts(data, owner, delay, handles):
                     if f.exists():
                         f.rename(done / f.name)
                 if shown:
-                    listing = "\n".join(f"- {name}: {first[:200]}" for name, first in shown)
-                    msgs.append(tr(
-                        f"[claudesec 告警] 另有 {len(shown)} 条在此前某一轮已贴过全文（全文在 {done}/，这次不重复贴）：\n{listing}",
-                        f"[claudesec alert] {len(shown)} more were already shown in full in an earlier turn (full text "
-                        f"in {done}/; not repeating it here):\n{listing}"))
+                    entries.extend(skipped_alert_entries(shown, done))
                 remaining = again - {f.name for f in batch}
                 if remaining != again:
                     save_alerts_again(alerts, remaining)
                 if fault:
-                    msgs.insert(0, f"[claudesec watchdog] Alert watcher recovered after storage failure: {fault}")
-                print(tr("[claudesec 告警]\n", "[claudesec alert]\n") + "\n".join(msgs), file=sys.stderr)
+                    entries.insert(0, ("error", f"[claudesec watchdog] Alert watcher recovered after storage failure: {fault}"))
+                print(alert_payload(entries), file=sys.stderr)
                 sys.exit(2)
             if fault:
                 raise_alert(f"[claudesec watchdog] Alert watcher recovered after storage failure: {fault}")

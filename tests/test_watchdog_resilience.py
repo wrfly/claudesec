@@ -200,7 +200,7 @@ class Health(Base):
 
     def test_user_prompt_hook_passes_repair_note_even_for_non_user_turns(self):
         self.cs.ensure_reminder_checker = lambda: "[claudesec watchdog] restarted only it"
-        self.cs.hook_input = lambda: {"prompt": "[claudesec alert] ..."}
+        self.cs.hook_input = lambda: {"prompt": "[claudesec notice] ..."}
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.cs.hook_secretary_prompt()
         payload = json.loads(out.getvalue())["hookSpecificOutput"]

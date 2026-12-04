@@ -353,6 +353,34 @@ class DualModeSecretary(AgyBase):
             sys.stdin = old_in
         self.assertTrue(any("cw" in a for a in self.alerts))
 
+    def test_rollback_from_agy_to_claude_recovers_claude_session_and_inflight_alerts(self):
+        # Prior Claude Code secretary transcript exists under claude_project(HOME)
+        proj = self.cs.claude_project(self.home.resolve())
+        proj.mkdir(parents=True, exist_ok=True)
+        (proj / "claude-sec-old.jsonl").write_text(
+            json.dumps({"type": "custom-title", "customTitle": "secretary"}, separators=(",", ":")) + "\n"
+            + json.dumps({"type": "user", "message": {"content": "hi"}}, separators=(",", ":")) + "\n"
+        )
+        # Active agy secretary session recorded in secretary.session + mid-turn inflight alert
+        make_agy_db(self.cs.agy_dir() / "conversations" / "agy-sec-1.db",
+                    [(1527, "gemini-4-hydrogen-low", time.time(), 1000, 10, 0, "r1")])
+        (self.home / "secretary.session").write_text("agy-sec-1\n")
+        alerts = self.home / "alerts"
+        (alerts / "delivered").mkdir(parents=True, exist_ok=True)
+        (alerts / "delivered" / "pending-w.txt").write_text("worker w DONE")
+        (alerts / "inflight.json").write_text(json.dumps(["pending-w.txt"]))
+
+        # Switch config back to claude: secretary_resume_id must recover claude-sec-old instead of exiting
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "claude"}))
+        sid, stale = self.cs.secretary_resume_id("secretary")
+        self.assertEqual(sid, "claude-sec-old")
+        self.assertEqual(stale, "agy-sec-1")
+
+        # Requeueing inflight alerts restores them to alerts/ without backoff
+        self.assertTrue(self.cs.requeue_inflight_alerts(backoff=0))
+        self.assertTrue((alerts / "pending-w.txt").exists())
+        self.assertFalse((alerts / "inflight.json").exists())
+
 
 class AgyUsageQuotaAndCost(AgyBase):
     def test_protobuf_usage_cache_hit_rate_quota_and_usd(self):

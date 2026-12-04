@@ -554,6 +554,10 @@ def cmd_start(args):
             # The replacement waits for these old processes in cmd_run: this caller may be a Bash
             # of the old secretary and die on respawn, so waiting after respawn here is too late.
             holders = secretary_holders()
+            if secretary_agent() == "claude":
+                agy_h = agy_secretary_holder()
+                if agy_h:
+                    holders = [*holders, agy_h]
             wait_for = []
             for s in holders:
                 if s.get("pid") and claude_session_pane(s) == pane:
@@ -2553,6 +2557,13 @@ def run_secretary(args):
         return
     retire_secretary_jobs()
     refuse_secretary_conflicts(os.environ.get("TMUX_PANE"), include_here=True)
+    # Rolling back from an agy secretary: requeue any alerts it held mid-turn and clear its state file.
+    prev_sid = None
+    with contextlib.suppress(OSError):
+        prev_sid = (HOME / "secretary.session").read_text().strip() or None
+    if (HOME / AGY_SEC_STATE).exists() or (prev_sid and agy_conversation_exists(prev_sid)):
+        requeue_inflight_alerts(backoff=0)
+        (HOME / AGY_SEC_STATE).unlink(missing_ok=True)
     HOME.mkdir(parents=True, exist_ok=True)
     if not (HOME / "queue.md").exists():
         (HOME / "queue.md").write_text(queue_template())
@@ -2741,9 +2752,12 @@ def secretary_resume_id(name):
     if recorded:
         conversation = has_conversation(recorded)
         if conversation is None:
-            sys.exit(f"claudesec: cannot read secretary transcript {recorded} under {claude_dir()}/projects; "
-                     "check CLAUDE_CONFIG_DIR / claude_config_dir. The session marker was kept; nothing was started. "
-                     "If you confirm the old conversation is abandoned, use claudesec --new.")
+            if agy_conversation_exists(recorded):
+                conversation = False  # switching back from agy secretary: recover last Claude transcript
+            else:
+                sys.exit(f"claudesec: cannot read secretary transcript {recorded} under {claude_dir()}/projects; "
+                         "check CLAUDE_CONFIG_DIR / claude_config_dir. The session marker was kept; nothing was started. "
+                         "If you confirm the old conversation is abandoned, use claudesec --new.")
         if conversation:
             return recorded, None
     def mtime(p):

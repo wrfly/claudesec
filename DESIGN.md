@@ -294,6 +294,21 @@ watcher 只在 SessionStart、Stop、StopFailure 时挂上，所以一轮没有�
 - 秘书 idle 至少 2 分钟、有告警等了 2 分钟以上、没有 watcher 在跑（watcher 拿到锁后写 `watch.pid`）→ 往秘书窗口打一行
   `[claudesec] 告警监听断了…直接结束这一轮`，这一轮结束的 Stop 挂上 watcher，告警随即送到。输入框里有用户没发的草稿就不打，
   等用户那条消息的 Stop。以 `[claudesec` 开头，UserPromptSubmit 不把它当用户说话。
+一个状态目录只允许有一个 `claudesec run`。`run.pid` 只记最新的那一个，所以更早遗留的 run 对「按 pid 文件找」的逻辑完全不可见：
+12-04 `--restart` 只等了它能点名的进程，15:53 那个旧 run 活着又占着锁，重启后投递依旧堵着，直到用户手工 `kill`。
+现在启动时扫 `/proc` 找出同一 `CLAUDESEC_HOME` 的所有 `claudesec run`（不看 `run.pid`，home 按解析后的真实路径比较）：
+没有 `--replace` 就报错退出、不起第二个；`--restart`（含 session/window 缺失重建）起的 run 带 `--replace`，先建好目录并认领
+`run.pid`（让旧 run 退出时的 `shelve-all` 看到新 run 而放过 worker），再 SIGTERM→SIGKILL 清掉遗留的，清不掉就报错不启动。
+每个信号发出前都重新核对 pid、start ticks、cmdline 与 home——pid 可能已被复用，误杀无关进程比留下一个陈旧 run 更糟。
+别的用户、别的 home 的 run 一律不动。
+
+- watcher 拿着 `watch.lock` 却送不出去：持锁的 `secretary-watch` hook 每 15 秒写 `watch-beat.json`（谁、什么时候最后一次动过告警、
+  写入时的单调时钟；写失败只忽略，不阻塞告警投递），`check_watch` 据此清理：**只认 `/proc/locks` 证明的持锁者（兼容 overlayfs
+  时再按 `/proc/<pid>/fd` 核对同设备同 inode），且必须是同一个 pid 和同一份 start ticks**（心跳文件本身不算证据：它会比写入者
+  活得久，里面的 pid 未必持有锁）；判定用单调时钟量「这份心跳内容多久没变」，而不是墙钟——墙钟跳变不能让刚心跳过的 watcher 变成陈旧；
+  心跳读不出或写失败一律当作「没有证据」，不发信号；确认是 claudesec 自己的进程（`secretary-watch` hook，或不是当前 run 的旧
+  `claudesec run`）才动手，且每次 SIGTERM/SIGKILL 前都重新核对 pid+start+cmdline，pid 被复用就停手。正在被 `--wait-pid` 等的旧
+  run 不动；若持锁的就是当前 run 自己（杀掉会连秘书一起停），不杀，改发提示让用户 `claudesec --restart`。
 同一种办法 10 分钟内只用一次。「别打扰我」不影响：定时任务照样送到秘书，只是秘书不告诉用户。
 检查器跟秘书一起活好几天，以前改了 claudesec 要重启秘书才生效；现在它发现 `bin/claudesec` 变了、新文件能编译，就 exec 成新代码。
 

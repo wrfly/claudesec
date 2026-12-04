@@ -176,7 +176,7 @@ class TtadkSecretary(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             self.cs.main()
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")
-        self.assertIn(" run --secretary-agent ttadk", respawn[-1], respawn)
+        self.assertIn(" run --replace --secretary-agent ttadk", respawn[-1], respawn)
 
 
 if __name__ == "__main__":

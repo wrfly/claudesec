@@ -238,7 +238,7 @@ class Agents(unittest.TestCase):
             self.assertNotIn("<!-- ", self.cs.render_prompt((self.cs.PROMPTS / prompt).read_text()), prompt)
 
     def test_delegate_agents_in_config_order(self):
-        self.assertEqual(self.cs.delegate_agents(), ["cursor", "ttadk", "codex"])
+        self.assertEqual(self.cs.delegate_agents(), ["cursor", "ttadk", "codex", "agy"])
         (self.home / "config.json").write_text(json.dumps({"delegate_agent": "cursor"}))
         self.assertEqual(self.cs.delegate_agents()[0], "cursor")
         (self.home / "config.json").write_text(json.dumps({"delegate_agent": "claude", "delegate_model": "gpt-5.6-sol"}))
@@ -247,7 +247,7 @@ class Agents(unittest.TestCase):
         self.assertIn("ttadk", self.cs.delegate_agents())  # Claude Code, reporting by command when delegated
         (self.home / "config.json").write_text(json.dumps({"delegate_agent": "ttadk",
                                                            "delegate_model": "deepseek-v4.1-flash"}))
-        self.assertEqual(self.cs.delegate_agents(), ["ttadk", "codex", "cursor"])
+        self.assertEqual(self.cs.delegate_agents(), ["ttadk", "agy", "codex", "cursor"])
 
     def test_session_start_records_the_id_and_hands_over_the_rules(self):
         self.workers(c={"status": "STARTING", "agent": "codex", "window": "@1", "dir": "/tmp", "task": "t"})

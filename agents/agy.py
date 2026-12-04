@@ -1,0 +1,456 @@
+# Antigravity CLI (`agy`) workers and shared helpers: protobuf usage parsing from per-conversation
+# SQLite DBs, named-group ~/.gemini/config/hooks.json installation, and cached weekly quota lookup.
+# Loaded into bin/claudesec (see agents/README.md).
+
+AGY_UP = re.compile(r"\? for shortcuts|(?:ctrl\+c|esc) to (?:interrupt|cancel)", re.I)
+AGY_TRUST = re.compile(r"Do you trust|Trust this (?:folder|workspace|directory)", re.I)
+AGY_AT_WORK = {"STARTING", "PROGRESS"}
+AGY_QUOTA_FILE = "agy-quota.json"
+AGY_QUOTA_TTL = 120
+_agy_quota_refreshing = threading.Lock()
+
+
+def agy_dir():
+    return Path(os.environ.get("AGY_DATA_DIR") or Path.home() / ".gemini" / "antigravity-cli")
+
+
+def agy_config_dir():
+    return Path(os.environ.get("AGY_CONFIG_DIR") or Path.home() / ".gemini" / "config")
+
+
+def agy_hooks_file():
+    agent = AGENTS.get("agy")
+    return agent.hooks_file() if agent else agy_config_dir() / "hooks.json"
+
+
+def install_agy_hook_group(group_name, group_spec):
+    """Write one named hook group into agy's ~/.gemini/config/hooks.json without touching other
+    groups (user hooks, or the other claudesec group). Backs up before changing."""
+    path = agy_hooks_file()
+    if not path:
+        return
+    old = path.read_text() if path.exists() else ""
+    conf = json.loads(old) if old.strip() else {}
+    if not isinstance(conf, dict):
+        conf = {}
+    conf[group_name] = group_spec
+    new = json.dumps(conf, indent=2, ensure_ascii=False) + "\n"
+    if new == old:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if old:
+        (path.parent / f"{path.name}.bak-claudesec-{int(time.time())}").write_text(old)
+    tmp = path.with_suffix(".claudesec-tmp")
+    tmp.write_text(new)
+    tmp.replace(path)
+
+
+def agy_busy(but=None):
+    alive = alive_windows()
+    return sorted(n for n, w in read_registry()[1].items()
+                  if w.get("agent") == "agy" and n != but and w["status"] in AGY_AT_WORK and w.get("window") in alive)
+
+
+def agy_limit():
+    value = config().get("agy_max_running")
+    if value is None or str(value).lower() == "auto":
+        return 4
+    return int(value)
+
+
+def agy_conversation_db(sid):
+    if not sid:
+        return None
+    p = agy_dir() / "conversations" / f"{sid}.db"
+    return p if p.is_file() else None
+
+
+def agy_conversation_exists(sid):
+    return agy_conversation_db(sid) is not None
+
+
+def _agy_pb_decode(buf):
+    """Minimal protobuf wire decoder returning [(field_number, wire_type, value)] or None on malformed data."""
+    if not buf:
+        return []
+    i, n, out = 0, len(buf), []
+    while i < n:
+        tag = shift = 0
+        while i < n:
+            b = buf[i]
+            i += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift > 63:
+                return None
+        fn, wt = tag >> 3, tag & 7
+        if fn <= 0:
+            return None
+        if wt == 0:
+            val = shift = 0
+            while i < n:
+                b = buf[i]
+                i += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return None
+            out.append((fn, 0, val))
+        elif wt == 1:
+            if i + 8 > n:
+                return None
+            out.append((fn, 1, int.from_bytes(buf[i:i + 8], "little")))
+            i += 8
+        elif wt == 2:
+            ln = shift = 0
+            while i < n:
+                b = buf[i]
+                i += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return None
+            if i + ln > n:
+                return None
+            out.append((fn, 2, buf[i:i + ln]))
+            i += ln
+        elif wt == 5:
+            if i + 4 > n:
+                return None
+            out.append((fn, 5, int.from_bytes(buf[i:i + 4], "little")))
+            i += 4
+        else:
+            return None
+    return out
+
+
+def _agy_pb_str(b):
+    if not isinstance(b, (bytes, bytearray)) or not b:
+        return ""
+    try:
+        s = b.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    return s if all(32 <= ord(ch) < 127 for ch in s) else ""
+
+
+def _agy_model_map(conn):
+    """Map numeric model enum (gen_metadata f1.f4.f1) -> model slug (f3.f28, fallback f1.f19)."""
+    models = {}
+    with contextlib.suppress(sqlite3.Error):
+        for (blob,) in conn.execute("SELECT data FROM gen_metadata WHERE data IS NOT NULL"):
+            top = _agy_pb_decode(blob)
+            if not top:
+                continue
+            by_fn = {}
+            for fn, wt, val in top:
+                if wt == 2 and fn in (1, 3):
+                    by_fn[fn] = val
+            enum_id, slug = None, ""
+            if 1 in by_fn:
+                f1 = _agy_pb_decode(by_fn[1]) or []
+                for fn, wt, val in f1:
+                    if fn == 4 and wt == 2:
+                        for ufn, uwt, uval in (_agy_pb_decode(val) or []):
+                            if ufn == 1 and uwt == 0:
+                                enum_id = uval
+                    elif fn == 19 and wt == 2 and not slug:
+                        slug = _agy_pb_str(val)
+            if 3 in by_fn:
+                for fn, wt, val in (_agy_pb_decode(by_fn[3]) or []):
+                    if fn == 28 and wt == 2:
+                        s = _agy_pb_str(val)
+                        if s:
+                            slug = s
+            if enum_id is not None and slug:
+                models[enum_id] = slug
+    return models
+
+
+def agy_db_buckets(path, cached=None):
+    """Read per-hour/model token buckets from an agy conversation SQLite DB, cached by mtime+size.
+    Matches file_usage()'s bucket shape: {hour|model|standard: [input, 0, 0, cache_read, output]}."""
+    st = path.stat()
+    wal = path.with_name(path.name + "-wal")
+    wal_sig = (wal.stat().st_mtime_ns, wal.stat().st_size) if wal.exists() else (0, 0)
+    sig = [st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1]]
+    if cached and cached.get("sig") == sig:
+        return cached
+    buckets = {}
+    seen_resp = set()
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
+        models = _agy_model_map(conn)
+        for (meta,) in conn.execute("SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx"):
+            mfs = _agy_pb_decode(meta)
+            if not mfs:
+                continue
+            ts_sec, usage_blob = None, None
+            for fn, wt, val in mfs:
+                if fn == 1 and wt == 2 and ts_sec is None:
+                    for tfn, twt, tval in (_agy_pb_decode(val) or []):
+                        if tfn == 1 and twt == 0:
+                            ts_sec = tval
+                            break
+                elif fn == 9 and wt == 2:
+                    usage_blob = val
+            if not usage_blob:
+                continue
+            ufs = _agy_pb_decode(usage_blob)
+            if not ufs:
+                continue
+            enum_id, inp, out, cache_read, resp_id = None, 0, 0, 0, None
+            for fn, wt, val in ufs:
+                if wt == 0:
+                    if fn == 1:
+                        enum_id = val
+                    elif fn == 2:
+                        inp = val
+                    elif fn == 3:
+                        out = val
+                    elif fn == 5:
+                        cache_read = val
+                elif wt == 2 and fn == 7:
+                    resp_id = val
+            if resp_id:
+                if resp_id in seen_resp:
+                    continue
+                seen_resp.add(resp_id)
+            if not (inp or out or cache_read):
+                continue
+            model = models.get(enum_id) or (f"agy-model-{enum_id}" if enum_id is not None else "agy")
+            hour = (dt.datetime.fromtimestamp(ts_sec, tz=dt.timezone.utc).astimezone().strftime("%Y-%m-%dT%H")
+                    if ts_sec else "unknown")
+            key = f"{hour}|{model}|standard"
+            prev = buckets.get(key, [0] * USAGE_PARTS)
+            buckets[key] = [prev[0] + inp, prev[1], prev[2], prev[3] + cache_read, prev[4] + out]
+    except sqlite3.Error:
+        return cached or {"sig": sig, "buckets": {}}
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+    return {"sig": sig, "buckets": buckets}
+
+
+def parse_agy_usage_json(raw):
+    """Parse `agy usage --json` stdout into a compact list of quota buckets."""
+    data = json.loads(raw)
+    groups = (((data.get("command") or {}).get("data") or {}).get("groups") or [])
+    out = []
+    for g in groups:
+        gname = g.get("name") or ""
+        for b in g.get("buckets") or []:
+            frac = b.get("remaining_fraction")
+            if frac is None:
+                continue
+            out.append({
+                "group": gname,
+                "id": b.get("id") or "",
+                "window": b.get("window") or "",
+                "remaining": float(frac),
+                "reset_time": b.get("reset_time") or "",
+            })
+    return out
+
+
+def refresh_agy_quota():
+    """Run `agy usage --json` and write HOME/agy-quota.json. Returns the parsed record or None."""
+    if not shutil.which("agy"):
+        return None
+    try:
+        r = subprocess.run(["agy", "usage", "--json"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        buckets = parse_agy_usage_json(r.stdout)
+        rec = {"fetched_at": time.time(), "buckets": buckets}
+        path = HOME / AGY_QUOTA_FILE
+        tmp = path.with_name(f".{AGY_QUOTA_FILE}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False))
+        os.replace(tmp, path)
+        return rec
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def agy_quota(max_age=AGY_QUOTA_TTL, blocking=False):
+    """Cached `agy usage --json` buckets. Non-blocking mode returns stale cache immediately and
+    refreshes in a background thread so dashboard redraws never stall."""
+    path = HOME / AGY_QUOTA_FILE
+    rec = None
+    with contextlib.suppress(OSError, ValueError):
+        rec = json.loads(path.read_text())
+    fresh = bool(rec and time.time() - float(rec.get("fetched_at") or 0) < max_age)
+    if fresh:
+        return rec
+    if blocking:
+        return refresh_agy_quota() or rec
+    if shutil.which("agy") and _agy_quota_refreshing.acquire(blocking=False):
+        def _run():
+            try:
+                refresh_agy_quota()
+            finally:
+                _agy_quota_refreshing.release()
+        threading.Thread(target=_run, daemon=True).start()
+    return rec
+
+
+def format_reset_left(reset_iso, now_dt=None):
+    if not reset_iso:
+        return ""
+    try:
+        target = dt.datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
+        if target.year < 2000:  # epoch 0 sentinel: window has not started yet
+            return ""
+        now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
+        secs = int((target - now_dt).total_seconds())
+    except ValueError:
+        return ""
+    if secs <= 0:
+        return tr("即将重置", "resetting")
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days:
+        return f"{days}d{hours}h"
+    if hours:
+        return f"{hours}h{mins}m"
+    return f"{mins}m"
+
+
+def _agy_short_window(window):
+    w = str(window or "").lower()
+    return "7d" if w == "weekly" else w
+
+
+def agy_quota_summary(quota=None, now_dt=None):
+    """Compact summary string like '71% (6d22h)' or '5h 98% (4h45m) / 7d 99% (6d23h)', or ''."""
+    rec = quota if quota is not None else agy_quota(blocking=False)
+    buckets = (rec or {}).get("buckets") or []
+    if not buckets:
+        return ""
+    groups = {}
+    for b in buckets:
+        groups.setdefault(b.get("group") or "", []).append(b)
+    # Prefer groups with active usage (or reset timer started); fall back to the first group.
+    active = {g: bs for g, bs in groups.items()
+              if any(float(b.get("remaining", 1)) < 0.999 or format_reset_left(b.get("reset_time", ""), now_dt=now_dt)
+                     for b in bs)}
+    chosen = active or {next(iter(groups)): next(iter(groups.values()))}
+    out = []
+    multi_group = len(chosen) > 1
+    for gname, bs in chosen.items():
+        # Order shorter window (5h) before weekly (7d)
+        ordered = sorted(bs, key=lambda b: (1 if str(b.get("window", "")).lower() == "weekly" else 0, b.get("id", "")))
+        win_parts = []
+        for b in ordered:
+            pct = max(0, min(100, round(float(b.get("remaining", 0)) * 100)))
+            left = format_reset_left(b.get("reset_time", ""), now_dt=now_dt)
+            wlabel = _agy_short_window(b.get("window", "")) if len(ordered) > 1 else ""
+            prefix = f"{wlabel} " if wlabel else ""
+            win_parts.append(f"{prefix}{pct}%" + (f" ({left})" if left else ""))
+        joined = " / ".join(win_parts)
+        if multi_group and gname:
+            short_g = gname.split()[0]
+            out.append(f"{short_g}: {joined}")
+        else:
+            out.append(joined)
+    return " · ".join(out)
+
+
+@register_agent
+class Agy(Agent):
+    name, label, describe = "agy", "Antigravity", "Antigravity CLI（agy）"
+    commands = ("agy",)
+    model_key = "agy_worker_model"
+    resume_cmd = "agy --resume"
+    interrupt_key = "C-c"
+    send_busy = "queued until its turn ends"
+    protocol = "agy"
+    hook_events = {"SessionStart": "start", "PreInvocation": "prompt", "Stop": "stop"}
+    has_usage = True
+    nags = 1
+    up = AGY_UP
+    up_after = 2
+
+    def lacking(self):
+        d = agy_dir()
+        if (d / "antigravity-oauth-token").exists() or (d / "settings.json").exists() \
+                or (d / "conversation_summaries.db").exists() or os.environ.get("GEMINI_API_KEY"):
+            return ""
+        return tr(f"agy 未登录（没有 {d}/antigravity-oauth-token）",
+                  f"agy isn't logged in (no {d}/antigravity-oauth-token)")
+
+    def room(self, what, but=None, prefix=""):
+        limit = agy_limit()
+        busy = agy_busy(but)
+        if limit and len(busy) >= limit:
+            sys.exit(f"{prefix}{what}: {len(busy)} Antigravity workers are already at work ({', '.join(busy)}), "
+                     f"the limit (agy_max_running in config.json) is {limit}. Wait for one to finish.")
+
+    def status_note(self):
+        note = (tr(f" · 在跑 {len(agy_busy())}/{agy_limit()}", f" · at work {len(agy_busy())}/{agy_limit()}")
+                if agy_limit() else "")
+        q = agy_quota_summary(agy_quota(blocking=False))
+        if q:
+            note += tr(f" · 额度 {q}", f" · quota {q}")
+        return note
+
+    def command(self, name, model, d, cfg, resume=None, prompt=True):
+        args = ["agy"]
+        if model not in (None, "default"):
+            args += ["--model", model]
+        args += [str(a) for a in (cfg.get("agy_args") if cfg.get("agy_args") is not None else ["--mode", "auto"])]
+        if resume:
+            args += ["--resume", resume]
+        if prompt:
+            args += ["-i", pointer_message(d / "initial.md")]
+        return self.env(name) + " ".join(shlex.quote(a) for a in args)
+
+    def answer_dialog(self, name, target, screen):
+        if AGY_TRUST.search(screen):
+            tmux("send-keys", "-t", target, "Enter", check=False)
+            time.sleep(1)
+            return True
+        return False
+
+    def interrupt(self, name, w):
+        (worker_dir(name) / "interrupted").write_text(now())
+        return super().interrupt(name, w)
+
+    def conversation_exists(self, sid):
+        return agy_conversation_exists(sid)
+
+    def hooks_file(self):
+        return agy_config_dir() / "hooks.json"
+
+    def install(self):
+        """Manage the named 'claudesec-worker' group inside ~/.gemini/config/hooks.json."""
+        spec = {}
+        for event, kind in self.hook_events.items():
+            cmd = (f'[ -z "${{CLAUDESEC_WORKER:-}}" ] || '
+                   f'{shlex.quote(str(SELF))} hook agent-{kind} {self.protocol}')
+            spec[event] = [{"type": "command", "command": cmd}]
+        install_agy_hook_group("claudesec-worker", spec)
+
+    def session_id(self, data):
+        return data.get("conversationId") or data.get("session_id")
+
+    def start_reply(self, rules):
+        return {"injectSteps": [{"systemMessage": {"systemMessage": rules}}]}
+
+    def stop_event(self, data):
+        reason = str(data.get("terminationReason") or "")
+        status = "error" if reason == "ERROR" else "aborted" if reason == "USER_CANCELED" else "completed"
+        return status, 1 if data.get("continuationActive") else 0
+
+    def stop_reply(self, reminder=None):
+        return {"decision": "continue", "reason": reminder} if reminder else {}

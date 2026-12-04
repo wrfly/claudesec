@@ -30,9 +30,13 @@ def load(home):
     mod.claude_json = lambda h=Path(home): h / "claude-code.json"
     # nor at this machine's Cursor CLI: its model list (no list: no model is refused) and the
     # bottom bar of whatever tmux window shares a test's window id
-    mod.unstubbed = {"cursor_models": mod.cursor_models, "cursor_running_model": mod.cursor_running_model}
+    mod.unstubbed = {"cursor_models": mod.cursor_models, "cursor_running_model": mod.cursor_running_model,
+                     "agy_dir": mod.agy_dir, "agy_config_dir": mod.agy_config_dir, "agy_quota": mod.agy_quota}
     mod.cursor_models = lambda: {}
     mod.cursor_running_model = lambda window: None
+    mod.agy_dir = lambda h=Path(home): h / "agy-data"
+    mod.agy_config_dir = lambda h=Path(home): h / "agy-config"
+    mod.agy_quota = lambda *a, **kw: None
     return mod
 
 

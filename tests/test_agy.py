@@ -381,6 +381,22 @@ class DualModeSecretary(AgyBase):
         self.assertTrue((alerts / "pending-w.txt").exists())
         self.assertFalse((alerts / "inflight.json").exists())
 
+    def test_cmd_status_prints_spend_and_reminders_in_default_claude_mode(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en"}))
+        self.cs.spend_today_line = lambda **kw: "Spent today: secretary $1.2 · everything $3.4"
+        (self.home / "reminders.json").write_text(json.dumps({
+            "next_id": 2,
+            "items": [{"id": "r1", "due": "2099-01-01T09:00:00+00:00", "target": "secretary",
+                       "text": "check release", "every": None, "status": "pending",
+                       "created_at": "2026-12-04T00:00:00+00:00"}],
+        }))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.cs.cmd_status(None)
+        text = out.getvalue()
+        self.assertIn("Spent today: secretary $1.2 · everything $3.4", text)
+        self.assertIn("check release", text)
+
 
 class AgyUsageQuotaAndCost(AgyBase):
     def test_protobuf_usage_cache_hit_rate_quota_and_usd(self):

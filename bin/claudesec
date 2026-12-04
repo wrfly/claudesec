@@ -5939,6 +5939,9 @@ def cmd_status(args):
                          (w.get("shelf_summary") or w.get("last_summary") or "").replace("\n", " ")[:60]))
         print_rows(rows)
     spend = spend_today_line(blocking_quota=not (HOME / "agy-quota.json").exists())
+    if spend:
+        print("\n" + spend)
+    print_reminders()
     items = open_notices()
     if items:
         print(tr("\n待办事项（要用户去做的事；claudesec notice done 编号）：", "\nTo do (for the user; claudesec notice done N):"))

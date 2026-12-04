@@ -339,13 +339,13 @@ def _read_quota_fallback():
     return None
 
 
-def _fmt_quota_item(lbl, rem_pct, dur, cells, use_color):
-    qc = "32" if rem_pct >= 40 else ("33" if rem_pct >= 15 else "31")
-    ps = _fmt_pct(rem_pct)
+def _fmt_quota_item(lbl, used_pct, dur, cells, use_color):
+    qc = "32" if used_pct < 60 else ("33" if used_pct < 85 else "31")
+    ps = _fmt_pct(used_pct)
     p_parts = [f"{lbl} "]
     a_parts = [_c(f"{lbl} ", "2", use_color)]
     if cells > 0:
-        filled = min(cells, max(0, int(rem_pct / 100.0 * cells + 0.5)))
+        filled = min(cells, max(0, int(used_pct / 100.0 * cells + 0.5)))
         bar = "▰" * filled
         rest = "▱" * (cells - filled)
         p_parts.append(bar + rest + " ")
@@ -385,13 +385,13 @@ def _pick_quota_buckets(quota, model_id):
     for k, v in chosen[:2]:
         kl = k.lower()
         lbl = "7d" if "weekly" in kl else ("5h" if "5h" in kl else k)
-        rem_pct = max(0.0, min(100.0, float(v["remaining_fraction"]) * 100.0))
+        used_pct = max(0.0, min(100.0, (1.0 - float(v["remaining_fraction"])) * 100.0))
         secs = v.get("reset_in_seconds")
         if secs is None and v.get("reset_time"):
             with contextlib.suppress(ValueError):
                 target = dt.datetime.fromisoformat(str(v["reset_time"]).replace("Z", "+00:00"))
                 secs = max(0, int((target - dt.datetime.now(dt.timezone.utc)).total_seconds()))
-        out.append((lbl, rem_pct, _fmt_dur(secs or 0)))
+        out.append((lbl, used_pct, _fmt_dur(secs or 0)))
     return out
 
 

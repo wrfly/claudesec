@@ -847,11 +847,9 @@ class AgyUsageQuotaAndCost(AgyBase):
                 self.assertIn("ctx 22%", lines[0])
                 self.assertIn("⛁ 90%", lines[0])
                 self.assertNotIn("task", lines[0])  # secretary watch task subtracted out
-                # Line 2: 5h/7d quota bars + cumulative tokens + cost ($0.885 -> $0.89)
-                self.assertIn("5h ", lines[1])
-                self.assertIn("42% ⟳30m", lines[1])
-                self.assertIn("7d ", lines[1])
-                self.assertIn("71%", lines[1])
+                # Line 2: 5h/7d quota bars (used = 1 - remaining) + cumulative tokens + cost ($0.885 -> $0.89)
+                self.assertIn("5h ▰▰▰▰▰▱▱▱ 58% ⟳30m", lines[1])
+                self.assertIn("7d ▰▰▱▱▱▱▱▱ 29%", lines[1])
                 self.assertIn("↑100k ↓30k ⛁900k", lines[1])
                 self.assertIn("$0.89", lines[1])
 
@@ -864,8 +862,8 @@ class AgyUsageQuotaAndCost(AgyBase):
                 self.assertEqual(len(l87), 2, r87.stdout)
                 self.assertIn("ctx 22%", l87[0])
                 self.assertIn("⛁ 90%", l87[0])
-                self.assertIn("42% ⟳30m", l87[1])
-                self.assertIn("71%", l87[1])
+                self.assertIn("58% ⟳30m", l87[1])
+                self.assertIn("29%", l87[1])
                 self.assertIn("↑100k ↓30k ⛁900k", l87[1])
                 self.assertIn("$0.89", l87[1])
 
@@ -883,8 +881,8 @@ class AgyUsageQuotaAndCost(AgyBase):
                 l3 = r3.stdout.splitlines()
                 self.assertEqual(len(l3), 2, r3.stdout)
                 self.assertIn("⛁ 90%", l3[0])
-                self.assertIn("5h 42% ⟳30m", l3[1])
-                self.assertIn("7d 71%", l3[1])
+                self.assertIn("5h 58% ⟳30m", l3[1])
+                self.assertIn("7d 29%", l3[1])
                 self.assertIn("$1.66", l3[1])
 
                 # Worker mode checks workers/<name>/events-watch.lock (NOT secretary's lock)
@@ -906,8 +904,8 @@ class AgyUsageQuotaAndCost(AgyBase):
                 rw1 = subprocess.run([str(sl_bin)], input=json.dumps(worker_payload),
                                      capture_output=True, text=True, env=worker_env)
                 self.assertIn("1 task", rw1.stdout)
-                self.assertIn("65%", rw1.stdout)
-                self.assertIn("80%", rw1.stdout)
+                self.assertIn("35%", rw1.stdout)
+                self.assertIn("20%", rw1.stdout)
                 # With worker's own watch lock held, task_count=1 IS subtracted
                 w_lock = self.home / "workers" / "w1" / "events-watch.lock"
                 w_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -922,6 +920,47 @@ class AgyUsageQuotaAndCost(AgyBase):
                         fcntl.flock(wlf, fcntl.LOCK_UN)
             finally:
                 fcntl.flock(lf, fcntl.LOCK_UN)
+
+    def test_agy_statusline_quota_used_pct_edges_and_color_thresholds(self):
+        sl_bin = Path(__file__).resolve().parent.parent / "bin" / "claudesec-agy-statusline"
+        color_env = {
+            **{k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "CLAUDESEC_WORKER")},
+            "AGY_DATA_DIR": str(self.cs.agy_dir()),
+            "CLAUDESEC_HOME": str(self.home),
+        }
+
+        def run_case(rem_5h, rem_7d):
+            payload = {
+                "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon"},
+                "terminal_width": 140,
+                "quota": {
+                    "gemini-5h": {"remaining_fraction": rem_5h, "reset_in_seconds": 1800},
+                    "gemini-weekly": {"remaining_fraction": rem_7d, "reset_in_seconds": 500_000},
+                },
+            }
+            r = subprocess.run([str(sl_bin)], input=json.dumps(payload),
+                               capture_output=True, text=True, env=color_env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+        # 0% used (remaining=1.0 -> green, empty bar) and 100% used (remaining=0.0 -> red, full bar)
+        out_edges = run_case(1.0, 0.0)
+        self.assertIn("\033[2m▱▱▱▱▱▱▱▱\033[0m \033[32m0%\033[0m", out_edges)
+        self.assertIn("\033[31m▰▰▰▰▰▰▰▰\033[0m\033[2m\033[0m \033[31m100%\033[0m", out_edges)
+
+        # Out-of-bounds remaining_fraction clamped to 0..100%
+        out_clamped = run_case(1.25, -0.2)
+        self.assertIn("\033[32m0%\033[0m", out_clamped)
+        self.assertIn("\033[31m100%\033[0m", out_clamped)
+
+        # Color thresholds aligned with statusline: <60 green (32), 60..84 yellow (33), >=85 red (31)
+        out_59_60 = run_case(0.41, 0.40)  # 59% used (green), 60% used (yellow)
+        self.assertIn("\033[32m▰▰▰▰▰\033[0m\033[2m▱▱▱\033[0m \033[32m59%\033[0m", out_59_60)
+        self.assertIn("\033[33m▰▰▰▰▰\033[0m\033[2m▱▱▱\033[0m \033[33m60%\033[0m", out_59_60)
+
+        out_84_85 = run_case(0.16, 0.15)  # 84% used (yellow), 85% used (red)
+        self.assertIn("\033[33m▰▰▰▰▰▰▰\033[0m\033[2m▱\033[0m \033[33m84%\033[0m", out_84_85)
+        self.assertIn("\033[31m▰▰▰▰▰▰▰\033[0m\033[2m▱\033[0m \033[31m85%\033[0m", out_84_85)
 
 
 if __name__ == "__main__":

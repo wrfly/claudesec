@@ -315,6 +315,8 @@ class DualModeSecretary(AgyBase):
         files = [repo / "bin" / "claudesec", *sorted((repo / "agents").glob("*.py"))]
         allowed = set(dir(builtins)) | {
             "__file__", "__name__", "__doc__", "__package__", "__spec__", "__cached__", "__class__",
+            # Python 3.14+ (PEP 649) synthesizes these in implicit __annotate__ / class scopes
+            "__classdict__", "__classdictcell__", "__conditional_annotations__",
         }
         top_defs = set()
         tables = {}

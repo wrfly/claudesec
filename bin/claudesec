@@ -204,6 +204,8 @@ DEFAULT_CONFIG = {
     "agy_max_running": 4,
     "agy_worker_events": True,         # an agy worker gets `claudesec send` as an event of its own
                                        # `claudesec watch` (see send_text); false: paste, as before
+    "agy_secretary_statusline": True,  # custom agy statusLine (cache hit rate, tokens, cost, quota; subtracts watch task)
+    "agy_hide_active_items": True,     # hideActiveItems: true via --settings so the routine `claudesec watch` bar stays hidden
     # What `claudesec delegate` starts unless told --agent / --model: the first of these available here.
     "delegate_agent": ["cursor", "ttadk", "codex"],
     "delegate_model": None,           # None: the picked agent's default model
@@ -2546,7 +2548,7 @@ def _save_turn_events(turn_map, who=None):
 
 
 def _clear_delivery_fields(ev):
-    for k in ("delivered_at", "conv", "delivered_via", "flushed",
+    for k in ("delivered_at", "turn_released_at", "conv", "delivered_via", "flushed",
               "delivered_pid", "delivered_proc_start", "turn_claimed"):
         ev.pop(k, None)
 
@@ -2561,8 +2563,7 @@ def _delivery_process_dead(ev):
         return not process_alive(pid)
 
 
-def _event_delivered_ts(ev):
-    raw = ev.get("delivered_at")
+def _event_ts(raw):
     if not raw:
         return None
     with contextlib.suppress(ValueError, TypeError, AttributeError):
@@ -2570,9 +2571,14 @@ def _event_delivered_ts(ev):
     return None
 
 
+def _event_delivered_ts(ev):
+    return _event_ts(ev.get("delivered_at"))
+
+
 def _watch_delivery_fresh(ev, now_t=None):
-    """True only when a flushed watch delivery happened just seconds ago (waking this turn)."""
-    ts = _event_delivered_ts(ev)
+    """True when a flushed watch delivery happened just seconds ago (or was held by an active
+    turn that just reached Stop and released it seconds ago)."""
+    ts = _event_ts(ev.get("turn_released_at")) or _event_delivered_ts(ev)
     if ts is None:
         return False
     now_t = time.time() if now_t is None else now_t
@@ -2624,6 +2630,12 @@ def ack_events(who=None, conv=None, clear_hold=True):
                 continue
             if has_turn:
                 if ev["id"] not in allowed_ids:
+                    # A watch exited while this turn was busy; agy queues its output until Stop
+                    # finishes and wakes the next turn right after. Refresh its freshness clock
+                    # so a >10s busy turn doesn't cause the woken turn to treat it as stale.
+                    if ev.get("delivered_via") == "watch" and not ev.get("turn_claimed"):
+                        ev["turn_released_at"] = now()
+                        write_event(ev, who)
                     continue
             elif (ev.get("delivered_via") == "watch" and not ev.get("turn_claimed")
                   and not _watch_delivery_fresh(ev, now_t) and _delivery_process_dead(ev)):
@@ -2709,7 +2721,10 @@ def prepare_turn_events(who=None, conv=None, first_in_turn=True, take_new=True, 
                 ev.get("delivered_via") == "watch"
                 and ev.get("flushed") is True
                 and not ev.get("turn_claimed")
-                and _watch_delivery_fresh(ev, now_t)
+                and (
+                    _watch_delivery_fresh(ev, now_t)
+                    or (not first_in_turn and conv_key in turn_map)
+                )
             )
             if same_conv and fresh_watch:
                 ev["turn_claimed"] = True
@@ -3272,17 +3287,53 @@ def agy_secretary_env():
     return env
 
 
+def agy_secretary_settings_file(cfg):
+    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems) without touching
+    the user's global ~/.gemini/antigravity-cli/settings.json. Returns Path or None."""
+    settings = {}
+    if not setting_off(cfg.get("agy_hide_active_items", True)):
+        settings["hideActiveItems"] = True
+    if not setting_off(cfg.get("agy_secretary_statusline", True)):
+        sl = SELF.parent / "claudesec-agy-statusline"
+        if sl.exists():
+            settings["statusLine"] = {
+                "type": "command",
+                "command": shlex.quote(str(sl)),
+                "enabled": True,
+                "stack_with_default": False,
+            }
+    if not settings:
+        return None
+    HOME.mkdir(parents=True, exist_ok=True)
+    path = HOME / "agy-secretary-settings.json"
+    new = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    if not path.exists() or path.read_text() != new:
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(new)
+        os.replace(tmp, path)
+    return path
+
+
+def _has_cli_flag(args, flag):
+    return any(a == flag or str(a).startswith(flag + "=") for a in args)
+
+
 def agy_secretary_argv(cfg, sid=None, extra_args=()):
     exe = shutil.which("agy") or sys.exit("agy is not on PATH; nothing was started")
     model = cfg.get("agy_secretary_model") or cfg.get("secretary_model")
     raw_args = cfg.get("agy_args")
     agy_args = ["--mode", "auto"] if raw_args is None else (shlex.split(raw_args) if isinstance(raw_args, str) else [str(a) for a in raw_args])
+    extra = [str(a) for a in extra_args]
     argv = [exe, *agy_args]
+    if not _has_cli_flag(agy_args, "--settings") and not _has_cli_flag(extra, "--settings"):
+        settings_path = agy_secretary_settings_file(cfg)
+        if settings_path:
+            argv += ["--settings", str(settings_path)]
     if model:
         argv += ["--model", str(model)]
     if sid:
         argv += ["--resume", sid]
-    argv += [str(a) for a in extra_args]
+    argv += extra
     return exe, argv
 
 
@@ -3295,7 +3346,7 @@ def answer_agy_secretary_dialogs(pane, stop_event):
         if AGY_TRUST.search(screen):
             tmux("send-keys", "-t", pane, "Enter", check=False)
             return
-        if AGY_UP.search(screen):
+        if AGY_UP.search(screen) or empty_prompt_box(screen):
             return
 
 
@@ -3363,7 +3414,11 @@ def run_agy_secretary(args, cfg):
     stop_event = threading.Event()
     if pane:  # the workspace-trust prompt only; alerts reach it through `claudesec watch`, not the pane
         threading.Thread(target=answer_agy_secretary_dialogs, args=(pane, stop_event), daemon=True).start()
-    signal.signal(signal.SIGTERM, lambda *_: child.terminate())
+    def _terminate_child(*_):
+        with contextlib.suppress(OSError):
+            child.terminate()
+    signal.signal(signal.SIGTERM, _terminate_child)
+    signal.signal(signal.SIGHUP, _terminate_child)
     started = time.time()
     code = child.wait()
     stop_event.set()
@@ -3411,15 +3466,12 @@ def run_secretary(args):
         sys.exit(f"claudesec: another `claudesec run` (pid {pids}) is already the secretary for {HOME}; "
                  f"two would fight over the workers and the alert lock, so nothing was started. Use "
                  f"`claudesec --restart` to replace it, or stop pid {others[0][0]} first.")
-    # tmux respawn kills the old pane, not necessarily every old Claude process immediately.
-    # Run the wait here, including for a restart requested by the secretary's own Bash.
-    if not wait_secretary_exit(identities, 30):
-        sys.exit(f"claudesec: previous secretary pid(s) {', '.join(map(str, identities))} have not exited after "
-                 "30 seconds; no replacement was started. Check these old processes, stop the old secretary "
-                 "when safe, then run claudesec again.")
     HOME.mkdir(parents=True, exist_ok=True)
     # Claim run.pid before stopping leftover runs: a leaving run's shelve-all spares the workers
     # when it sees a newer run in run.pid, rather than shelving workers about to be woken.
+    # On --restart (`replace=True`), stop_other_runs() MUST run before wait_secretary_exit():
+    # tmux respawn-pane -k sends only SIGHUP, which agy (and older claudesec runs) may ignore;
+    # SIGTERM from stop_other_runs() actually terminates the old run and its child secretary.
     (HOME / "run.pid").write_text(str(os.getpid()))  # a newer one tells an older shelve-all to stop
     if replace:
         stuck = stop_other_runs()
@@ -3430,6 +3482,15 @@ def run_secretary(args):
             sys.exit(f"claudesec: could not stop an old `claudesec run` (pid {', '.join(map(str, stuck))}) left "
                      f"by a previous secretary; no replacement was started. Stop it by hand "
                      f"(kill -KILL {' '.join(map(str, stuck))}) and run claudesec again.")
+    # tmux respawn kills the old pane, not necessarily every old Claude/agy process immediately.
+    # Run the wait here, including for a restart requested by the secretary's own Bash.
+    if not wait_secretary_exit(identities, 30):
+        with contextlib.suppress(OSError):
+            if (HOME / "run.pid").read_text() == str(os.getpid()):
+                (HOME / "run.pid").unlink()
+        sys.exit(f"claudesec: previous secretary pid(s) {', '.join(map(str, identities))} have not exited after "
+                 "30 seconds; no replacement was started. Check these old processes, stop the old secretary "
+                 "when safe, then run claudesec again.")
     if sec_agent == "agy":
         refuse_secretary_conflicts(os.environ.get("TMUX_PANE"), include_here=True)
         run_agy_secretary(args, cfg)
@@ -3557,7 +3618,11 @@ def run_secretary(args):
         sys.exit(1)
     if os.environ.get("TMUX_PANE") and any(callable(p.get("answer_dialog")) for p in PLUGINS):
         threading.Thread(target=answer_own_dialogs, args=(os.environ["TMUX_PANE"],), daemon=True).start()
-    signal.signal(signal.SIGTERM, lambda *_: child.terminate())
+    def _terminate_child(*_):
+        with contextlib.suppress(OSError):
+            child.terminate()
+    signal.signal(signal.SIGTERM, _terminate_child)
+    signal.signal(signal.SIGHUP, _terminate_child)
     started = time.time()
     code = child.wait()
     restarting = HOME / "restarting"
@@ -9102,6 +9167,24 @@ def reply(answer):
         print(json.dumps(answer, ensure_ascii=False))
 
 
+def agy_first_in_turn(data, was_busy, prev_turn_key=None):
+    """Whether an agy PreInvocation hook opens a new turn.
+    agy numbers `invocationNum` starting at 0 (0, 1, 2, ...), advancing `initialNumSteps` on every
+    step; older mocks/tests pass 1-based numbers (1, 2, ...). `invocationNum == 0` starts a new
+    turn (unless retried with the identical turn_key while already busy); `invocationNum == 1`
+    only starts a new turn when the session was not already busy (1-based compat); >= 2 never."""
+    raw = (data or {}).get("invocationNum")
+    if raw is None:
+        return True
+    inv = int(raw)
+    turn_key = f"{data.get('initialNumSteps', '')}:{data.get('lastUserInput', '')[:120]}"
+    if inv <= 0:
+        return (not was_busy) or (prev_turn_key is None) or (turn_key != prev_turn_key)
+    if inv == 1 and not was_busy:
+        return (prev_turn_key is None) or (turn_key != prev_turn_key)
+    return False
+
+
 def hook_agent_start(protocol):
     """A new session (or, for Codex, a resumed one's first turn): record its id, and hand the agent
     the worker rules as context (it has no --append-system-prompt). A resumed Cursor chat fires no
@@ -9111,6 +9194,8 @@ def hook_agent_start(protocol):
     name = hooked_worker()
     if not name:
         return
+    if proto.protocol == "agy" and agy_is_subagent(data):
+        return reply({})
     with registry() as reg:
         reg["workers"][name]["session"] = proto.session_id(data)
     reply(proto.start_reply((worker_dir(name) / "prompt.md").read_text()))
@@ -9122,12 +9207,20 @@ def hook_agent_prompt(protocol):
     name = hooked_worker()
     if not name:
         return
-    (worker_dir(name) / "busy").write_text(now())
-    inv = data.get("invocationNum")
-    if inv is None or int(inv) <= 1:
+    if proto.protocol == "agy" and agy_is_subagent(data):
+        return reply({})
+    busy_file = worker_dir(name) / "busy"
+    was_busy = busy_file.exists()
+    busy_file.write_text(now())
+    if proto.protocol == "agy":
+        first_turn = agy_first_in_turn(data, was_busy=was_busy)
+    else:
+        inv = data.get("invocationNum")
+        first_turn = inv is None or int(inv) <= 1
+    if first_turn:
         back_at_work(name, new_turn=True)  # a prompt after a final report: an answer or new work
     if proto.protocol == "agy":
-        agy_worker_watch_context(name, first_turn=inv is None or int(inv) <= 1, conv=conv_of(data))
+        agy_worker_watch_context(name, first_turn=first_turn, conv=conv_of(data))
 
 
 def agy_worker_watch_context(name, first_turn=True, conv=None):
@@ -9154,7 +9247,7 @@ def agy_worker_watch_context(name, first_turn=True, conv=None):
                   "next message reaches nobody; it blocks until you have one, prints it and exits.")
     else:
         return
-    reply({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+    reply(agy_inject_steps(text))
 
 
 def hook_agent_stop(protocol):
@@ -9168,6 +9261,8 @@ def hook_agent_stop(protocol):
     name = hooked_worker()
     if not name:
         return reply(proto.stop_reply())
+    if proto.protocol == "agy" and agy_is_subagent(data):
+        return reply({})
     d = worker_dir(name)
     (d / "last-stop.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
     w = read_registry()[1][name]
@@ -9393,7 +9488,7 @@ def agy_secretary_guard():
 def hook_agy_secretary_session_start():
     """agy SessionStart hook for the secretary: records conversationId and injects rules + briefing."""
     data = hook_input()
-    if not agy_secretary_guard():
+    if not agy_secretary_guard() or agy_is_subagent(data):
         return reply({})
     watchdog_note = ensure_reminder_checker()
     sid = data.get("conversationId") or data.get("session_id")
@@ -9408,29 +9503,32 @@ def hook_agy_secretary_session_start():
                                updated_at=time.time(), prompt_injected_run=run_pid)
     rules = secretary_prompt(agent="agy").read_text()
     brief = secretary_startup_briefing(watchdog_note)
-    reply({"injectSteps": [{"systemMessage": {"systemMessage": f"{rules}\n\n---\n\n{brief}"}}]})
+    parts = [rules] + ([f"---\n\n{brief}"] if brief else [])
+    reply(agy_inject_steps(*parts))
 
 
 def hook_agy_secretary_prompt():
     """agy PreInvocation hook for the secretary: marks busy, injects rules on resumed start if
     SessionStart didn't fire, and injects PROGRESS / daily review / overdue asks once per user turn."""
     data = hook_input()
-    if not agy_secretary_guard():
+    if not agy_secretary_guard() or agy_is_subagent(data):
         return reply({})
     st = read_agy_secretary_state()
     sid = data.get("conversationId") or st.get("session_id") or ""
     if sid and sid != st.get("session_id"):
         with contextlib.suppress(OSError):
             record_secretary_session(sid)
-    inv = int(data.get("invocationNum") or 1)
     run_pid = st.get("run_pid") or current_run() or 0
     context = []
     if run_pid and st.get("prompt_injected_run") != run_pid:
         rules = secretary_prompt(agent="agy").read_text()
         brief = secretary_startup_briefing(ensure_reminder_checker())
-        context.append(f"{rules}\n\n---\n\n{brief}")
+        context.append(rules)
+        if brief:
+            context.append(f"---\n\n{brief}")
     turn_key = f"{data.get('initialNumSteps', '')}:{data.get('lastUserInput', '')[:120]}"
-    first_in_turn = inv <= 1 and turn_key != st.get("last_turn_key")
+    first_in_turn = agy_first_in_turn(data, was_busy=(st.get("status") == "busy"),
+                                      prev_turn_key=st.get("last_turn_key"))
     update_agy_secretary_state(session_id=sid, status="busy", updated_at=time.time(),
                                prompt_injected_run=run_pid,
                                **({"last_turn_key": turn_key} if first_in_turn else {}))
@@ -9475,7 +9573,7 @@ def hook_agy_secretary_prompt():
         # Subsequent invocation in the same turn: claim any mid-turn watch output that woke it.
         prepare_turn_events(who=None, conv=conv_of(data), first_in_turn=False, take_new=False)
     if context:
-        reply({"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(context)}}]})
+        reply(agy_inject_steps(*context))
     else:
         reply({})
 
@@ -9484,7 +9582,7 @@ def hook_agy_secretary_ask():
     """agy PreToolUse hook on ask_question: same gating as hook_secretary_ask (deny outside user
     turns; first-time user heads-up; move referenced #N queue items to doing)."""
     data = hook_input()
-    if not agy_secretary_guard():
+    if not agy_secretary_guard() or agy_is_subagent(data):
         return reply({"decision": "allow"})
     why = None
     if not (HOME / USER_TURN).exists():
@@ -9516,7 +9614,7 @@ def hook_agy_secretary_stop():
     again; one that died on an API error may not have, so they go back unread and a watcher is
     held off for a while (a rate limit must not become a loop of failing turns)."""
     data = hook_input()
-    if not agy_secretary_guard():
+    if not agy_secretary_guard() or agy_is_subagent(data):
         return reply({})
     (HOME / USER_TURN).unlink(missing_ok=True)
     reason = str(data.get("terminationReason") or "")

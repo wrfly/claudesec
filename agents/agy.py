@@ -7,7 +7,84 @@ AGY_TRUST = re.compile(r"Do you trust|Trust this (?:folder|workspace|directory)"
 AGY_AT_WORK = {"STARTING", "PROGRESS"}
 AGY_QUOTA_FILE = "agy-quota.json"
 AGY_QUOTA_TTL = 120
+# agy truncates each rendered SYSTEM_MESSAGE step at 48 KiB (49,152 UTF-8 bytes), including its
+# ~245-byte wrapper (`<SYSTEM_MESSAGE>...injected by a SessionStart hook:...`). Keep every injected
+# step safely below that cap and split oversized payloads across multiple `injectSteps` entries.
+AGY_SYSTEM_MESSAGE_MAX_BYTES = 40_000
 _agy_quota_refreshing = threading.Lock()
+
+
+def _split_agy_text(text, max_bytes=AGY_SYSTEM_MESSAGE_MAX_BYTES):
+    """Split text into UTF-8 chunks each <= max_bytes, preferring markdown headings / paragraphs / lines."""
+    if not text:
+        return []
+    max_bytes = max(1, int(max_bytes))
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return [text]
+    chunks = []
+    pos, n = 0, len(raw)
+    while pos < n:
+        if n - pos <= max_bytes:
+            chunk = raw[pos:].decode("utf-8")
+            if chunk:
+                chunks.append(chunk)
+            break
+        end = pos + max_bytes
+        while end > pos and (raw[end] & 0xC0) == 0x80:
+            end -= 1
+        if end == pos:
+            end = pos + 1
+            while end < n and (raw[end] & 0xC0) == 0x80:
+                end += 1
+        cut = -1
+        for marker, min_frac, drop in (
+            (b"\n## ", 0.4, 1),
+            (b"\n# ", 0.4, 1),
+            (b"\n\n", 0.25, 2),
+            (b"\n", 0.1, 1),
+        ):
+            idx = raw.rfind(marker, pos + int(max_bytes * min_frac), end)
+            if idx != -1:
+                chunk = raw[pos:idx].decode("utf-8")
+                if chunk:
+                    chunks.append(chunk)
+                pos = idx + drop
+                cut = idx
+                break
+        if cut == -1:
+            chunks.append(raw[pos:end].decode("utf-8"))
+            pos = end
+    return chunks
+
+
+def agy_inject_steps(*parts, sep="\n\n", max_bytes=AGY_SYSTEM_MESSAGE_MAX_BYTES):
+    """Build an agy hook reply `{"injectSteps": [...]}` where every systemMessage step stays
+    within `max_bytes` UTF-8 bytes. Adjacent small parts are packed with `sep`; oversized parts
+    are split cleanly across consecutive steps. Returns {} when all parts are empty."""
+    sep_bytes = len(sep.encode("utf-8"))
+    chunks = []
+    for part in parts:
+        if not part:
+            continue
+        for piece in _split_agy_text(part, max_bytes=max_bytes):
+            piece_bytes = len(piece.encode("utf-8"))
+            if chunks and len(chunks[-1].encode("utf-8")) + sep_bytes + piece_bytes <= max_bytes:
+                chunks[-1] = chunks[-1] + sep + piece
+            else:
+                chunks.append(piece)
+    if not chunks:
+        return {}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": c}} for c in chunks]}
+
+
+def agy_is_subagent(data):
+    """True when an agy hook payload comes from a spawned subagent rather than the root session."""
+    if not isinstance(data, dict):
+        return False
+    cid = str(data.get("conversationId") or "")
+    root = str(data.get("rootConversationId") or "")
+    return bool(cid and root and cid != root)
 
 
 def agy_dir():
@@ -445,12 +522,13 @@ class Agy(Agent):
         return data.get("conversationId") or data.get("session_id")
 
     def start_reply(self, rules):
-        return {"injectSteps": [{"systemMessage": {"systemMessage": rules}}]}
+        return agy_inject_steps(rules)
 
     def stop_event(self, data):
         reason = str(data.get("terminationReason") or "")
         status = "error" if reason == "ERROR" else "aborted" if reason == "USER_CANCELED" else "completed"
-        return status, 1 if data.get("continuationActive") else 0
+        exec_num = int(data.get("executionNum") or 0)
+        return status, max(exec_num, 1 if data.get("continuationActive") else 0)
 
     def stop_reply(self, reminder=None):
         return {"decision": "continue", "reason": reminder} if reminder else {}

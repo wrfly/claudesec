@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Custom Antigravity CLI (`agy`) statusLine renderer for claudesec.
+
+Reads agy's statusLine JSON payload from stdin and prints a compact ANSI-styled status line:
+  auto · Gemini 4 Neon (High) │ ctx 14% │ ⛁ 74% │ ↑159k ↓8.0k ⛁461k │ $0.75 │ 5h 37% ⟳25m · 7d 63% ⟳6d14h
+
+- Cumulative session tokens & cache hit rate come from agy's per-conversation SQLite DB
+  (WAL-aware and cached by (mtime, size) so redraws take only a few milliseconds), falling back
+  to `context_window.current_usage` before the DB is populated.
+- Background task count subtracts 1 when `claudesec watch` holds `$CLAUDESEC_HOME/events-watch.lock`,
+  hiding the routine event-watch task while still surfacing any other real background tasks.
+"""
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
+
+# Matches bin/claudesec PRICES (USD per 1M tokens: input, cache_read, output) for fallback when
+# agy's stdin payload omits `cost.total_usd`. Matched by longest prefix.
+FALLBACK_PRICES = {
+    "claude-fable-5-1": (10.0, 0.25, 50.0),
+    "claude-mythos-5-1": (10.0, 0.25, 50.0),
+    "claude-fable-5": (10.0, 1.0, 50.0),
+    "claude-mythos-5": (10.0, 1.0, 50.0),
+    "claude-opus-5-5": (4.0, 0.20, 20.0),
+    "claude-opus-5": (5.0, 0.50, 25.0),
+    "claude-opus-4-8": (5.0, 0.50, 25.0),
+    "claude-opus-4-7": (5.0, 0.50, 25.0),
+    "claude-opus-4-6": (5.0, 0.50, 25.0),
+    "claude-opus-4-5": (5.0, 0.50, 25.0),
+    "claude-opus-4-1": (15.0, 1.50, 75.0),
+    "claude-opus-4": (15.0, 1.50, 75.0),
+    "claude-sonnet-5-5": (2.0, 0.10, 10.0),
+    "claude-sonnet-5": (2.0, 0.20, 10.0),
+    "claude-sonnet-4-6": (3.0, 0.30, 15.0),
+    "claude-sonnet-4-5": (3.0, 0.30, 15.0),
+    "claude-sonnet-4": (3.0, 0.30, 15.0),
+    "claude-haiku-5-5": (0.10, 0.01, 0.50),
+    "claude-haiku-4-5": (1.0, 0.10, 5.0),
+    "gemini-4-neon": (3.00, 0.15, 15.00),
+    "gemini-4-hydrogen": (1.50, 0.075, 7.50),
+    "gemini-4-carbon": (0.50, 0.025, 3.00),
+    "gemini-4-argon": (0.30, 0.015, 2.50),
+}
+
+
+def _pb_decode(buf):
+    if not buf:
+        return []
+    i, n, out = 0, len(buf), []
+    while i < n:
+        tag = shift = 0
+        while i < n:
+            b = buf[i]
+            i += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift > 63:
+                return None
+        fn, wt = tag >> 3, tag & 7
+        if fn <= 0:
+            return None
+        if wt == 0:
+            val = shift = 0
+            while i < n:
+                b = buf[i]
+                i += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return None
+            out.append((fn, 0, val))
+        elif wt == 1:
+            if i + 8 > n:
+                return None
+            out.append((fn, 1, int.from_bytes(buf[i:i + 8], "little")))
+            i += 8
+        elif wt == 2:
+            ln = shift = 0
+            while i < n:
+                b = buf[i]
+                i += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return None
+            if i + ln > n:
+                return None
+            out.append((fn, 2, buf[i:i + ln]))
+            i += ln
+        elif wt == 5:
+            if i + 4 > n:
+                return None
+            out.append((fn, 5, int.from_bytes(buf[i:i + 4], "little")))
+            i += 4
+        else:
+            return None
+    return out
+
+
+def _pb_str(b):
+    if not isinstance(b, (bytes, bytearray)) or not b:
+        return ""
+    try:
+        s = b.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    return s if all(32 <= ord(ch) < 127 for ch in s) else ""
+
+
+def _model_map(conn):
+    models = {}
+    with contextlib.suppress(sqlite3.Error):
+        for (blob,) in conn.execute("SELECT data FROM gen_metadata WHERE data IS NOT NULL"):
+            top = _pb_decode(blob)
+            if not top:
+                continue
+            by_fn = {fn: val for fn, wt, val in top if wt == 2 and fn in (1, 3)}
+            enum_id, slug = None, ""
+            if 1 in by_fn:
+                for fn, wt, val in (_pb_decode(by_fn[1]) or []):
+                    if fn == 4 and wt == 2:
+                        for ufn, uwt, uval in (_pb_decode(val) or []):
+                            if ufn == 1 and uwt == 0:
+                                enum_id = uval
+                    elif fn == 19 and wt == 2 and not slug:
+                        slug = _pb_str(val)
+            if 3 in by_fn:
+                for fn, wt, val in (_pb_decode(by_fn[3]) or []):
+                    if fn == 28 and wt == 2:
+                        s = _pb_str(val)
+                        if s:
+                            slug = s
+            if enum_id is not None and slug:
+                models[enum_id] = slug
+    return models
+
+
+def _price_for(slug):
+    low = (slug or "").lower()
+    hits = [k for k in FALLBACK_PRICES if low == k or low.startswith(k + "-")]
+    return FALLBACK_PRICES[max(hits, key=len)] if hits else None
+
+
+def _read_session_db(cid):
+    if not cid or any(ch in cid for ch in "/\\"):
+        return None
+    agy_dir = Path(os.environ.get("AGY_DATA_DIR") or Path.home() / ".gemini" / "antigravity-cli")
+    db_path = agy_dir / "conversations" / f"{cid}.db"
+    if not db_path.is_file():
+        return None
+    try:
+        st = db_path.stat()
+        wal = db_path.with_name(db_path.name + "-wal")
+        wal_sig = (wal.stat().st_mtime_ns, wal.stat().st_size) if wal.exists() else (0, 0)
+        sig = [st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1]]
+    except OSError:
+        return None
+
+    cache_dir = Path(tempfile.gettempdir()) / f"claudesec-agy-sl-{os.getuid()}"
+    cache_file = cache_dir / f"{cid}.json"
+    with contextlib.suppress(OSError, ValueError):
+        cached = json.loads(cache_file.read_text())
+        if cached.get("sig") == sig:
+            return cached
+
+    inp_total = out_total = cache_total = 0
+    est_cost = 0.0
+    seen_resp = set()
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        models = _model_map(conn)
+        for (meta,) in conn.execute("SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx"):
+            mfs = _pb_decode(meta)
+            if not mfs:
+                continue
+            usage_blob = None
+            for fn, wt, val in mfs:
+                if fn == 9 and wt == 2:
+                    usage_blob = val
+                    break
+            if not usage_blob:
+                continue
+            ufs = _pb_decode(usage_blob)
+            if not ufs:
+                continue
+            enum_id = resp_id = None
+            inp = out = cr = 0
+            for fn, wt, val in ufs:
+                if wt == 0:
+                    if fn == 1:
+                        enum_id = val
+                    elif fn == 2:
+                        inp = val
+                    elif fn == 3:
+                        out = val
+                    elif fn == 5:
+                        cr = val
+                elif wt == 2 and fn == 7:
+                    resp_id = val
+            if resp_id:
+                if resp_id in seen_resp:
+                    continue
+                seen_resp.add(resp_id)
+            if not (inp or out or cr):
+                continue
+            inp_total += inp
+            out_total += out
+            cache_total += cr
+            rates = _price_for(models.get(enum_id, ""))
+            if rates:
+                est_cost += (inp * rates[0] + cr * rates[1] + out * rates[2]) / 1_000_000.0
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    rec = {"sig": sig, "in": inp_total, "out": out_total, "cache": cache_total, "cost": est_cost}
+    with contextlib.suppress(OSError):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_name(f".{cid}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(rec))
+        os.replace(tmp, cache_file)
+    return rec
+
+
+def _watch_lock_held():
+    home = os.environ.get("CLAUDESEC_HOME")
+    if not home:
+        return False
+    worker = os.environ.get("CLAUDESEC_WORKER")
+    lock_path = (Path(home) / "workers" / worker / "events-watch.lock"
+                 if worker else Path(home) / "events-watch.lock")
+    if not lock_path.exists():
+        return False
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _fmt_tok(n):
+    n = int(n or 0)
+    if n >= 1_000_000:
+        s = f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".")
+        return f"{s}M"
+    if n >= 1_000:
+        s = f"{n / 1_000:.1f}".rstrip("0").rstrip(".")
+        return f"{s}k"
+    return str(n)
+
+
+def _fmt_pct(p):
+    if 0 < p < 1:
+        return f"{p:.1f}%"
+    return f"{round(p)}%"
+
+
+def _fmt_dur(secs):
+    secs = int(secs or 0)
+    if secs <= 0:
+        return ""
+    mins = (secs + 59) // 60
+    days, rem = divmod(mins, 1440)
+    hours, rem = divmod(rem, 60)
+    if days:
+        return f"{days}d{hours}h"
+    if hours:
+        return f"{hours}h{rem:02d}m"
+    return f"{rem}m"
+
+
+def _disp_width(s):
+    w = 0
+    for ch in s:
+        if unicodedata.combining(ch):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def _c(text, code, use_color):
+    return f"\033[{code}m{text}\033[0m" if (use_color and code) else text
+
+
+def _pick_quota_buckets(quota, model_id):
+    if not isinstance(quota, dict) or not quota:
+        return []
+    low_model = (model_id or "").lower()
+    want_3p = any(k in low_model for k in ("claude", "gpt", "opus", "sonnet", "haiku"))
+    pref = "3p-" if want_3p else "gemini-"
+
+    def usable(k, v):
+        if not isinstance(v, dict) or v.get("disabled"):
+            return False
+        if v.get("remaining_fraction") is None:
+            return False
+        rt = str(v.get("reset_time") or "")
+        if rt.startswith("1970-01-01"):
+            return False
+        return True
+
+    items = [(k, v) for k, v in quota.items() if usable(k, v)]
+    if not items:
+        return []
+    matched = [(k, v) for k, v in items if k.lower().startswith(pref)]
+    chosen = matched or items
+    chosen.sort(key=lambda kv: (1 if "weekly" in kv[0].lower() else 0, kv[0]))
+    out = []
+    for k, v in chosen[:2]:
+        kl = k.lower()
+        lbl = "7d" if "weekly" in kl else ("5h" if "5h" in kl else k)
+        rem_pct = max(0.0, min(100.0, float(v["remaining_fraction"]) * 100.0))
+        secs = v.get("reset_in_seconds")
+        if secs is None and v.get("reset_time"):
+            with contextlib.suppress(ValueError):
+                target = dt.datetime.fromisoformat(str(v["reset_time"]).replace("Z", "+00:00"))
+                secs = max(0, int((target - dt.datetime.now(dt.timezone.utc)).total_seconds()))
+        out.append((lbl, rem_pct, _fmt_dur(secs or 0)))
+    return out
+
+
+def render(data, use_color=True):
+    cid = data.get("conversation_id") or data.get("session_id") or ""
+    db_rec = _read_session_db(cid)
+    cw = data.get("context_window") or {}
+    cur = cw.get("current_usage") or {}
+
+    if db_rec and (db_rec["in"] or db_rec["out"] or db_rec["cache"]):
+        tok_in, tok_out, tok_cache = db_rec["in"], db_rec["out"], db_rec["cache"]
+    else:
+        tok_in = int(cur.get("input_tokens") or cw.get("total_input_tokens") or 0)
+        tok_out = int(cur.get("output_tokens") or cw.get("total_output_tokens") or 0)
+        tok_cache = int(cur.get("cache_read_input_tokens") or 0)
+
+    total_inp = tok_in + tok_cache
+    hit_pct = (tok_cache / total_inp * 100.0) if total_inp > 0 else None
+
+    cost_obj = data.get("cost") or {}
+    cost_usd = cost_obj.get("total_usd")
+    if not cost_usd and db_rec and db_rec.get("cost"):
+        cost_usd = db_rec["cost"]
+
+    used_pct = cw.get("used_percentage")
+    model = data.get("model") or {}
+    model_name = model.get("display_name") or model.get("id") or ""
+    cycle_mode = data.get("cycle_mode") or ""
+
+    task_count = int(data.get("task_count") or 0)
+    if task_count > 0 and _watch_lock_held():
+        task_count -= 1
+    running_subs = sum(1 for s in (data.get("subagents") or [])
+                       if isinstance(s, dict) and s.get("status") == "running")
+
+    # Build segments as (plain, ansi) pairs so layout width calculations are exact.
+    segs = {}
+
+    # 1: mode + model + non-watch tasks/subagents
+    head_p, head_a = [], []
+    if cycle_mode:
+        head_p.append(cycle_mode)
+        head_a.append(_c(cycle_mode, "36", use_color))
+    if model_name:
+        head_p.append(model_name)
+        head_a.append(_c(model_name, "2", use_color))
+    if running_subs:
+        t = f"{running_subs} sub"
+        head_p.append(t)
+        head_a.append(_c(t, "35", use_color))
+    if task_count > 0:
+        t = f"{task_count} task" + ("s" if task_count != 1 else "")
+        head_p.append(t)
+        head_a.append(_c(t, "33", use_color))
+    if head_p:
+        segs["head"] = (" · ".join(head_p), _c(" · ", "2", use_color).join(head_a))
+
+    # 2: context window usage
+    if used_pct is not None and float(used_pct) > 0:
+        up = float(used_pct)
+        cc = "32" if up < 60 else ("33" if up < 85 else "31")
+        ps = _fmt_pct(up)
+        segs["ctx"] = (f"ctx {ps}", _c("ctx ", "2", use_color) + _c(ps, cc, use_color))
+
+    # 3: cache hit rate
+    if hit_pct is not None:
+        hc = "32" if hit_pct >= 80 else ("33" if hit_pct >= 50 else "31")
+        ps = _fmt_pct(hit_pct)
+        segs["cache"] = (f"⛁ {ps}", _c("⛁ ", "36", use_color) + _c(ps, hc, use_color))
+
+    # 4: cumulative session tokens
+    if tok_in or tok_out or tok_cache:
+        ti, to, tc = _fmt_tok(tok_in), _fmt_tok(tok_out), _fmt_tok(tok_cache)
+        segs["tokens"] = (
+            f"↑{ti} ↓{to} ⛁{tc}",
+            _c("↑", "2", use_color) + ti + " " + _c("↓", "2", use_color) + to + " " + _c("⛁", "2", use_color) + tc,
+        )
+
+    # 5: session cost
+    if cost_usd is not None and float(cost_usd) > 0:
+        cs = f"${float(cost_usd):.2f}"
+        segs["cost"] = (cs, _c(cs, "1", use_color))
+
+    # 6: quota buckets
+    q_items = _pick_quota_buckets(data.get("quota"), model.get("id") or model_name)
+    if q_items:
+        qp, qa = [], []
+        for lbl, rem_pct, dur in q_items:
+            qc = "32" if rem_pct >= 40 else ("33" if rem_pct >= 15 else "31")
+            ps = _fmt_pct(rem_pct)
+            p_str = f"{lbl} {ps}" + (f" ⟳{dur}" if dur else "")
+            a_str = _c(f"{lbl} ", "2", use_color) + _c(ps, qc, use_color) + (_c(f" ⟳{dur}", "2", use_color) if dur else "")
+            qp.append(p_str)
+            qa.append(a_str)
+        segs["quota"] = (" · ".join(qp), _c(" · ", "2", use_color).join(qa))
+
+    width = int(data.get("terminal_width") or 0)
+    budget = max(0, width - 2) if width > 0 else 0
+    sep_p, sep_a = " │ ", _c(" │ ", "2", use_color)
+
+    # Progressive fallback order: keep cache + tokens + cost as highest priority on narrow terminals.
+    layouts = (
+        ("head", "ctx", "cache", "tokens", "cost", "quota"),
+        ("head", "ctx", "cache", "tokens", "cost"),
+        ("ctx", "cache", "tokens", "cost", "quota"),
+        ("ctx", "cache", "tokens", "cost"),
+        ("cache", "tokens", "cost"),
+        ("cache", "cost"),
+    )
+    for layout in layouts:
+        chosen = [segs[k] for k in layout if k in segs]
+        if not chosen:
+            continue
+        plain = sep_p.join(p for p, _ in chosen)
+        if not budget or _disp_width(plain) <= budget:
+            return sep_a.join(a for _, a in chosen)
+    chosen = [segs[k] for k in layouts[-1] if k in segs]
+    return sep_a.join(a for _, a in chosen) if chosen else ""
+
+
+def main():
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return
+    use_color = os.environ.get("NO_COLOR") is None
+    out = render(data, use_color=use_color)
+    if out:
+        sys.stdout.write(out)
+
+
+if __name__ == "__main__":
+    main()

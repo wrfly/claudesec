@@ -1361,3 +1361,170 @@ class UnarmedTurn(EventsBase):
                       {"CLAUDESEC_SECRETARY": "1"})
         self.cs.hold_events(0)
         self.assertIn("given to a turn that then died", self.watch_once())
+
+    def test_zero_based_invocation_num_multi_step_turn_acks_once_and_never_redelivers(self):
+        # Exact repro of the agy 1.5.24 duplicate-delivery bug: agy sends 0-based invocationNum
+        # (0, 1, 2, ...) and advances initialNumSteps on every step. Invocation 1 of the same turn
+        # must NOT treat itself as a brand-new turn and requeue what invocation 0 just claimed.
+        self.cs.raise_alert("proto DONE summary")
+        ev, _ = self.cs.pending_events()
+        self.cs.take_event(ev, conv="c1", via="watch", flushed=True)
+
+        # Invocation 0: claims event, marks secretary busy
+        out0 = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "rootConversationId": "c1",
+             "invocationNum": 0, "initialNumSteps": 65, "lastUserInput": "prev"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg0 = "".join(s.get("systemMessage", {}).get("systemMessage", "") for s in out0.get("injectSteps", []))
+        self.assertNotIn("proto DONE summary", msg0)
+        self.assertEqual([e["status"] for e in self.records()], ["delivered"])
+        self.assertTrue(self.records()[0].get("turn_claimed"))
+
+        # Mid-turn: secretary re-arms `claudesec watch`, then invocation 1 runs (e.g. after tool
+        # call or exit_plan_mode) with a higher initialNumSteps.
+        orig_armed = self.cs.watcher_armed
+        self.cs.watcher_armed = lambda who=None: True
+        try:
+            out1 = json.loads(self.run_hook(
+                self.cs.hook_agy_secretary_prompt,
+                {"conversationId": "c1", "rootConversationId": "c1",
+                 "invocationNum": 1, "initialNumSteps": 69, "lastUserInput": "prev"},
+                {"CLAUDESEC_SECRETARY": "1"}))
+        finally:
+            self.cs.watcher_armed = orig_armed
+        self.assertEqual(out1, {})
+        rec = self.records()[0]
+        self.assertEqual(rec["status"], "delivered")
+        self.assertIsNone(rec.get("redelivered"))
+        self.assertEqual(json.loads((self.home / self.cs.EVENT_TURN).read_text()), {"c1": [ev["id"]]})
+
+        # Normal Stop acks the event; nothing left for a watch to redeliver
+        self.run_hook(
+            self.cs.hook_agy_secretary_stop,
+            {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+        self.assertIsNone(self.watch_once(timeout=0))
+
+    def test_zero_based_multi_step_turn_with_api_error_still_redelivers(self):
+        self.cs.raise_alert("must survive api error")
+        ev, _ = self.cs.pending_events()
+        self.cs.take_event(ev, conv="c1", via="watch", flushed=True)
+        self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "rootConversationId": "c1",
+             "invocationNum": 0, "initialNumSteps": 10, "lastUserInput": "prev"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "rootConversationId": "c1",
+             "invocationNum": 1, "initialNumSteps": 12, "lastUserInput": "prev"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        self.run_hook(
+            self.cs.hook_agy_secretary_stop,
+            {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "ERROR"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        rec = self.records()[0]
+        self.assertEqual(rec["status"], "new")
+        self.assertEqual(rec.get("redelivered"), 1)
+        self.cs.hold_events(0)
+        self.assertIn("must survive api error", self.watch_once())
+
+    def test_watch_exiting_during_long_busy_turn_is_not_duplicated(self):
+        # 1) Pure-text busy turn > 10s: watch exits mid-turn, agy holds its output until Stop,
+        # then wakes the next turn right after Stop. Stop stamps turn_released_at without acking;
+        # the woken turn claims it cleanly with no duplicate injection and no redelivered flag.
+        self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "rootConversationId": "c1",
+             "invocationNum": 0, "initialNumSteps": 20, "lastUserInput": "why slow?"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        self.cs.raise_alert("arrived during long user turn")
+        ev, _ = self.cs.pending_events()
+        old_ts = (dt.datetime.now().astimezone() - dt.timedelta(seconds=25)).isoformat(timespec="seconds")
+        ev.update(status="delivered", conv="c1", delivered_via="watch", flushed=True,
+                  delivered_pid=999999999, delivered_at=old_ts)
+        self.cs.write_event(ev)
+
+        # User turn finishes normally: must NOT ack ev, must stamp turn_released_at
+        self.run_hook(
+            self.cs.hook_agy_secretary_stop,
+            {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        rec = self.records()[0]
+        self.assertEqual(rec["status"], "delivered")
+        self.assertTrue(rec.get("turn_released_at"))
+
+        # Next turn woken immediately by watch output: claims without duplicate injection
+        out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "rootConversationId": "c1",
+             "invocationNum": 0, "initialNumSteps": 22, "lastUserInput": "why slow?"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg = "".join(s.get("systemMessage", {}).get("systemMessage", "") for s in out.get("injectSteps", []))
+        self.assertNotIn("arrived during long user turn", msg)
+        self.assertIsNone(self.records()[0].get("redelivered"))
+
+        # Woken turn finishes: now ev IS acked
+        self.run_hook(
+            self.cs.hook_agy_secretary_stop,
+            {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+
+        # 2) Multi-step turn with a >10s tool call: watch exits mid-turn, inv=1 claims it so Stop acks it
+        self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "rootConversationId": "c1",
+             "invocationNum": 0, "initialNumSteps": 30, "lastUserInput": "run slow cmd"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        self.cs.raise_alert("arrived during slow tool call")
+        ev2, _ = self.cs.pending_events()
+        ev2.update(status="delivered", conv="c1", delivered_via="watch", flushed=True,
+                   delivered_pid=999999999, delivered_at=old_ts)
+        self.cs.write_event(ev2)
+        self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "rootConversationId": "c1",
+             "invocationNum": 1, "initialNumSteps": 32, "lastUserInput": "run slow cmd"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        self.run_hook(
+            self.cs.hook_agy_secretary_stop,
+            {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"},
+            {"CLAUDESEC_SECRETARY": "1"})
+        by_id = {e["id"]: e for e in self.records()}
+        self.assertEqual(by_id[ev2["id"]]["status"], "acked")
+        self.assertIsNone(by_id[ev2["id"]].get("redelivered"))
+
+    def test_agy_subagent_hooks_ignored_via_root_conversation_id(self):
+        # Worker: subagent SessionStart / PreInvocation / Stop must not overwrite session or nag
+        d = self.home / "wdir"
+        d.mkdir()
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "PROGRESS", "agent": "agy", "session": "root-conv", "window": "@1", "dir": str(d), "task": "t"}
+        }}))
+        self.cs.worker_dir("w").mkdir(parents=True, exist_ok=True)
+        (self.cs.worker_dir("w") / "prompt.md").write_text("WORKER RULES")
+        sub_payload = {"conversationId": "sub-conv", "rootConversationId": "root-conv"}
+        start_out = json.loads(self.run_hook(lambda: self.cs.hook_agent_start("agy"), sub_payload, {"CLAUDESEC_WORKER": "w"}))
+        self.assertEqual(start_out, {})
+        self.assertEqual(self.cs.read_registry()[1]["w"]["session"], "root-conv")
+        stop_out = json.loads(self.run_hook(
+            lambda: self.cs.hook_agent_stop("agy"),
+            {**sub_payload, "terminationReason": "NO_TOOL_CALL", "continuationActive": False},
+            {"CLAUDESEC_WORKER": "w"}))
+        self.assertEqual(stop_out, {})
+
+        # Secretary: subagent SessionStart / Stop must not touch secretary session or ack events
+        self.cs.update_agy_secretary_state(session_id="sec-root", status="busy")
+        self.cs.raise_alert("sec event in flight")
+        ev, _ = self.cs.pending_events()
+        self.cs.take_event(ev, conv="sec-root", via="watch", flushed=True)
+        sec_sub = {"conversationId": "sec-sub", "rootConversationId": "sec-root", "terminationReason": "NO_TOOL_CALL"}
+        self.assertEqual(json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_session_start, sec_sub, {"CLAUDESEC_SECRETARY": "1"})), {})
+        self.assertEqual(json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_stop, sec_sub, {"CLAUDESEC_SECRETARY": "1"})), {})
+        self.assertEqual(self.cs.read_agy_secretary_state()["session_id"], "sec-root")
+        self.assertEqual(self.records()[-1]["status"], "delivered")

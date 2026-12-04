@@ -271,6 +271,17 @@ class RestartStopsLeftovers(unittest.TestCase):
         self.start(replace=True)
         self.assertEqual(seen["run_pid"], str(os.getpid()))
 
+    def test_restart_stops_other_runs_before_waiting_for_old_secretary_exit(self):
+        """tmux respawn-pane -k sends SIGHUP which agy ignores; stop_other_runs() (SIGTERM) must
+        run before wait_secretary_exit() so --restart doesn't hang 30s waiting on the old run."""
+        self.runs(2956202)
+        order = []
+        self.cs.stop_other_runs = lambda: (order.append("stop_other_runs"), [])[1]
+        self.cs.wait_secretary_exit = lambda ids, secs=30: (order.append("wait_secretary_exit"), True)[1]
+        self.start(replace=True, wait_pid=["2956202:100"])
+        self.assertEqual(order, ["stop_other_runs", "wait_secretary_exit"])
+        self.assertTrue(self.launched)
+
     def test_fresh_home_directory_is_created_before_claiming_run_pid(self):
         """First-ever launch with a brand-new CLAUDESEC_HOME must create HOME before writing run.pid."""
         fresh = self.home / "brand-new-home"

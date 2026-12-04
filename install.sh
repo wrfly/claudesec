@@ -2,7 +2,7 @@
 # Put claudesec on PATH. Nothing else is installed: hooks are passed per session via --settings.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-chmod +x "$here/bin/claudesec" "$here/bin/claude-ark-deepseek" "$here/bin/claude-ferry" "$here/bin/ttadk-pool"
+chmod +x "$here/bin/claudesec" "$here/bin/claudesec-agy-statusline" "$here/bin/claude-ark-deepseek" "$here/bin/claude-ferry" "$here/bin/ttadk-pool"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$here/bin/claudesec" "$HOME/.local/bin/claudesec"
 ln -sf "$here/bin/claude-ark-deepseek" "$HOME/.local/bin/claude-ark-deepseek"

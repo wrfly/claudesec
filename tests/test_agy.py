@@ -180,6 +180,12 @@ class AgyWorker(AgyBase):
             lambda: self.cs.hook_agent_stop("agy"),
             {"terminationReason": "NO_TOOL_CALL", "continuationActive": True}, {"CLAUDESEC_WORKER": "w"}))
         self.assertEqual(stop2, {})
+        # agy 1.5.24 may leave continuationActive=False while incrementing executionNum > 0
+        stop3 = json.loads(self.run_hook(
+            lambda: self.cs.hook_agent_stop("agy"),
+            {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "executionNum": 1},
+            {"CLAUDESEC_WORKER": "w"}))
+        self.assertEqual(stop3, {})
 
         # Error termination marks API_ERROR and alerts secretary
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
@@ -226,8 +232,25 @@ class DualModeSecretary(AgyBase):
         finally:
             self.cs.shutil.which = orig_which
         self.assertEqual(exe, "/usr/bin/agy")
-        self.assertEqual(argv, ["/usr/bin/agy", "--mode", "auto", "--model", "gemini-4-hydrogen-high",
-                                "--resume", "conv-9", "--sandbox"])
+        settings_path = self.home / "agy-secretary-settings.json"
+        self.assertEqual(argv, ["/usr/bin/agy", "--mode", "auto", "--settings", str(settings_path),
+                                "--model", "gemini-4-hydrogen-high", "--resume", "conv-9", "--sandbox"])
+        settings = json.loads(settings_path.read_text())
+        self.assertTrue(settings["hideActiveItems"])
+        self.assertEqual(settings["statusLine"]["type"], "command")
+        self.assertFalse(settings["statusLine"]["stack_with_default"])
+        self.assertIn("claudesec-agy-statusline", settings["statusLine"]["command"])
+
+        # Disabling both settings omits --settings; explicit --settings in extra_args is preserved
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "en", "secretary_agent": "agy",
+            "agy_secretary_statusline": False, "agy_hide_active_items": False}))
+        self.cs.shutil.which = lambda c: "/usr/bin/agy" if c == "agy" else orig_which(c)
+        try:
+            _, argv_plain = self.cs.agy_secretary_argv(self.cs.config(), sid="conv-9")
+        finally:
+            self.cs.shutil.which = orig_which
+        self.assertEqual(argv_plain, ["/usr/bin/agy", "--mode", "auto", "--resume", "conv-9"])
 
     def test_run_agy_secretary_starts_clears_hold_and_cleans_up(self):
         # Seed a pending Claude alert, a previously delivered event, and an active hold-off.
@@ -293,7 +316,11 @@ class DualModeSecretary(AgyBase):
                 os.environ["TMUX_PANE"] = orig_pane
             os.environ.pop("CLAUDESEC_WORKER", None)
 
-        self.assertEqual(spawned["argv"], ["/usr/bin/agy", "--mode", "auto", "--model", "gemini-4-hydrogen-high"])
+        self.assertEqual(spawned["argv"], [
+            "/usr/bin/agy", "--mode", "auto",
+            "--settings", str(self.home / "agy-secretary-settings.json"),
+            "--model", "gemini-4-hydrogen-high",
+        ])
         self.assertEqual(spawned["env"]["CLAUDESEC_SECRETARY"], "1")
         self.assertEqual(spawned["env"]["CLAUDESEC_SECRETARY_AGENT"], "agy")
         self.assertEqual(spawned["env"]["CLAUDESEC_HOME"], str(self.home))
@@ -360,13 +387,20 @@ class DualModeSecretary(AgyBase):
         self.assertTrue(self.cs.secretary_alive())
         self.assertGreaterEqual(self.cs.secretary_idle_minutes(), 9.5)
 
-        # SessionStart injects rules + agy addendum + briefing
+        # SessionStart injects rules + agy addendum + briefing across steps capped below agy's 48 KiB limit
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_session_start,
             {"conversationId": "sec-conv"}, {"CLAUDESEC_SECRETARY": "1"}))
-        sys_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        steps = [s["systemMessage"]["systemMessage"] for s in out["injectSteps"]]
+        self.assertGreaterEqual(len(steps), 2)
+        for step in steps:
+            self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
+        sys_msg = "\n\n".join(steps)
         self.assertIn("Antigravity CLI（agy）秘书模式说明", sys_msg)
         self.assertIn("claudesec send", sys_msg)
+        self.assertIn("GEMINI.md", sys_msg)
+        self.assertIn("memory/", sys_msg)
+        self.assertIn("Current state", sys_msg)
 
         # PreInvocation injects PROGRESS once on invocationNum=1, not on invocationNum=2
         (self.home / self.cs.PROGRESS_INBOX).write_text(
@@ -644,6 +678,152 @@ class AgyUsageQuotaAndCost(AgyBase):
         self.assertIn("82%", text)
         self.assertIn("$4.6", text)
         self.assertIn("agy weekly quota remaining: 5h 98% (4h45m) / 7d 71% (6d22h)", text)
+
+    def test_agy_inject_steps_splits_below_48kib_without_losing_content(self):
+        # Empty input -> {}
+        self.assertEqual(self.cs.agy_inject_steps("", None), {})
+        # Small parts pack into a single step
+        small = self.cs.agy_inject_steps("part A", "part B")
+        self.assertEqual(len(small["injectSteps"]), 1)
+        self.assertEqual(small["injectSteps"][0]["systemMessage"]["systemMessage"], "part A\n\npart B")
+
+        # Oversized markdown splits on heading boundaries and stays within UTF-8 byte cap
+        sec1 = "# Header\n" + ("中文规则内容\n" * 1800)  # ~34 KB
+        sec2 = "## Section Two\n" + ("更多规则说明\n" * 1800)  # ~34 KB
+        brief = "---\n\n" + ("简报条目\n" * 1200)  # ~15 KB
+        out = self.cs.agy_inject_steps(f"{sec1}\n{sec2}", brief)
+        steps = [s["systemMessage"]["systemMessage"] for s in out["injectSteps"]]
+        self.assertGreaterEqual(len(steps), 3)
+        for step in steps:
+            self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
+        joined = "\n".join(steps)
+        self.assertIn("# Header", joined)
+        self.assertIn("## Section Two", joined)
+        self.assertTrue(any(s.startswith("## Section Two") for s in steps))
+        self.assertIn("简报条目", joined)
+
+        # Multi-byte UTF-8 without newlines splits cleanly on character boundaries (no UnicodeDecodeError)
+        blob = "汉" * 20_000  # 60,000 bytes, no newlines
+        hard = self.cs.agy_inject_steps(blob)
+        hard_steps = [s["systemMessage"]["systemMessage"] for s in hard["injectSteps"]]
+        self.assertEqual(len(hard_steps), 2)
+        for step in hard_steps:
+            self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
+        self.assertEqual("".join(hard_steps), blob)
+
+        # Worker start_reply also splits oversized prompts
+        big_worker = self.cs.AGENTS["agy"].start_reply("规则\n" * 10_000)
+        self.assertGreaterEqual(len(big_worker["injectSteps"]), 2)
+        for s in big_worker["injectSteps"]:
+            self.assertLessEqual(len(s["systemMessage"]["systemMessage"].encode("utf-8")),
+                                 self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
+
+    def test_agy_secretary_session_start_and_resumed_prompt_never_exceed_step_cap(self):
+        # Seed a realistic ~15 KB Chinese briefing (queue + notices + history)
+        (self.home / "config.json").write_text(json.dumps({"language": "zh", "secretary_agent": "agy"}))
+        self.cs.in_secretary_pane = lambda sess: True
+        self.cs.ensure_reminder_checker = lambda: ""
+        (self.home / "queue.md").write_text(
+            "# Queue\n\n## 待问\n"
+            + "\n".join(f"- #{i} 决策问题第 {i} 条：{'详细背景说明' * 15}" for i in range(1, 35))
+            + "\n\n## 待答\n\n## 已处理\n"
+        )
+        (self.home / "notices.md").write_text(
+            "# Notices\n\n## 待办\n"
+            + "\n".join(f"- #{i} 待办事项第 {i} 条：{'操作细节' * 10}" for i in range(1, 15))
+            + "\n\n## 已做\n"
+        )
+
+        # 1) SessionStart with real ~48 KB secretary.md + agy addendum + large briefing
+        out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_session_start,
+            {"conversationId": "sec-big"}, {"CLAUDESEC_SECRETARY": "1"}))
+        steps = [s["systemMessage"]["systemMessage"] for s in out["injectSteps"]]
+        self.assertGreaterEqual(len(steps), 2)
+        for step in steps:
+            self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
+        joined = "\n\n".join(steps)
+        self.assertIn("你的长期记忆保存在", joined)
+        self.assertIn("memory/` 目录", joined)
+        self.assertIn("当前状态（来自 registry", joined)
+        self.assertIn("决策问题第 1 条", joined)
+
+        # 2) PreInvocation on a resumed run (prompt_injected_run != run_pid) with extra PROGRESS
+        self.cs.update_agy_secretary_state(run_pid=99999, prompt_injected_run=11111, session_id="sec-big")
+        (self.home / self.cs.PROGRESS_INBOX).write_text(
+            json.dumps({"name": "w1", "at": "2026-12-05T00:00:00+08:00", "text": "TYPE: PROGRESS\nDID: half done"}) + "\n"
+        )
+        p_out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "sec-big", "invocationNum": 1, "initialNumSteps": 4, "lastUserInput": "继续"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        p_steps = [s["systemMessage"]["systemMessage"] for s in p_out["injectSteps"]]
+        self.assertGreaterEqual(len(p_steps), 2)
+        for step in p_steps:
+            self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
+        p_joined = "\n\n".join(p_steps)
+        self.assertIn("memory/` 目录", p_joined)
+        self.assertIn("当前状态（来自 registry", p_joined)
+        self.assertIn("half done", p_joined)
+
+    def test_agy_statusline_renders_cache_tokens_cost_quota_and_hides_watch_task(self):
+        import fcntl
+        make_agy_db(self.cs.agy_dir() / "conversations" / "sl-conv.db", [
+            (1527, "gemini-4-neon-high", time.time(), 100_000, 30_000, 900_000, "r1"),
+            (1527, "gemini-4-neon-high", time.time(), 100_000, 30_000, 900_000, "r1"),  # duplicate resp_id
+        ])
+        sl_bin = Path(__file__).resolve().parent.parent / "bin" / "claudesec-agy-statusline"
+        payload = {
+            "conversation_id": "sl-conv",
+            "cycle_mode": "auto",
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {"used_percentage": 22.5},
+            "task_count": 1,
+            "terminal_width": 140,
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.42, "reset_in_seconds": 1800},
+                "gemini-weekly": {"remaining_fraction": 0.71, "reset_in_seconds": 500_000},
+            },
+        }
+        env = {
+            **{k: v for k, v in os.environ.items() if k != "CLAUDESEC_WORKER"},
+            "AGY_DATA_DIR": str(self.cs.agy_dir()),
+            "CLAUDESEC_HOME": str(self.home),
+            "NO_COLOR": "1",
+        }
+        # Hold events-watch.lock to simulate an active `claudesec watch`
+        lock_file = self.home / "events-watch.lock"
+        lock_file.write_text("1234\n")
+        with open(lock_file, "r+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                r = subprocess.run([str(sl_bin)], input=json.dumps(payload),
+                                   capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                # 900k / (100k + 900k) = 90%; cost = 0.1*3 + 0.9*0.15 + 0.03*15 = $0.885 -> $0.89
+                self.assertIn("⛁ 90%", r.stdout)
+                self.assertIn("↑100k ↓30k ⛁900k", r.stdout)
+                self.assertIn("$0.89", r.stdout)
+                self.assertIn("ctx 22%", r.stdout)
+                self.assertIn("5h 42% ⟳30m", r.stdout)
+                self.assertNotIn("task", r.stdout)  # watch task subtracted out
+
+                # When a second real background task runs, show 1 task
+                payload["task_count"] = 2
+                r2 = subprocess.run([str(sl_bin)], input=json.dumps(payload),
+                                    capture_output=True, text=True, env=env)
+                self.assertIn("1 task", r2.stdout)
+
+                # Explicit cost.total_usd from agy takes precedence; narrow width keeps core metrics
+                payload["cost"] = {"total_usd": 1.66}
+                payload["terminal_width"] = 50
+                r3 = subprocess.run([str(sl_bin)], input=json.dumps(payload),
+                                    capture_output=True, text=True, env=env)
+                self.assertIn("⛁ 90%", r3.stdout)
+                self.assertIn("↑100k ↓30k ⛁900k", r3.stdout)
+                self.assertIn("$1.66", r3.stdout)
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
 
 
 if __name__ == "__main__":

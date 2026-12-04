@@ -2335,6 +2335,7 @@ EVENT_TURN = "events-turn.json"      # {conv: [id, ...]}: event ids confirmed/in
 EVENT_KEEP_SECS = 7 * 24 * 3600      # acked events older than this are pruned; their text is in
                                      # the secretary's log and history anyway
 AGY_RETRY_SECS = 60                  # a turn that died on an API error is left alone this long
+WATCH_CLAIM_WINDOW_SECS = 10         # only a freshly flushed watch delivery counts as waking the next turn
 # Each alert is delivered under the prefix that fits it: 异常 for what broke and needs someone now,
 # 通知 for the routine (reports, reminders, idle nudges). When in doubt, 通知, so that 异常 keeps
 # meaning "look at this now". `claudesec watch` prints the same two prefixes.
@@ -2532,7 +2533,28 @@ def _delivery_process_dead(ev):
     pid = ev.get("delivered_pid")
     if not pid:
         return True
-    return not process_alive(pid, ev.get("delivered_proc_start"))
+    try:
+        return not process_alive(pid, ev.get("delivered_proc_start"))
+    except TypeError:
+        return not process_alive(pid)
+
+
+def _event_delivered_ts(ev):
+    raw = ev.get("delivered_at")
+    if not raw:
+        return None
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        return dt.datetime.fromisoformat(str(raw)).timestamp()
+    return None
+
+
+def _watch_delivery_fresh(ev, now_t=None):
+    """True only when a flushed watch delivery happened just seconds ago (waking this turn)."""
+    ts = _event_delivered_ts(ev)
+    if ts is None:
+        return False
+    now_t = time.time() if now_t is None else now_t
+    return -5 <= (now_t - ts) <= WATCH_CLAIM_WINDOW_SECS
 
 
 def take_event(ev, who=None, conv=None, via="watch", flushed=True, turn_claimed=False):
@@ -2566,6 +2588,7 @@ def ack_events(who=None, conv=None, clear_hold=True):
     by this turn. Unread or other-conversation events are never acked."""
     event_home(who).mkdir(parents=True, exist_ok=True)
     conv_key = str(conv or "")
+    now_t = time.time()
     with events_locked(who):
         turn_map = _read_turn_events(who)
         has_turn = conv_key in turn_map
@@ -2577,7 +2600,11 @@ def ack_events(who=None, conv=None, clear_hold=True):
                 continue
             if not ev.get("flushed"):
                 continue
-            if has_turn and ev["id"] not in allowed_ids:
+            if has_turn:
+                if ev["id"] not in allowed_ids:
+                    continue
+            elif (ev.get("delivered_via") == "watch" and not ev.get("turn_claimed")
+                  and not _watch_delivery_fresh(ev, now_t) and _delivery_process_dead(ev)):
                 continue
             ev.update(status="acked", acked_at=now())
             write_event(ev, who)
@@ -2590,25 +2617,31 @@ def ack_events(who=None, conv=None, clear_hold=True):
         hold_events(0, who)
 
 
-def requeue_delivered_events(hold=AGY_RETRY_SECS, who=None, conv=None):
+def requeue_delivered_events(hold=AGY_RETRY_SECS, who=None, conv=None, all_convs=False, set_hold=True):
     """The turn that was handed events died on an API error or was canceled, so they may never have
     been read: back to unread, and no watcher fires for `hold` seconds so a rate limit isn't a busy
-    loop. A new agy process requeues them with hold=0: whatever was in flight when the old one died
-    was never read either. conv: only what that conversation was handed (nothing for everything)."""
+    loop. A new agy process requeues them with all_convs=True, hold=0: whatever was in flight when
+    the old one died was never read either. Otherwise only events matching `conv` strictly (via
+    _conv_matches: same non-empty conv, or both absent) are requeued and only that conv's entry in
+    events-turn.json is cleared."""
     event_home(who).mkdir(parents=True, exist_ok=True)
+    conv_key = str(conv or "")
+    requeued = 0
     with events_locked(who):
         for ev in all_events(who):
-            if ev.get("status") == "delivered" and (not conv or ev.get("conv") in (None, "", conv)):
+            if ev.get("status") == "delivered" and (all_convs or _conv_matches(ev.get("conv"), conv)):
                 ev.update(status="new", redelivered=(ev.get("redelivered") or 0) + 1)
                 _clear_delivery_fields(ev)
                 write_event(ev, who)
+                requeued += 1
         turn_map = _read_turn_events(who)
-        if not conv:
+        if all_convs:
             turn_map = {}
         else:
-            turn_map.pop(str(conv), None)
+            turn_map.pop(conv_key, None)
         _save_turn_events(turn_map, who)
-    hold_events(hold, who)
+    if all_convs or requeued or set_hold:
+        hold_events(hold, who)
 
 
 def prune_events(now_t=None, who=None):
@@ -2628,15 +2661,19 @@ def prune_events(now_t=None, who=None):
 
 def prepare_turn_events(who=None, conv=None, first_in_turn=True, take_new=True, limit=5):
     """Bookkeep events for an agy turn in PreInvocation.
-    - Claims watch deliveries that were confirmed flushed for this conversation (not yet claimed by an
-      earlier turn) so this turn's Stop knows to ack them.
-    - When no watch is alive on a fresh turn, requeues any other delivered event for this
-      conversation whose delivery process is dead (or that was never confirmed flushed, or was
-      claimed by an earlier turn that never reached Stop), then injects unread events directly.
+    - Claims watch deliveries that were freshly flushed for this conversation (within
+      WATCH_CLAIM_WINDOW_SECS and not yet claimed by an earlier turn) so this turn's Stop knows to
+      ack them without re-injecting a duplicate.
+    - On a fresh turn, requeues delivered events for this conversation that were claimed by an
+      earlier turn that never reached Stop (even when a watch is armed, so that watch delivers them
+      on its next loop instead of leaving them stuck), as well as unflushed or older dead-process
+      watch deliveries that did not just wake this turn.
+    - When no watch is alive, injects unread events directly into this turn.
     Returns (injected_events, armed)."""
     event_home(who).mkdir(parents=True, exist_ok=True)
     conv_key = str(conv or "")
     leaked = []
+    now_t = time.time()
     with events_locked(who):
         armed = watcher_armed(who)
         turn_map = _read_turn_events(who)
@@ -2645,15 +2682,32 @@ def prepare_turn_events(who=None, conv=None, first_in_turn=True, take_new=True, 
             if ev.get("status") != "delivered":
                 continue
             same_conv = _conv_matches(ev.get("conv"), conv)
-            if (same_conv and ev.get("delivered_via") == "watch"
-                    and ev.get("flushed") is True and not ev.get("turn_claimed")):
+            dead = _delivery_process_dead(ev)
+            fresh_watch = (
+                ev.get("delivered_via") == "watch"
+                and ev.get("flushed") is True
+                and not ev.get("turn_claimed")
+                and _watch_delivery_fresh(ev, now_t)
+            )
+            if same_conv and fresh_watch:
                 ev["turn_claimed"] = True
                 write_event(ev, who)
                 claimed_ids.append(ev["id"])
-            elif not armed and first_in_turn:
-                orphan_unflushed = not ev.get("conv") and not ev.get("flushed") and _delivery_process_dead(ev)
-                if (same_conv and (not ev.get("flushed") or ev.get("turn_claimed")
-                                   or _delivery_process_dead(ev))) or orphan_unflushed:
+            elif first_in_turn:
+                requeue = False
+                if same_conv:
+                    if ev.get("turn_claimed"):
+                        requeue = True
+                    elif not armed:
+                        stale_watch = ev.get("delivered_via") == "watch" and not _watch_delivery_fresh(ev, now_t)
+                        if not ev.get("flushed") or dead or stale_watch:
+                            requeue = True
+                    elif dead:
+                        if not ev.get("flushed") or not _watch_delivery_fresh(ev, now_t):
+                            requeue = True
+                elif not armed and not ev.get("conv") and not ev.get("flushed") and dead:
+                    requeue = True
+                if requeue:
                     ev.update(status="new", redelivered=(ev.get("redelivered") or 0) + 1)
                     _clear_delivery_fields(ev)
                     write_event(ev, who)
@@ -2911,10 +2965,14 @@ def wait_event(timeout, sleep=time.sleep, who=None, conv=None, deliver=None):
     home.mkdir(parents=True, exist_ok=True)
     with contextlib.ExitStack() as handles:
         watch = handles.enter_context(open(home / EVENT_WATCH, "a+"))
-        try:
-            fcntl.flock(watch, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return "held", None, 0
+        for attempt in range(4):
+            try:
+                fcntl.flock(watch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 3:
+                    return "held", None, 0
+                time.sleep(0.02)
         _write_watch_lock_meta(watch, who)
         while True:
             try:
@@ -3240,7 +3298,7 @@ def run_agy_secretary(args, cfg):
     alerts_to_events()
     # What the previous agy process handed over but never got to read (it died mid-turn or was
     # killed) goes back unread, at once: nothing is lost across a restart.
-    requeue_delivered_events(hold=0)
+    requeue_delivered_events(hold=0, all_convs=True)
     sid = None
     if not args.new:
         sid, stale = secretary_resume_id(cfg["secretary_name"])
@@ -4068,7 +4126,7 @@ def prepare_worker(name, cfg, initial, cwd, fresh_log=True, agent=None, memory=N
                 (d / stale).unlink(missing_ok=True)
         # What the previous process of this worker was handed but never got to read (it died
         # mid-turn or was killed) goes back unread, at once: nothing is lost across a restart.
-        requeue_delivered_events(hold=0, who=name)
+        requeue_delivered_events(hold=0, who=name, all_convs=True)
     prompt = render_prompt((PROMPTS / ("worker-external.md" if agent.external or delegated or secretary_agent(cfg) != "claude" else "worker.md")).read_text())
     prompt = (prompt.replace("{{NAME}}", name).replace("{{SECRETARY}}", cfg["secretary_name"])
               .replace("{{CLAUDESEC}}", hook_cmd()).replace("{{AGENT}}", agent.describe))
@@ -8930,8 +8988,8 @@ def agy_worker_watch_context(name, first_turn=True, conv=None):
     of waiting for one that would never fire, and a turn that starts with nothing waiting is told
     to arm the watch. Returns the reply for agy, or None when there is nothing to inject."""
     w = read_registry()[1].get(name) or {}
-    if w.get("session") and conv and conv != w["session"]:
-        return  # an agy subagent: never touch the worker's own event queue
+    if w.get("session") and str(conv or "") != str(w["session"]):
+        return  # an agy subagent (or hook missing conversationId): never touch the worker's own event queue
     leaked, armed = prepare_turn_events(who=name, conv=conv, first_in_turn=first_turn, take_new=True)
     if armed:
         return
@@ -8972,11 +9030,11 @@ def hook_agent_stop(protocol):
         # too (it inherits CLAUDESEC_WORKER), and settling the worker's messages from it would lose
         # them. USER_CANCELED (aborted, e.g. rescue C-c) must requeue rather than ack.
         conv = conv_of(data)
-        is_subagent = bool(w.get("session") and conv and conv != w["session"])
+        is_subagent = bool(w.get("session") and str(conv or "") != str(w["session"]))
         if status == "error":
-            requeue_delivered_events(who=name, conv=conv)
+            requeue_delivered_events(who=name, conv=conv, set_hold=not is_subagent)
         elif status == "aborted":
-            requeue_delivered_events(hold=0, who=name, conv=conv)
+            requeue_delivered_events(hold=0, who=name, conv=conv, set_hold=not is_subagent)
         else:
             ack_events(who=name, conv=conv, clear_hold=not is_subagent)
 

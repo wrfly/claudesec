@@ -290,6 +290,171 @@ class EventQueue(EventsBase):
                       {"CLAUDESEC_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
+    def test_stale_flushed_dead_watch_event_is_injected_on_user_and_rescue_turns(self):
+        # 1) User turn: an old flushed watch event from a dead PID must NOT be acked by a stray
+        # Stop before injection, and MUST be requeued + injected into the user turn's systemMessage.
+        old_ts = (dt.datetime.now().astimezone() - dt.timedelta(seconds=60)).isoformat(timespec="seconds")
+        self.cs.raise_alert("stale flushed alert for user turn")
+        ev, _ = self.cs.pending_events()
+        ev.update(status="delivered", conv="c1", delivered_via="watch", flushed=True,
+                  delivered_pid=999999999, delivered_at=old_ts)
+        self.cs.write_event(ev)
+        # Stray Stop without a prior claim must NOT ack the stale dead-process event
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["delivered"])
+        # User turn (no live watch): must inject the event body (not claim-without-inject)
+        out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 10, "lastUserInput": "status?"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("stale flushed alert for user turn", msg)
+        # Once injected into this turn and the turn completes, Stop acks it
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+
+        # 2) Rescue turn (120s AGY_WATCH_LOST): same guarantee — must inject the body
+        older_ts = (dt.datetime.now().astimezone() - dt.timedelta(seconds=150)).isoformat(timespec="seconds")
+        self.cs.raise_alert("stale flushed alert for rescue turn")
+        ev2, _ = self.cs.pending_events()
+        ev2.update(status="delivered", conv="c1", delivered_via="watch", flushed=True,
+                   delivered_pid=999999999, delivered_at=older_ts, at=older_ts)
+        self.cs.write_event(ev2)
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records() if e["id"] == ev2["id"]], ["delivered"])
+        out2 = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 11,
+             "lastUserInput": self.cs.AGY_WATCH_LOST_EN},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg2 = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("stale flushed alert for rescue turn", msg2)
+        self.assertFalse((self.home / self.cs.USER_TURN).exists())
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records() if e["id"] == ev2["id"]], ["acked"])
+
+    def test_fresh_flushed_dead_watch_event_is_claimed_without_duplicate_injection(self):
+        # A real `claudesec watch` exits right after flushing + take_event, so delivered_pid is
+        # already dead seconds later when the woken turn starts. Because delivered_at is fresh
+        # (within WATCH_CLAIM_WINDOW_SECS), PreInvocation claims it without duplicating its body.
+        self.cs.raise_alert("just flushed by exiting watch")
+        ev, _ = self.cs.pending_events()
+        ev.update(status="delivered", conv="c1", delivered_via="watch", flushed=True,
+                  delivered_pid=999999999, delivered_at=self.cs.now())
+        self.cs.write_event(ev)
+        out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 20, "lastUserInput": "wake"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("just flushed by exiting watch", msg)
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c1", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+
+    def test_claimed_event_without_stop_is_requeued_and_delivered_by_armed_watch(self):
+        # Turn 1 claims an event (turn_claimed=True, events-turn.json recorded), then dies without
+        # reaching Stop while a live watch holds events-watch.lock. Turn 2's first_in_turn must
+        # reset that event back to "new" (without injecting it into Turn 2) so the armed watch
+        # prints it on its next loop; any freshly claimed event in the same prepare stays claimed.
+        self.cs.raise_alert("stuck from crashed turn")
+        ev1, _ = self.cs.pending_events()
+        ev1.update(status="delivered", conv="c1", delivered_via="watch", flushed=True,
+                   delivered_pid=999999999, delivered_at=self.cs.now(), turn_claimed=True)
+        self.cs.write_event(ev1)
+        (self.home / self.cs.EVENT_TURN).write_text(json.dumps({"c1": [ev1["id"]]}))
+        # Also create a fresh unclaimed watch event that just woke Turn 2: must stay claimed
+        self.cs.raise_alert("fresh wake event")
+        ev2, _ = self.cs.pending_events()
+        ev2.update(status="delivered", conv="c1", delivered_via="watch", flushed=True,
+                   delivered_pid=999999999, delivered_at=self.cs.now())
+        self.cs.write_event(ev2)
+
+        env = {**os.environ, "CLAUDESEC_HOME": str(self.home), "ANTIGRAVITY_CONVERSATION_ID": "c1"}
+        env.pop("CLAUDESEC_WORKER", None)
+        proc = subprocess.Popen(
+            [sys.executable, str(self.cs.SELF), "watch", "--timeout", "15"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not self.cs.watcher_armed():
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(
+                self.cs.watcher_armed(),
+                f"watch did not arm (poll={proc.poll()}, err={proc.stderr.read() if proc.poll() is not None else ''})",
+            )
+            # Turn 2 starts while the watch is armed: does not inject either event into Turn 2
+            out = json.loads(self.run_hook(
+                self.cs.hook_agy_secretary_prompt,
+                {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 30, "lastUserInput": "hi"},
+                {"CLAUDESEC_SECRETARY": "1"}))
+            msg = "".join(s.get("systemMessage", {}).get("systemMessage", "") for s in out.get("injectSteps", []))
+            self.assertNotIn("stuck from crashed turn", msg)
+            self.assertNotIn("fresh wake event", msg)
+            self.assertNotIn("No event watch", msg)
+            # Fresh ev2 stayed delivered + turn_claimed and in events-turn.json
+            turn_map = json.loads((self.home / self.cs.EVENT_TURN).read_text())
+            self.assertEqual(turn_map.get("c1"), [ev2["id"]])
+            rec2 = [e for e in self.records() if e["id"] == ev2["id"]][0]
+            self.assertEqual(rec2["status"], "delivered")
+            self.assertTrue(rec2.get("turn_claimed"))
+            # Armed watch receives the requeued ev1 and exits with its text on stdout
+            stdout, stderr = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertIn("stuck from crashed turn", stdout)
+            self.assertNotIn("fresh wake event", stdout)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_empty_conv_user_canceled_does_not_requeue_other_conv_and_next_turn_recovers(self):
+        # Secretary event bound to c1 (turn_claimed) + an empty-conv event
+        self.cs.raise_alert("belongs to c1")
+        ev1, _ = self.cs.pending_events()
+        ev1.update(status="delivered", conv="c1", delivered_via="turn", flushed=True,
+                   delivered_pid=999999999, delivered_at=self.cs.now(), turn_claimed=True)
+        self.cs.write_event(ev1)
+        self.cs.raise_alert("belongs to empty conv")
+        ev2, _ = self.cs.pending_events()
+        ev2.update(status="delivered", delivered_via="watch", flushed=True,
+                   delivered_pid=999999999, delivered_at=self.cs.now())
+        self.cs.write_event(ev2)
+        (self.home / self.cs.EVENT_TURN).write_text(json.dumps({"c1": [ev1["id"]], "": [ev2["id"]]}))
+
+        # USER_CANCELED with missing conversationId only requeues empty-conv and pops "" key
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"terminationReason": "USER_CANCELED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        by_id = {e["id"]: e for e in self.records()}
+        self.assertEqual(by_id[ev1["id"]]["status"], "delivered")
+        self.assertEqual(by_id[ev2["id"]]["status"], "new")
+        self.assertEqual(json.loads((self.home / self.cs.EVENT_TURN).read_text()), {"c1": [ev1["id"]]})
+
+        # Next turn of c1 (no live watch) recovers ev1 via prepare_turn_events instead of silently acking it
+        out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 40, "lastUserInput": "continue"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("belongs to c1", msg)
+
     def test_record_event_syncs_seq_from_disk_and_never_overwrites(self):
         # Simulate a crash window where 000001.json is on disk while events-state.json still says seq=0
         self.cs.save_event_state(0, 0)
@@ -590,6 +755,63 @@ class AgyWorkerMessages(EventsBase):
                             {"CLAUDESEC_WORKER": "w"})
         self.assertEqual(out, "")
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+
+    def test_subagent_missing_conv_cannot_take_or_ack_worker_queue(self):
+        # Once the worker has recorded its session, a PreInvocation missing both conversationId and
+        # ANTIGRAVITY_CONVERSATION_ID must be treated as not-the-worker and leave the queue untouched.
+        self.worker(status="PROGRESS", session="conv-own")
+        self.cs.record_event("for worker conv-own only", kind=self.cs.MESSAGE_KIND, who="w")
+        out = self.run_hook(lambda: self.cs.hook_agent_prompt("agy"),
+                            {"invocationNum": 1},
+                            {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual(out, "")
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+        self.assertFalse((self.home / "workers" / "w" / self.cs.EVENT_TURN).exists())
+        # Empty-conv Stop afterwards also leaves the event untouched
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"terminationReason": "NO_TOOL_CALL", "continuationActive": False},
+                      {"CLAUDESEC_WORKER": "w"})
+        self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
+
+    def test_worker_first_turn_without_session_still_injects_unread_messages(self):
+        # Before the worker's session has been recorded on turn 1, missing conv is still allowed.
+        self.worker(status="STARTING")
+        self.cs.record_event("first turn message", kind=self.cs.MESSAGE_KIND, who="w")
+        out = json.loads(self.run_hook(lambda: self.cs.hook_agent_prompt("agy"),
+                                       {"invocationNum": 1},
+                                       {"CLAUDESEC_WORKER": "w"}))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("first turn message", msg)
+
+    def test_subagent_missing_conv_user_canceled_does_not_requeue_worker_delivered_event(self):
+        # A subagent USER_CANCELED without conversationId must NOT requeue the worker's delivered
+        # event, wipe its events-turn.json entry, or clear the worker's hold backoff.
+        self.worker(status="PROGRESS", session="conv-own")
+        self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
+        ev = self.cs.take_event(self.cs.pending_events(who="w")[0], who="w", conv="conv-own")
+        turn_path = self.home / "workers" / "w" / self.cs.EVENT_TURN
+        turn_path.write_text(json.dumps({"conv-own": [ev["id"]]}))
+        self.cs.hold_events(60, who="w")
+
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"terminationReason": "USER_CANCELED", "continuationActive": False},
+                      {"CLAUDESEC_WORKER": "w"})
+        rec = self.cs.all_events(who="w")[0]
+        self.assertEqual(rec["status"], "delivered")
+        self.assertEqual(rec.get("conv"), "conv-own")
+        self.assertFalse(rec.get("redelivered"))
+        self.assertEqual(json.loads(turn_path.read_text()), {"conv-own": [ev["id"]]})
+        self.assertGreater(self.cs.event_hold_until(who="w"), time.time())
+
+        # Same for subagent ERROR without conversationId
+        self.cs.hold_events(0, who="w")
+        self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
+                      {"terminationReason": "ERROR", "continuationActive": False},
+                      {"CLAUDESEC_WORKER": "w"})
+        rec = self.cs.all_events(who="w")[0]
+        self.assertEqual(rec["status"], "delivered")
+        self.assertEqual(json.loads(turn_path.read_text()), {"conv-own": [ev["id"]]})
+        self.assertEqual(self.cs.event_hold_until(who="w"), 0.0)
 
     def test_a_canceled_worker_turn_requeues_instead_of_acking(self):
         self.worker(status="PROGRESS", session="conv-1")
@@ -944,9 +1166,11 @@ class Supervision(EventsBase):
     def test_a_restart_requeues_what_the_old_process_was_handed(self):
         self.cs.raise_alert("handed over just as it died")
         ev, _ = self.cs.pending_events()
-        self.cs.take_event(ev)
-        self.cs.requeue_delivered_events(hold=0)  # what run_agy_secretary does
+        self.cs.take_event(ev, conv="old-conv")
+        (self.home / self.cs.EVENT_TURN).write_text(json.dumps({"old-conv": [ev["id"]]}))
+        self.cs.requeue_delivered_events(hold=0, all_convs=True)  # what run_agy_secretary does
         self.assertEqual(self.cs.pending_events()[1], 1)
+        self.assertFalse((self.home / self.cs.EVENT_TURN).exists())
         self.assertIn("handed over just as it died", self.watch_once())
 
     def test_watchdog_shows_the_agy_queue(self):
@@ -1008,7 +1232,8 @@ class UnarmedTurn(EventsBase):
         self.run_hook(self.cs.hook_agy_secretary_prompt,
                       {"conversationId": "c", "invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "hi"},
                       {"CLAUDESEC_SECRETARY": "1"})
-        self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "ERROR"},
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "c", "terminationReason": "ERROR"},
                       {"CLAUDESEC_SECRETARY": "1"})
         self.cs.hold_events(0)
         self.assertIn("given to a turn that then died", self.watch_once())

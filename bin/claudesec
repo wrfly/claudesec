@@ -82,6 +82,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -177,7 +178,9 @@ def pretrust_delegation(boss, w, project, agent):
 
 DEFAULT_CONFIG = {
     "secretary_name": "secretary",
-    "secretary_model": None,          # None = whatever claude defaults to
+    "secretary_agent": "claude",      # "claude" (default) or "agy" (Antigravity CLI)
+    "secretary_model": None,          # None = whatever claude/agy defaults to
+    "agy_secretary_model": None,      # overrides secretary_model when secretary_agent is "agy"
     # Each agent's default model; the machine's ~/.claudesec/config.json overrides these.
     # worker_model: plain Claude Code. The *_worker_model keys below are per-agent (None: its own default).
     "worker_model": "claude-sonnet-5-5",
@@ -186,12 +189,15 @@ DEFAULT_CONFIG = {
     "claude_args": ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
     "cursor_worker_model": "gemini-4-neon[context=1m,reasoning_effort=high]",  # Gemini 4 Neon, the user's pick
     "codex_worker_model": None,       # None: codex's own default
+    "agy_worker_model": None,         # None: agy's own default
     "ttadk_worker_model": "deepseek-v4.1-flash",  # `ttadk models` lists what it has; gpt-* runs Codex, the rest Claude Code
     "ferry_worker_model": "claude-deepseek-v4-1-flash",  # `ferry models` lists the claude-* IDs
     "ark_worker_model": None,         # an ARK endpoint ID (ep-...); ARK refuses plain model IDs here
     # Codex workers' permissions (plain or through ttadk), before their other arguments. The user's
     # pick (2026-10-30): full access, never asking, as their Cursor's approvalMode "unrestricted".
     "codex_args": ["--dangerously-bypass-approvals-and-sandbox"],
+    "agy_args": ["--mode", "auto"],
+    "agy_max_running": 4,
     # What `claudesec delegate` starts unless told --agent / --model: the first of these available here.
     "delegate_agent": ["cursor", "ttadk", "codex"],
     "delegate_model": None,           # None: the picked agent's default model
@@ -206,6 +212,7 @@ DEFAULT_CONFIG = {
     # Each agent of agents/*.py: "auto" = if its commands are installed (and, for codex, logged in); true; false
     "cursor": "auto",
     "codex": "auto",
+    "agy": "auto",
     "ttadk": "auto",
     "ttadk_pool": "auto",             # "auto": route ttadk via local ttadk-pool proxy when running; true: require it; false: off
     "ferry": "auto",
@@ -495,10 +502,24 @@ def claude_extra_args(cfg):
     return [str(a) for a in raw]
 
 
-def secretary_run_cmd(new=False, wait_pids=(), extra_args=()):
+SECRETARY_AGENTS = ("claude", "agy")
+
+
+def secretary_agent(cfg=None, override=None):
+    """Which CLI runs the secretary itself: 'claude' (default) or 'agy'."""
+    raw = override or os.environ.get("CLAUDESEC_SECRETARY_AGENT") or (cfg or config()).get("secretary_agent") or "claude"
+    val = str(raw).strip().lower()
+    if val not in SECRETARY_AGENTS:
+        sys.exit(f"claudesec: unsupported secretary_agent {raw!r}; expected one of {', '.join(SECRETARY_AGENTS)}")
+    return val
+
+
+def secretary_run_cmd(new=False, wait_pids=(), extra_args=(), agent=None):
     parts = [f"CLAUDESEC_HOME={shlex.quote(str(HOME))}", shlex.quote(str(SELF)), "run"]
     if new:
         parts.append("--new")
+    if agent:
+        parts += ["--secretary-agent", shlex.quote(str(agent))]
     for identity in dict.fromkeys(wait_pids):
         parts += ["--wait-pid", shlex.quote(str(identity))]
     if extra_args:
@@ -510,9 +531,12 @@ def secretary_run_cmd(new=False, wait_pids=(), extra_args=()):
 def cmd_start(args):
     """Put the secretary in its own tmux session, then switch or attach to it."""
     sess = config()["tmux_session"]
+    sec_agent = getattr(args, "secretary_agent", None)
+    if sec_agent:
+        secretary_agent(override=sec_agent)  # validate early
     remember_claude_dir()
     extra = list(getattr(args, "claude_extra", None) or [])
-    run = secretary_run_cmd(new=args.new, extra_args=extra)
+    run = secretary_run_cmd(new=args.new, extra_args=extra, agent=sec_agent)
     pane = secretary_pane(sess) if has_session(sess) else None
     refuse_secretary_conflicts(pane, spare_jobs=True)
     if pane is None and has_session(sess) and "secretary" in tmux(
@@ -530,6 +554,10 @@ def cmd_start(args):
             # The replacement waits for these old processes in cmd_run: this caller may be a Bash
             # of the old secretary and die on respawn, so waiting after respawn here is too late.
             holders = secretary_holders()
+            if secretary_agent() == "claude":
+                agy_h = agy_secretary_holder()
+                if agy_h:
+                    holders = [*holders, agy_h]
             wait_for = []
             for s in holders:
                 if s.get("pid") and claude_session_pane(s) == pane:
@@ -541,7 +569,7 @@ def cmd_start(args):
             if old_run and old_run != os.getpid():
                 stat = process_stat(old_run)
                 wait_for.append(f"{old_run}:{stat[1]}" if stat else str(old_run))
-            restart_run = secretary_run_cmd(new=args.new, wait_pids=wait_for, extra_args=extra)
+            restart_run = secretary_run_cmd(new=args.new, wait_pids=wait_for, extra_args=extra, agent=sec_agent)
             # --restart: same conversation, freshly loaded prompt and hooks. Not wrapped: a restored
             # tmux layout left a shell or a bare `claude --resume` in the window; take it over.
             if wrapped:  # the exiting `claudesec run` sees this and leaves the workers running
@@ -1740,10 +1768,29 @@ def without_asked_date(text):
     return ASKED_ON.sub("", text, count=1)
 
 
-def secretary_prompt():
-    """secretary.md with the Cursor parts kept or dropped for this machine, as a file for claude."""
+def agy_secretary_addendum():
+    """Extra rules when the secretary itself runs on Antigravity CLI (`agy`) instead of Claude Code."""
+    return (
+        "\n\n## Antigravity CLI（agy）秘书模式说明\n\n"
+        f"- 你当前运行在原生 `agy`（Antigravity CLI）上，作为 claudesec 秘书（工作目录 `{HOME}`）。\n"
+        f"- 没有 Claude Code 的 `SendMessage` 工具：给**所有** worker（含 Claude Code / Cursor / Codex / ttadk / Ferry / agy）"
+        "发消息、转发决策、催进展，一律通过 shell 执行 `claudesec send <名字> <<'EOF' ... EOF`。\n"
+        "- 选择框工具名是 `ask_question`（对应规则里的 `AskUserQuestion`）；只在用户刚说话的那一轮用。"
+        "用户答完选择框后，由你自行执行 `claudesec queue move <编号> done --note \"...\"` 归档，并把涉及 worker 的决策用 "
+        "`claudesec send <名字>` 以「用户决策：…」开头转过去。\n"
+        "- worker 汇报与系统告警会以 `[claudesec 告警]` / `[claudesec alert]` 开头推送进来，那是系统通知不是用户在键盘上说话，"
+        "不得在这些轮次弹 `ask_question`。\n"
+        f"- 你的长期记忆保存在 `{HOME / 'GEMINI.md'}` 与 `{HOME / 'memory'}/` 目录。\n"
+    )
+
+
+def secretary_prompt(agent=None):
+    """secretary.md with the Cursor parts kept or dropped for this machine, as a file for claude/agy."""
     path = HOME / "secretary-prompt.md"
-    path.write_text(render_prompt((PROMPTS / "secretary.md").read_text()) + plugin_prompt(config(), SECRETARY_WHO))
+    body = render_prompt((PROMPTS / "secretary.md").read_text()) + plugin_prompt(config(), SECRETARY_WHO)
+    if secretary_agent(override=agent) == "agy":
+        body += agy_secretary_addendum()
+    path.write_text(body)
     return path
 
 
@@ -2214,9 +2261,280 @@ def cmd_run(args):
         raise
 
 
+AGY_SEC_STATE = "agy-secretary-state.json"
+
+
+def read_agy_secretary_state():
+    try:
+        data = json.loads((HOME / AGY_SEC_STATE).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_agy_secretary_state(**fields):
+    path = HOME / AGY_SEC_STATE
+    st = read_agy_secretary_state()
+    st.update(fields)
+    tmp = path.with_name(f".{AGY_SEC_STATE}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(st, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    return st
+
+
+def install_agy_secretary_hooks():
+    """Install the named 'claudesec-secretary' group into ~/.gemini/config/hooks.json."""
+    cmd = hook_cmd()
+    guard = '[ -z "${CLAUDESEC_SECRETARY:-}" ] || '
+    spec = {
+        "SessionStart": [{"type": "command", "command": f"{guard}{cmd} hook agy-secretary-session-start"}],
+        "PreInvocation": [{"type": "command", "command": f"{guard}{cmd} hook agy-secretary-prompt"}],
+        "PreToolUse": [{
+            "matcher": "ask_question",
+            "hooks": [{"type": "command", "command": f"{guard}{cmd} hook agy-secretary-ask"}],
+        }],
+        "Stop": [{"type": "command", "command": f"{guard}{cmd} hook agy-secretary-stop"}],
+    }
+    install_agy_hook_group("claudesec-secretary", spec)
+
+
+def agy_prompt_box_empty(screen):
+    """True when the agy TUI is up at an empty `>` prompt with no modal dialog or active turn."""
+    if not screen or not AGY_UP.search(screen):
+        return False
+    tail = screen[-600:]
+    if DIALOG_FOOTER.search(tail):
+        return False
+    if re.search(r"(?:ctrl\+c|esc) to (?:interrupt|cancel|stop)", tail, re.I):
+        return False
+    prompt_lines = [line for line in screen.splitlines() if re.match(r"^\s*>", line)]
+    return bool(prompt_lines) and prompt_lines[-1].strip() == ">"
+
+
+def requeue_inflight_alerts(backoff=15):
+    """Return in-flight alerts back to alerts/ after a failed secretary turn (mirrors StopFailure)."""
+    alerts, done = HOME / "alerts", HOME / "alerts" / "delivered"
+    inflight = alerts / "inflight.json"
+    if not inflight.exists():
+        return False
+    try:
+        names = json.loads(inflight.read_text())
+    except (OSError, ValueError):
+        return False
+    save_alerts_again(alerts, alerts_again(alerts) | set(names))
+    for name in names:
+        source = done / name
+        if source.exists():
+            source.rename(alerts / name)
+    inflight.unlink(missing_ok=True)
+    if backoff:
+        update_agy_secretary_state(quiet_until=time.time() + backoff)
+    return True
+
+
+def format_and_take_alert_batch(batch):
+    """Persist inflight receipt, move batch to delivered/, and return formatted alert payload."""
+    alerts, done = HOME / "alerts", HOME / "alerts" / "delivered"
+    done.mkdir(parents=True, exist_ok=True)
+    again = alerts_again(alerts)
+    msgs, shown = [], []
+    for f in batch:
+        text = (f if f.exists() else done / f.name).read_text().strip()
+        if f.name in again:
+            shown.append((f.name, text.splitlines()[0] if text else f.name))
+        else:
+            msgs.append(text)
+    inflight = alerts / "inflight.json"
+    names = json.loads(inflight.read_text()) if inflight.exists() else []
+    tmp = inflight.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(list(dict.fromkeys(names + [f.name for f in batch]))))
+        tmp.replace(inflight)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    for f in batch:
+        if f.exists():
+            f.rename(done / f.name)
+    if shown:
+        listing = "\n".join(f"- {name}: {first[:200]}" for name, first in shown)
+        msgs.append(tr(
+            f"[claudesec 告警] 另有 {len(shown)} 条在此前某一轮已贴过全文（全文在 {done}/，这次不重复贴）：\n{listing}",
+            f"[claudesec alert] {len(shown)} more were already shown in full in an earlier turn (full text "
+            f"in {done}/; not repeating it here):\n{listing}"))
+    remaining = again - {f.name for f in batch}
+    if remaining != again:
+        save_alerts_again(alerts, remaining)
+    return tr("[claudesec 告警]\n", "[claudesec alert]\n") + "\n".join(msgs)
+
+
+def deliver_agy_secretary_alert(pane, payload):
+    """Paste an alert batch into an idle agy secretary's tmux pane."""
+    buf = f"claudesec-sec-{os.getpid()}"
+    subprocess.run(["tmux", "load-buffer", "-b", buf, "-"], input=payload, text=True, check=True)
+    tmux("paste-buffer", "-p", "-d", "-b", buf, "-t", pane)
+    time.sleep(0.5)
+    tmux("send-keys", "-t", pane, "Enter")
+
+
+def agy_secretary_watch_loop(pane, child_pid, stop_event):
+    """Background alert watcher for an agy secretary (replaces Claude Code's asyncRewake hook).
+    Delivers pending alerts/*.txt via tmux paste-buffer whenever agy is idle at an empty prompt."""
+    alerts = HOME / "alerts"
+    with contextlib.ExitStack() as stack:
+        lock = None
+        while not stop_event.is_set() and process_alive(child_pid):
+            try:
+                if lock is None:
+                    candidate = stack.enter_context(open(HOME / "watch.lock", "a"))
+                    try:
+                        fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        candidate.close()
+                        time.sleep(1)
+                        continue
+                    lock = candidate
+                    (HOME / WATCH_PID).write_text(str(os.getpid()))
+                st = read_agy_secretary_state()
+                if time.time() < float(st.get("quiet_until") or 0):
+                    time.sleep(1)
+                    continue
+                batch = sorted(alerts.glob("*.txt"))
+                if batch and st.get("status") != "busy":
+                    screen = pane_text(pane, suggestion="drop") if pane else ""
+                    if pane and agy_prompt_box_empty(screen):
+                        payload = format_and_take_alert_batch(batch)
+                        update_agy_secretary_state(status="busy", updated_at=time.time())
+                        deliver_agy_secretary_alert(pane, payload)
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                lifecycle_note(f"[claudesec watchdog] agy secretary watcher retrying: {e}")
+            time.sleep(1)
+
+
+def agy_secretary_env():
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDESEC_WORKER"}
+    env["CLAUDESEC_SECRETARY"] = "1"
+    env["CLAUDESEC_SECRETARY_AGENT"] = "agy"
+    env["CLAUDESEC_HOME"] = str(HOME)
+    return env
+
+
+def agy_secretary_argv(cfg, sid=None, extra_args=()):
+    exe = shutil.which("agy") or sys.exit("agy is not on PATH; nothing was started")
+    model = cfg.get("agy_secretary_model") or cfg.get("secretary_model")
+    raw_args = cfg.get("agy_args")
+    agy_args = ["--mode", "auto"] if raw_args is None else (shlex.split(raw_args) if isinstance(raw_args, str) else [str(a) for a in raw_args])
+    argv = [exe, *agy_args]
+    if model:
+        argv += ["--model", str(model)]
+    if sid:
+        argv += ["--resume", sid]
+    argv += [str(a) for a in extra_args]
+    return exe, argv
+
+
+def answer_agy_secretary_dialogs(pane, stop_event):
+    """Auto-accept the one-time workspace trust prompt for HOME when starting an agy secretary."""
+    deadline = time.time() + 20
+    while not stop_event.is_set() and time.time() < deadline:
+        time.sleep(1)
+        screen = pane_text(pane, suggestion="drop")
+        if AGY_TRUST.search(screen):
+            tmux("send-keys", "-t", pane, "Enter", check=False)
+            return
+        if AGY_UP.search(screen):
+            return
+
+
+def run_agy_secretary(args, cfg):
+    """Runs inside the secretary's tmux window when secretary_agent is 'agy'."""
+    agy = AGENTS.get("agy")
+    if agy:
+        lack = agy.lacking()
+        if lack:
+            sys.exit(f"claudesec: cannot start agy secretary — {lack}")
+    HOME.mkdir(parents=True, exist_ok=True)
+    (HOME / "memory").mkdir(parents=True, exist_ok=True)
+    if not (HOME / "queue.md").exists():
+        (HOME / "queue.md").write_text(queue_template())
+    install_agy_secretary_hooks()
+    secretary_prompt(agent="agy")
+    sid = None
+    if not args.new:
+        sid, stale = secretary_resume_id(cfg["secretary_name"])
+        recorded = None
+        with contextlib.suppress(OSError):
+            recorded = (HOME / "secretary.session").read_text().strip() or None
+        if stale:
+            note = (f"claudesec: agy secretary session {stale} has no conversation to resume; "
+                    "starting a new secretary.")
+            print(note, file=sys.stderr)
+            with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
+                log.write(f"{now()} {note}\n")
+            (HOME / "secretary.session").unlink(missing_ok=True)
+        if sid:
+            record_secretary_session(sid)
+    exe, argv = agy_secretary_argv(cfg, sid=sid, extra_args=getattr(args, "claude_extra", None) or ())
+    os.chdir(HOME)
+    (HOME / "run.pid").write_text(str(os.getpid()))
+    pane = os.environ.get("TMUX_PANE", "")
+    if pane and has_session(cfg["tmux_session"]):
+        with contextlib.suppress(Exception):
+            arrange_dashboard(cfg["tmux_session"])
+    detach("wake-all")
+    detach("reminders")
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    def default_signals():
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+    try:
+        child = subprocess.Popen(argv, preexec_fn=default_signals, env=agy_secretary_env())
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            if (HOME / "run.pid").read_text() == str(os.getpid()):
+                (HOME / "run.pid").unlink()
+        sys.exit(f"claudesec: could not start {exe}: {e}. The workers were left as they are.")
+    update_agy_secretary_state(pid=child.pid, run_pid=os.getpid(), session_id=sid or "",
+                               status="idle", updated_at=time.time(), pane=pane,
+                               quiet_until=0, prompt_injected_run=0)
+    stop_event = threading.Event()
+    if pane:
+        threading.Thread(target=answer_agy_secretary_dialogs, args=(pane, stop_event), daemon=True).start()
+        threading.Thread(target=agy_secretary_watch_loop, args=(pane, child.pid, stop_event), daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *_: child.terminate())
+    started = time.time()
+    code = child.wait()
+    stop_event.set()
+    with contextlib.suppress(OSError):
+        if read_agy_secretary_state().get("pid") == child.pid:
+            (HOME / AGY_SEC_STATE).unlink(missing_ok=True)
+    restarting = HOME / "restarting"
+    try:
+        deliberate = time.time() - float(restarting.read_text()) < 120
+    except (OSError, ValueError):
+        deliberate = False
+    restarting.unlink(missing_ok=True)
+    if not deliberate:
+        detach("shelve-all")
+        if code and time.time() - started < QUICK_EXIT:
+            print(f"\nclaudesec: the secretary's agy exited with status {code} right after it started; "
+                  f"its error is above.", file=sys.stderr)
+            with contextlib.suppress(EOFError, OSError):
+                if sys.stdin.isatty():
+                    input("Enter closes this window. ")
+
+
 def run_secretary(args):
-    """Runs inside the secretary's tmux window: the secretary's Claude Code process itself."""
+    """Runs inside the secretary's tmux window: the secretary's Claude Code or agy process itself."""
     cfg = config()
+    sec_agent = secretary_agent(cfg, override=getattr(args, "secretary_agent", None))
     if not in_secretary_pane(cfg["tmux_session"]):
         # 11-13 17:18-17:27 a Claude session debugging a failed start ran `claudesec run` in scratch
         # tmux sessions, against the real state directory: each run became "the secretary", its
@@ -2233,8 +2551,19 @@ def run_secretary(args):
         sys.exit(f"claudesec: previous secretary pid(s) {', '.join(map(str, identities))} have not exited after "
                  "30 seconds; no replacement was started. Check these old processes, stop the old secretary "
                  "when safe, then run claudesec again.")
+    if sec_agent == "agy":
+        refuse_secretary_conflicts(os.environ.get("TMUX_PANE"), include_here=True)
+        run_agy_secretary(args, cfg)
+        return
     retire_secretary_jobs()
     refuse_secretary_conflicts(os.environ.get("TMUX_PANE"), include_here=True)
+    # Rolling back from an agy secretary: requeue any alerts it held mid-turn and clear its state file.
+    prev_sid = None
+    with contextlib.suppress(OSError):
+        prev_sid = (HOME / "secretary.session").read_text().strip() or None
+    if (HOME / AGY_SEC_STATE).exists() or (prev_sid and agy_conversation_exists(prev_sid)):
+        requeue_inflight_alerts(backoff=0)
+        (HOME / AGY_SEC_STATE).unlink(missing_ok=True)
     HOME.mkdir(parents=True, exist_ok=True)
     if not (HOME / "queue.md").exists():
         (HOME / "queue.md").write_text(queue_template())
@@ -2416,12 +2745,19 @@ def secretary_resume_id(name):
         recorded = (HOME / "secretary.session").read_text().strip() or None
     except OSError:
         recorded = None
+    if secretary_agent() == "agy":
+        if recorded and agy_conversation_exists(recorded):
+            return recorded, None
+        return None, recorded
     if recorded:
         conversation = has_conversation(recorded)
         if conversation is None:
-            sys.exit(f"claudesec: cannot read secretary transcript {recorded} under {claude_dir()}/projects; "
-                     "check CLAUDE_CONFIG_DIR / claude_config_dir. The session marker was kept; nothing was started. "
-                     "If you confirm the old conversation is abandoned, use claudesec --new.")
+            if agy_conversation_exists(recorded):
+                conversation = False  # switching back from agy secretary: recover last Claude transcript
+            else:
+                sys.exit(f"claudesec: cannot read secretary transcript {recorded} under {claude_dir()}/projects; "
+                         "check CLAUDE_CONFIG_DIR / claude_config_dir. The session marker was kept; nothing was started. "
+                         "If you confirm the old conversation is abandoned, use claudesec --new.")
         if conversation:
             return recorded, None
     def mtime(p):
@@ -2470,9 +2806,35 @@ def claude_session_pane(s):
     return at[1] if at else None
 
 
+def agy_secretary_holder():
+    """Live agy secretary process in claude_sessions()-compatible shape, or None."""
+    st = read_agy_secretary_state()
+    pid = st.get("pid")
+    if not pid or pid == os.getpid() or not process_alive(pid):
+        return None
+    sess = config()["tmux_session"]
+    pane = st.get("pane") or ""
+    where = f"{sess}:@0.{pane}" if pane else ""
+    stat = process_stat(pid)
+    return {
+        "pid": pid,
+        "procStart": stat[1] if stat else None,
+        "name": config()["secretary_name"],
+        "sessionId": st.get("session_id") or "",
+        "status": st.get("status") or "idle",
+        "statusUpdatedAt": int(float(st.get("updated_at") or 0) * 1000),
+        "tmux": where,
+        "kind": "interactive",
+        "agent": "agy",
+    }
+
+
 def secretary_holders(jobs=None):
     """Live processes holding either the secretary's peer name or its recorded conversation, or
     hosting one of its background jobs (jobs: their ids, secretary_jobs() if None)."""
+    if secretary_agent() == "agy":
+        h = agy_secretary_holder()
+        return [h] if h else []
     name, sid = config()["secretary_name"], None
     with contextlib.suppress(OSError):
         sid = (HOME / "secretary.session").read_text().strip() or None
@@ -2901,7 +3263,7 @@ def prepare_worker(name, cfg, initial, cwd, fresh_log=True, agent=None, memory=N
     d = worker_dir(name)
     for mark in ("reported", "finish", AFTER_REPORT):
         (d / mark).unlink(missing_ok=True)
-    prompt = render_prompt((PROMPTS / ("worker-external.md" if agent.external or delegated else "worker.md")).read_text())
+    prompt = render_prompt((PROMPTS / ("worker-external.md" if agent.external or delegated or secretary_agent(cfg) != "claude" else "worker.md")).read_text())
     prompt = (prompt.replace("{{NAME}}", name).replace("{{SECRETARY}}", cfg["secretary_name"])
               .replace("{{CLAUDESEC}}", hook_cmd()).replace("{{AGENT}}", agent.describe))
     (d / "mode").write_text(mode)
@@ -3027,6 +3389,7 @@ class Agent:
     describe = ""         # {{AGENT}} in the worker rules: what the worker runs as
     runtime_name = None   # the registry's "runtime", for an agent that runs others (ttadk)
     external = True
+    has_usage = False     # True when claudesec can read per-session token usage from its local store
     commands = ()         # what must be installed for it
     model_key = None      # the config key holding its default model
     resume_cmd = ""       # reopens a conversation by hand, given its id
@@ -3932,10 +4295,24 @@ def file_usage(path, seen):
             "last_key": last_key, "last": last}
 
 
+def session_countable(w):
+    """Whether a registry worker's session has readable local token usage (Claude Code or agy)."""
+    if not is_external(w):
+        return True
+    return bool(agent_of(w).has_usage)
+
+
+def record_countable(meta):
+    """Whether an archived history frontmatter has readable local token usage."""
+    if not external_record(meta):
+        return True
+    agent = AGENTS.get(meta.get("agent"))
+    return bool(agent and agent.has_usage)
+
+
 def session_buckets(sids):
-    """{session id: {hour|model|speed: [USAGE_PARTS]}} over each session's transcript and its
-    subagents'; None for one with no transcript. Cached in usage.json by file and offset, so
-    the dashboard's redraws only read what was appended since."""
+    """{session id: {hour|model|speed: [USAGE_PARTS]}} over each session's transcript (Claude Code
+    jsonl + subagents, or agy SQLite DB); None for one with no transcript. Cached in usage.json."""
     path = HOME / "usage.json"
     try:
         cache = json.loads(path.read_text())
@@ -3944,18 +4321,26 @@ def session_buckets(sids):
     out, changed = {}, False
     for sid in sids:
         main = transcript(sid)
-        if not main:
-            out[sid] = None
+        if main:
+            merged = {}
+            for f in [main, *sorted((main.parent / sid / "subagents").glob("*.jsonl"))]:
+                with contextlib.suppress(OSError):
+                    seen = file_usage(f, cache.get(str(f)))
+                    changed |= seen != cache.get(str(f))
+                    cache[str(f)] = seen
+                    for key, v in seen["buckets"].items():
+                        merged[key] = [t + u for t, u in zip(merged.get(key, [0] * USAGE_PARTS), v)]
+            out[sid] = merged
             continue
-        merged = {}
-        for f in [main, *sorted((main.parent / sid / "subagents").glob("*.jsonl"))]:
+        db = agy_conversation_db(sid) if "agy_conversation_db" in globals() else None
+        if db:
             with contextlib.suppress(OSError):
-                seen = file_usage(f, cache.get(str(f)))
-                changed |= seen != cache.get(str(f))
-                cache[str(f)] = seen
-                for key, v in seen["buckets"].items():
-                    merged[key] = [t + u for t, u in zip(merged.get(key, [0] * USAGE_PARTS), v)]
-        out[sid] = merged
+                seen = agy_db_buckets(db, cache.get(str(db)))
+                changed |= seen != cache.get(str(db))
+                cache[str(db)] = seen
+                out[sid] = {k: list(v) for k, v in (seen.get("buckets") or {}).items()}
+                continue
+        out[sid] = None
     if changed:
         tmp = path.with_name(f".usage.{os.getpid()}.tmp")
         with contextlib.suppress(OSError):
@@ -4007,10 +4392,10 @@ def managed_sessions():
                 with contextlib.suppress(ValueError):
                     meta[key] = json.loads(value)
             if meta.get("session") and meta.get("worker") not in (None, "subagent") \
-                    and not external_record(meta):
+                    and record_countable(meta):
                 out[meta["session"]] = meta["worker"]
     for name, w in read_registry()[1].items():
-        if w.get("session") and not is_external(w):
+        if w.get("session") and session_countable(w):
             out[w["session"]] = name
     with contextlib.suppress(OSError):
         out[(HOME / "secretary.session").read_text().strip()] = config()["secretary_name"]
@@ -4018,9 +4403,10 @@ def managed_sessions():
 
 
 # USD per million tokens: input, cache write 5-minute, cache write 1-hour, cache read, output.
-# From platform.claude.com/docs/en/about-claude/pricing, checked 2026-10-26. A model id is matched
-# by its longest prefix in this table (claude-haiku-4-5-20251001 is claude-haiku-4-5). Fast mode
-# ("<model> fast"): the fast base price with the usual cache multipliers on top, as that page says.
+# Claude rows from platform.claude.com/docs/en/about-claude/pricing (checked 2026-10-26);
+# Gemini 4 rows from aistudio.google.com/docs/pricing (checked 2026-12-04; implicit caching, output includes thinking).
+# A model id is matched by its longest prefix in this table (claude-haiku-4-5-20251001 is claude-haiku-4-5).
+# Fast mode ("<model> fast"): the fast base price with the usual cache multipliers on top, as that page says.
 # Claude Haiku 5.5 costs more past 100K-token prompts; a bucket can't tell, so this is the lower tier.
 # config.json "prices" adds to or overrides this table, same shape. A model in neither is
 # "unpriced" and left out of every sum, never counted as free.
@@ -4047,6 +4433,8 @@ PRICES = {
     "claude-sonnet-4": [3, 3.75, 6, 0.30, 15],
     "claude-haiku-5-5": [0.10, 0.125, 0.20, 0.01, 0.50],
     "claude-haiku-4-5": [1, 1.25, 2, 0.10, 5],
+    "gemini-4-neon": [3.00, 3.00, 3.00, 0.15, 15.00],
+    "gemini-4-hydrogen": [1.50, 1.50, 1.50, 0.075, 7.50],
 }
 
 
@@ -4081,9 +4469,9 @@ def usage_by_owner(since=None, until=None):
 
 
 def worker_usage(workers):
-    """{worker name: usage or None}: None for a Cursor worker (no transcript to read) and one
-    whose session isn't known yet."""
-    sids = {n: w.get("session") for n, w in workers.items() if w.get("session") and not is_external(w)}
+    """{worker name: usage or None}: None for agents without readable transcripts (Cursor, Codex)
+    and one whose session isn't known yet."""
+    sids = {n: w.get("session") for n, w in workers.items() if w.get("session") and session_countable(w)}
     usage = session_usage(set(sids.values()))
     return {n: usage.get(sids.get(n)) for n in workers}
 
@@ -4098,9 +4486,9 @@ def short_count(n):
 
 
 def worker_cost(workers, since=None, until=None):
-    """{worker name: USD spent, or None}: None for a Cursor worker, one with no session yet, or
-    one whose tokens are all on unpriced models."""
-    sids = {n: w.get("session") for n, w in workers.items() if w.get("session") and not is_external(w)}
+    """{worker name: USD spent, or None}: None for agents without readable transcripts, one with no
+    session yet, or one whose tokens are all on unpriced models."""
+    sids = {n: w.get("session") for n, w in workers.items() if w.get("session") and session_countable(w)}
     buckets = session_buckets(set(sids.values()))
     out = {}
     for name in workers:
@@ -4116,6 +4504,24 @@ def worker_cost(workers, since=None, until=None):
     return out
 
 
+def cache_hit_rate(inp, write, read):
+    """Cache hit fraction (0.0..1.0) over prompt tokens, or None when no prompt tokens."""
+    denom = inp + write + read
+    return (read / denom) if denom > 0 else None
+
+
+def cache_hit_word(inp, write, read):
+    rate = cache_hit_rate(inp, write, read)
+    return "-" if rate is None else f"{round(rate * 100)}%"
+
+
+def agy_in_use(workers=None):
+    if secretary_agent() == "agy":
+        return True
+    workers = read_registry()[1] if workers is None else workers
+    return any(w.get("agent") == "agy" for w in workers.values())
+
+
 def money(usd):
     """$0.42, $6.2, $123: dollars in about five characters."""
     return f"${usd:.2f}" if usd < 1 else f"${usd:.1f}" if usd < 100 else f"${usd:.0f}"
@@ -4127,20 +4533,39 @@ def money_word(usd, budget=None):
     return f"{spent} / {money(float(budget))}" if budget else spent
 
 
-def spend_today_line():
+def spend_today_line(blocking_quota=False):
     """"今天花费：秘书 $44.5 · 全部 $210": the secretary isn't a worker row, and the total takes in the
-    shelved and closed workers too. Empty when nothing was spent."""
+    shelved and closed workers too. Appends token total + cache hit rate when prompt tokens exist,
+    and agy weekly quota progress when agy is in use. Empty when nothing was spent and no quota."""
     today = dt.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
     per_owner = {}
+    tot_inp = tot_w = tot_read = tot_out = 0
     for owner, per in usage_by_owner(since=today).items():
         costs = [cost_of(v, *k.split("|")) for k, v in per.items()]
         per_owner[owner] = sum(c for c in costs if c is not None)
+        for v in per.values():
+            tot_inp += v[0]
+            tot_w += v[1] + v[2]
+            tot_read += v[3]
+            tot_out += v[4]
     total = sum(per_owner.values())
-    if not total:
+    quota = (agy_quota_summary(agy_quota(blocking=blocking_quota))
+             if (agy_in_use() and "agy_quota_summary" in globals() and "agy_quota" in globals()) else "")
+    if not total and not quota:
         return ""
-    sec = per_owner.get(config()["secretary_name"], 0.0)
-    return tr(f"今天花费：秘书 {money(sec)} · 全部 {money(total)}",
-              f"Spent today: secretary {money(sec)} · everything {money(total)}")
+    parts = []
+    if total:
+        sec = per_owner.get(config()["secretary_name"], 0.0)
+        parts.append(tr(f"今天花费：秘书 {money(sec)} · 全部 {money(total)}",
+                        f"Spent today: secretary {money(sec)} · everything {money(total)}"))
+        hit = cache_hit_rate(tot_inp, tot_w, tot_read)
+        if hit is not None:
+            tok = short_count(tot_inp + tot_w + tot_read + tot_out)
+            parts.append(tr(f"token {tok} · 命中 {round(hit * 100)}%",
+                            f"{tok} tok · cache {round(hit * 100)}%"))
+    if quota:
+        parts.append(tr(f"agy 额度 {quota}", f"agy quota {quota}"))
+    return " · ".join(parts)
 
 
 def worker_moneys(workers):
@@ -4161,9 +4586,15 @@ def usage_word(use):
 
 
 def usage_detail(use):
-    return "" if use is None else tr("token：输入 {} · 缓存写 {} · 缓存读 {} · 输出 {}",
-                                     "tokens: input {} · cache write {} · cache read {} · output {}").format(
+    if use is None:
+        return ""
+    base = tr("token：输入 {} · 缓存写 {} · 缓存读 {} · 输出 {}",
+              "tokens: input {} · cache write {} · cache read {} · output {}").format(
         *map(short_count, use))
+    hit = cache_hit_rate(use[0], use[1], use[2])
+    if hit is not None:
+        base += tr(f" · 命中 {round(hit * 100)}%", f" · cache {round(hit * 100)}%")
+    return base
 
 
 def exited_session(key):
@@ -5507,7 +5938,7 @@ def cmd_status(args):
             rows.append((n, Path(w["dir"]).name, (w.get("shelved_at") or "")[:16].replace("T", " "), usage_word(usage[n]),
                          (w.get("shelf_summary") or w.get("last_summary") or "").replace("\n", " ")[:60]))
         print_rows(rows)
-    spend = spend_today_line()
+    spend = spend_today_line(blocking_quota=not (HOME / "agy-quota.json").exists())
     if spend:
         print("\n" + spend)
     print_reminders()
@@ -6170,27 +6601,42 @@ def cmd_cost(args):
     if not usage:
         print(tr(f"{span}：没有花费记录。", f"{span}: nothing spent."))
         return
-    head = tr(("worker", "模型", "输入", "缓存写5m", "缓存写1h", "缓存读", "输出", "USD"),
-              ("worker", "model", "input", "write 5m", "write 1h", "read", "output", "USD"))
+    head = tr(("worker", "模型", "输入", "缓存写5m", "缓存写1h", "缓存读", "命中率", "输出", "USD"),
+              ("worker", "model", "input", "write 5m", "write 1h", "read", "cache", "output", "USD"))
     rows, grand, unpriced = [head], 0.0, set()
+    tot_parts = [0] * USAGE_PARTS
     per_owner = []
     for owner, per in usage.items():
         total = sum(c for c in (cost_of(v, *k.split("|")) for k, v in per.items()) if c is not None)
         per_owner.append((total, owner, per))
     for total, owner, per in sorted(per_owner, key=lambda x: -x[0]):
+        owner_parts = [0] * USAGE_PARTS
         for i, (key, v) in enumerate(sorted(per.items(), key=lambda kv: -sum(kv[1]))):
             model, speed = key.split("|")
             usd = cost_of(v, model, speed)
             if usd is None:
                 unpriced.add(model)
+            owner_parts = [a + b for a, b in zip(owner_parts, v)]
+            tot_parts = [a + b for a, b in zip(tot_parts, v)]
             rows.append((owner if i == 0 else "", short_model(model) + (" fast" if speed == "fast" else ""),
-                         *map(short_count, v), tr("未计价", "unpriced") if usd is None else money(usd)))
+                         short_count(v[0]), short_count(v[1]), short_count(v[2]), short_count(v[3]),
+                         cache_hit_word(v[0], v[1] + v[2], v[3]), short_count(v[4]),
+                         tr("未计价", "unpriced") if usd is None else money(usd)))
         if len(per) > 1:
-            rows.append(("", tr("小计", "subtotal"), "", "", "", "", "", money(total)))
+            rows.append(("", tr("小计", "subtotal"), "", "", "", "",
+                         cache_hit_word(owner_parts[0], owner_parts[1] + owner_parts[2], owner_parts[3]),
+                         "", money(total)))
         grand += total
-    rows.append((tr("合计", "total"), "", "", "", "", "", "", money(grand)))
+    rows.append((tr("合计", "total"), "", short_count(tot_parts[0]), short_count(tot_parts[1]),
+                 short_count(tot_parts[2]), short_count(tot_parts[3]),
+                 cache_hit_word(tot_parts[0], tot_parts[1] + tot_parts[2], tot_parts[3]),
+                 short_count(tot_parts[4]), money(grand)))
     print(tr(f"花费（{span}，按官方单价折算，不含未计价的模型）：", f"Spend ({span}, at list prices, unpriced models left out):"))
     print_rows(rows)
+    if agy_in_use() and "agy_quota" in globals():
+        q = agy_quota_summary(agy_quota(blocking=True))
+        if q:
+            print(tr(f"agy 周额度剩余：{q}", f"agy weekly quota remaining: {q}"))
     if unpriced:
         print(tr("未计价（单价表里没有，不算进合计；可在 config.json 的 prices 里补）：",
                  "Unpriced (not in the price table, left out of the total; add them under prices in config.json): ")
@@ -6879,7 +7325,10 @@ def claude_project(cwd):
 
 def secretary_memory_dir():
     """Claude Code keys auto memory by cwd, and the secretary's cwd is HOME. By the resolved cwd:
-    with HOME under a linked /home, an unresolved name is a dir nobody writes to."""
+    with HOME under a linked /home, an unresolved name is a dir nobody writes to. For an agy
+    secretary, memory lives directly under HOME/memory."""
+    if secretary_agent() == "agy":
+        return HOME / "memory"
     return claude_project(HOME.resolve()) / "memory"
 
 
@@ -7137,15 +7586,17 @@ def cmd_report(args):
         sys.exit(f"no worker {args.name}")
     text = sys.stdin.read().strip() or sys.exit("empty report: pass it on stdin")
     w = read_registry()[1][args.name]
-    if not is_external(w) and not w.get("delegated_by") and claude_model(w.get("model")) and report_type(parse_report(text)) != "PROGRESS":
+    if secretary_agent() == "claude" and not is_external(w) and not w.get("delegated_by") \
+            and claude_model(w.get("model")) and report_type(parse_report(text)) != "PROGRESS":
         sys.exit(f"NOT REPORTED: `report` takes only a PROGRESS from a Claude Code worker. Send a "
                  f"{report_type(parse_report(text))} with SendMessage(to: \"{config()['secretary_name']}\").")
-    # Cursor's subagents (Task tool) inherit the worker's environment and rules, and send
+    # Cursor's and agy's subagents inherit the worker's environment and rules, and may try to send
     # reports of their own. Only the worker's counts: a subagent's DONE ends the delegator's
-    # wait and gets the worker archived before it is done. Cursor puts the conversation's id in
-    # each shell's environment; a subagent is a conversation of its own, the worker's is the
-    # session sessionStart recorded. (Cursor 2026.10 fires no subagentStart / subagentStop.)
-    conv, session = os.environ.get("CURSOR_CONVERSATION_ID"), read_registry()[1][args.name].get("session")
+    # wait and gets the worker archived before it is done. Both put the conversation's id in each
+    # shell's environment; a subagent is a conversation of its own, the worker's is the session
+    # SessionStart recorded.
+    conv = os.environ.get("CURSOR_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    session = read_registry()[1][args.name].get("session")
     if conv and session and conv != session:
         append_log(args.name, "subagent-report-refused", text)
         sys.exit(f"NOT REPORTED: you are a subagent of {args.name} (conversation {conv}, the worker's is "
@@ -7223,10 +7674,10 @@ def cmd_model(args):
 
 
 def cmd_send(args):
-    """Secretary → external agent's worker: pasted into its window as one message. Sent while it
-    works, Cursor queues it until the turn ends; Codex takes it into the turn under way."""
+    """Secretary → external agent's worker (or any worker when the secretary itself has no
+    SendMessage, e.g. agy secretary): pasted into its window as one message."""
     w = read_registry()[1].get(args.name) or sys.exit(f"no worker {args.name}")
-    if not is_external(w):
+    if not is_external(w) and secretary_agent() == "claude":
         sys.exit(f"{args.name} is a Claude Code worker: use SendMessage(to: {args.name!r})")
     if not agent_running(w):
         sys.exit(f"{args.name} has no running agent (status {w['status']}); `claudesec wake {args.name}` it first")
@@ -7616,11 +8067,13 @@ def hook_agent_start(protocol):
 
 def hook_agent_prompt(protocol):
     hook_protocol(protocol)
-    hook_input()
+    data = hook_input()
     name = hooked_worker()
     if name:
         (worker_dir(name) / "busy").write_text(now())
-        back_at_work(name, new_turn=True)  # a prompt after a final report: an answer or new work
+        inv = data.get("invocationNum")
+        if inv is None or int(inv) <= 1:
+            back_at_work(name, new_turn=True)  # a prompt after a final report: an answer or new work
 
 
 def hook_agent_stop(protocol):
@@ -7769,17 +8222,7 @@ def secretary_hook(fn):
     return guarded
 
 
-@secretary_hook
-def hook_secretary_session_start():
-    # The real pane may legitimately change UUID on /clear; compact/resume also run this hook.
-    data = hook_input()
-    watchdog_note = ensure_reminder_checker()
-    if data.get("session_id"):
-        try:
-            record_secretary_session(data["session_id"])
-        except OSError as e:
-            watchdog_note = (watchdog_note or "") + f"\n[claudesec watchdog] Could not record secretary session: {e}"
-    focus, workers = read_registry()
+def secretary_startup_briefing(watchdog_note=""):
     out = [tr(f"[claudesec] 状态目录 {HOME}；你的宪法文件 {PROMPTS / 'secretary.md'}",
               f"[claudesec] State directory {HOME}; your constitution {PROMPTS / 'secretary.md'}")]
     if watchdog_note:
@@ -7832,7 +8275,146 @@ def hook_secretary_session_start():
                        f"The to-do list {HOME / 'notices.md'} has {len(notices)} things for the user to do (not decisions; "
                        "when the user has done one, `claudesec notice done N`):"),
                 *(f"- #{n} " + (f"[{t}] " if t else "") + text for n, t, text in notices)]
-    print("\n".join(out)[:9500])
+    return "\n".join(out)[:9500]
+
+
+@secretary_hook
+def hook_secretary_session_start():
+    # The real pane may legitimately change UUID on /clear; compact/resume also run this hook.
+    data = hook_input()
+    watchdog_note = ensure_reminder_checker()
+    if data.get("session_id"):
+        try:
+            record_secretary_session(data["session_id"])
+        except OSError as e:
+            watchdog_note = (watchdog_note or "") + f"\n[claudesec watchdog] Could not record secretary session: {e}"
+    print(secretary_startup_briefing(watchdog_note))
+
+
+def agy_secretary_guard():
+    return bool(os.environ.get("CLAUDESEC_SECRETARY")) and in_secretary_pane(config()["tmux_session"])
+
+
+def hook_agy_secretary_session_start():
+    """agy SessionStart hook for the secretary: records conversationId and injects rules + briefing."""
+    data = hook_input()
+    if not agy_secretary_guard():
+        return reply({})
+    watchdog_note = ensure_reminder_checker()
+    sid = data.get("conversationId") or data.get("session_id")
+    if sid:
+        try:
+            record_secretary_session(sid)
+        except OSError as e:
+            watchdog_note = (watchdog_note or "") + f"\n[claudesec watchdog] Could not record secretary session: {e}"
+    st = read_agy_secretary_state()
+    run_pid = st.get("run_pid") or current_run() or 0
+    update_agy_secretary_state(session_id=sid or st.get("session_id") or "", status="idle",
+                               updated_at=time.time(), prompt_injected_run=run_pid)
+    rules = secretary_prompt(agent="agy").read_text()
+    brief = secretary_startup_briefing(watchdog_note)
+    reply({"injectSteps": [{"systemMessage": {"systemMessage": f"{rules}\n\n---\n\n{brief}"}}]})
+
+
+def hook_agy_secretary_prompt():
+    """agy PreInvocation hook for the secretary: marks busy, injects rules on resumed start if
+    SessionStart didn't fire, and injects PROGRESS / daily review / overdue asks once per user turn."""
+    data = hook_input()
+    if not agy_secretary_guard():
+        return reply({})
+    st = read_agy_secretary_state()
+    sid = data.get("conversationId") or st.get("session_id") or ""
+    if sid and sid != st.get("session_id"):
+        with contextlib.suppress(OSError):
+            record_secretary_session(sid)
+    inv = int(data.get("invocationNum") or 1)
+    run_pid = st.get("run_pid") or current_run() or 0
+    context = []
+    if run_pid and st.get("prompt_injected_run") != run_pid:
+        rules = secretary_prompt(agent="agy").read_text()
+        brief = secretary_startup_briefing(ensure_reminder_checker())
+        context.append(f"{rules}\n\n---\n\n{brief}")
+    turn_key = f"{data.get('initialNumSteps', '')}:{data.get('lastUserInput', '')[:120]}"
+    first_in_turn = inv <= 1 and turn_key != st.get("last_turn_key")
+    update_agy_secretary_state(session_id=sid, status="busy", updated_at=time.time(),
+                               prompt_injected_run=run_pid,
+                               **({"last_turn_key": turn_key} if first_in_turn else {}))
+    if first_in_turn:
+        watchdog_note = ensure_reminder_checker()
+        if watchdog_note:
+            context.append(watchdog_note)
+        with contextlib.suppress(Exception):
+            progress = take_progress()
+            if progress:
+                context.append("\n".join([tr("[claudesec 进度] 上一轮以来 worker 的 PROGRESS。只给你掌握进度：不用转告用户，"
+                                             "不用回复 worker，也不用为它说话；用户问起进度时用得上。",
+                                             "[claudesec progress] The workers' PROGRESS since your last turn. Only for you to "
+                                             "know how they're doing: don't pass it on to the user, don't answer the workers, "
+                                             "don't say anything about it; it's for when the user asks."), *progress]))
+        prompt_text = str(data.get("lastUserInput", ""))
+        if not prompt_text.lstrip().startswith(NOT_USER):
+            try:
+                (HOME / USER_TURN).write_text(now())
+                (HOME / IDLE_NUDGES).unlink(missing_ok=True)
+                daily = first_sight_today()
+                if daily:
+                    context.insert(0, daily)
+            except OSError as e:
+                context.append(f"[claudesec watchdog] Could not record user activity: {e}")
+        with contextlib.suppress(Exception):
+            overdue = overdue_ask_note()
+            if overdue:
+                context.append(overdue)
+    if context:
+        reply({"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(context)}}]})
+    else:
+        reply({})
+
+
+def hook_agy_secretary_ask():
+    """agy PreToolUse hook on ask_question: same gating as hook_secretary_ask (deny outside user
+    turns; first-time user heads-up; move referenced #N queue items to doing)."""
+    data = hook_input()
+    if not agy_secretary_guard():
+        return reply({"decision": "allow"})
+    why = None
+    if not (HOME / USER_TURN).exists():
+        why = tr("这一轮不是用户刚说话开的（汇报、告警、提醒叫醒的），用户可能不在键盘前，框开着时你也收不到汇报和告警。"
+                 "不开选择框：要定的事 `claudesec queue add`，等用户下次说话再问。",
+                 "This turn wasn't started by the user (a report, alert or reminder woke you): they may not be at "
+                 "the keyboard, and while a box is open you hear no reports or alerts. No choice box: `claudesec "
+                 "queue add` the question and ask when the user next speaks.")
+    elif not (HOME / ASK_TOLD).exists():
+        (HOME / ASK_TOLD).write_text(now())
+        why = tr("第一次用选择框：先用文字告诉用户一声——框开着时打的字会被吞，数字直接选中对应选项；按 Esc 回到普通对话，"
+                 "这件留在待答，之后用文字答也行。说完再调用一次 ask_question。",
+                 "First choice box: tell the user in text first — while a box is open, typed text is lost and a "
+                 "digit picks that option at once; Esc goes back to the normal chat and the item stays waiting, to "
+                 "be answered in text later. Then call ask_question again.")
+    if why:
+        return reply({"decision": "deny", "reason": why})
+    args = (data.get("toolCall") or {}).get("args") or {}
+    questions = args.get("questions") or ([] if not args.get("question") else [args])
+    for num in asked_numbers(questions):
+        if queue_item_section(num) in ("todo", "backlog", "ideas"):
+            queue_move_quietly(num, "doing")
+    reply({"decision": "allow"})
+
+
+def hook_agy_secretary_stop():
+    """agy Stop hook for the secretary: clears USER_TURN, marks idle, and requeues inflight alerts
+    with backoff when the turn ended on an error."""
+    data = hook_input()
+    if not agy_secretary_guard():
+        return reply({})
+    (HOME / USER_TURN).unlink(missing_ok=True)
+    reason = str(data.get("terminationReason") or "")
+    if reason == "ERROR":
+        requeue_inflight_alerts(backoff=15)
+    else:
+        (HOME / "alerts" / "inflight.json").unlink(missing_ok=True)
+    update_agy_secretary_state(status="idle", updated_at=time.time())
+    reply({})
 
 
 # Not the user's own words: peer messages, background-task notices, claudesec's alerts.
@@ -8657,14 +9239,19 @@ TURN_ENTRIES = ("user", "assistant", "system", "attachment", "api-request")
 
 
 def watcher_armed():
-    """A secretary-watch hook is running (the one holding watch.lock wrote its pid)."""
+    """A secretary-watch hook (or agy secretary watcher thread inside `claudesec run`) is running."""
     try:
         pid = int((HOME / WATCH_PID).read_text())
         os.kill(pid, 0)
     except (OSError, ValueError):
         return False
     with contextlib.suppress(OSError):  # no /proc: alive will do
-        return b"secretary-watch" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+        if b"secretary-watch" in cmd:
+            return True
+        if secretary_agent() == "agy" and is_claudesec_run(pid):
+            return True
+        return False
     return True
 
 
@@ -8734,7 +9321,8 @@ def check_watch(now_t=None):
         quiet = now_t - last if last else since
         if quiet < TURN_HUNG_SECS or not (waiting or queued) or now_t - done.get("escaped", 0) < RESCUE_RETRY_SECS:
             return None
-        tmux("send-keys", "-t", pane, "Escape", check=False)
+        cut_key = "C-c" if s.get("agent") == "agy" else "Escape"
+        tmux("send-keys", "-t", pane, cut_key, check=False)
         done["escaped"] = now_t
         mins = int(quiet // 60)
         if done.get("hung_turn") != s["statusUpdatedAt"]:  # one note for a turn, however many Escs
@@ -8746,6 +9334,8 @@ def check_watch(now_t=None):
                            "look above and carry on. The alerts and messages piled up while it was stuck."))
         what = "escaped"
     elif s.get("status") in AT_PROMPT and waiting and since >= WATCH_LOST_SECS and not watcher_armed():
+        if s.get("agent") == "agy":
+            return None  # agy secretary's watcher thread lives in `claudesec run`, not a Stop hook
         if now_t - done.get("typed", 0) < RESCUE_RETRY_SECS:
             return None
         box = [line for line in pane_text(pane, suggestion="drop").splitlines() if line.startswith("❯")]
@@ -8781,6 +9371,10 @@ HOOKS = {
     "secretary-stop": hook_secretary_stop,
     "secretary-ask": hook_secretary_ask,
     "secretary-answered": hook_secretary_answered,
+    "agy-secretary-session-start": hook_agy_secretary_session_start,
+    "agy-secretary-prompt": hook_agy_secretary_prompt,
+    "agy-secretary-ask": hook_agy_secretary_ask,
+    "agy-secretary-stop": hook_agy_secretary_stop,
     "worker-budget": hook_worker_budget,
     "agent-start": hook_agent_start,
     "agent-prompt": hook_agent_prompt,
@@ -8851,12 +9445,15 @@ def main():
     s_start.add_argument("--new", action="store_true", help="start a fresh secretary conversation")
     s_start.add_argument("--restart", action="store_true", help="reload prompt and hooks, keeping the conversation")
     s_start.add_argument("-d", "--detach", action="store_true", help="don't switch or attach to tmux")
+    s_start.add_argument("--secretary-agent", dest="secretary_agent", choices=list(SECRETARY_AGENTS),
+                         help="override config secretary_agent (claude or agy)")
     s_start.add_argument(
         "--claude-arg", dest="claude_arg", action="append", default=[], metavar="ARG",
         help="extra argument passed through to claude (repeatable)",
     )
     s_start.set_defaults(fn=cmd_start)
     s_run = sub.add_parser("run"); s_run.add_argument("--new", action="store_true")
+    s_run.add_argument("--secretary-agent", dest="secretary_agent", choices=list(SECRETARY_AGENTS))
     s_run.add_argument("--wait-pid", action="append", help=argparse.SUPPRESS); s_run.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn"); s.add_argument("name"); s.add_argument("--dir")
     s.add_argument("--model"); s.add_argument("--discuss", action="store_true")

@@ -75,6 +75,9 @@
 <!-- if cursor -->
   `--agent cursor` 跑 Cursor，用户点名要 Cursor 做就用它；
 <!-- end cursor -->
+<!-- if agy -->
+  `--agent agy` 跑 Antigravity CLI（`agy`），用 Google AI 订阅额度；
+<!-- end agy -->
   没点名时用 config.json `delegate_agent` 里排第一个可用的，不带 `--model`：claudesec 用 config `delegate_model`。
   是 `claude`（或 ttadk 配上非 gpt 模型）时开出来是 `delegate_model` 上的 Claude Code worker，跟它说话用 SendMessage，它自己用 report 命令汇报；
   不带 `--agent` 的才是普通 Claude worker。收据里标 agent 和模型，如「（ttadk）」「（cursor）」「（claude / gpt-5.6-sol）」。见下面「外部 agent worker」。

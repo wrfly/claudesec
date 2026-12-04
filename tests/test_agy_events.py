@@ -1193,6 +1193,44 @@ class Supervision(EventsBase):
             "Enter to confirm · Esc to cancel\n"
         ))
 
+    def test_empty_prompt_box_recognizes_claude_pane_with_titled_top_bar_and_status_rows(self):
+        def check(screen):
+            self.cs.pane_text = lambda target, suggestion="mark": screen
+            return self.cs.empty_prompt_box("%0")
+
+        # A real Claude secretary pane: the top bar carries a title (not a bare rule), only the
+        # bottom rule is pure, status rows (⛁ / ⏵⏵ auto mode on) sit below the input box, and the
+        # empty prompt is `❯` followed by a non-breaking space. Must be empty.
+        self.assertTrue(check(
+            "───────────── secretary ─────────────\n"
+            "  previous turn output\n"
+            "❯\xa0\n"
+            "──────────────────────────────────────\n"
+            "⛁\n"
+            "⏵⏵ auto mode on\n"
+        ))
+        # Same pane with an unsent draft after ❯: not empty.
+        self.assertFalse(check(
+            "───────────── secretary ─────────────\n"
+            "  previous turn output\n"
+            "❯ 正在打字\n"
+            "──────────────────────────────────────\n"
+            "⛁\n"
+            "⏵⏵ auto mode on\n"
+        ))
+        # A body separator rule above the box must not be mistaken for the box's top edge: the
+        # region between the last two rules starts with body text, not `❯` / `>`.
+        self.assertTrue(check(
+            "───────────── secretary ─────────────\n"
+            "  previous turn output\n"
+            "──────────────────────────────────────\n"
+            "  more output\n"
+            "❯\n"
+            "──────────────────────────────────────\n"
+            "⛁\n"
+            "⏵⏵ auto mode on\n"
+        ))
+
     def test_idle_agy_secretary_with_real_gt_prompt_and_no_watch_is_rescued(self):
         self.cs.raise_alert("an event waiting while agy sits at >")
         self.age_secretary_event(1, minutes=5)

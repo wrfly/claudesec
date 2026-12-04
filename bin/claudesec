@@ -10304,18 +10304,15 @@ def empty_prompt_box(pane):
     """True when `pane` shows an empty input box (Claude Code `❯` or agy `>`, no unsent user draft)
     and the agent is not actively generating or showing a modal dialog.
     For agy (`>`), only the bottom horizontal-rule-framed input box counts, so `>` in body quotes,
-    previous prompts, or streaming output never looks like an empty prompt."""
+    previous prompts, or streaming output never looks like an empty prompt. Every other shape —
+    Claude Code's `❯` box, a titled top bar, status rows below the box, body rules in the viewport
+    — keeps the original rule: the last line starting with `❯` strips to exactly `❯`."""
     screen = pane_text(pane, suggestion="drop")
     lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
     if not lines:
         return False
-    if any(DIALOG_FOOTER.search(line) for line in lines[-4:]):
-        return False
     rule_idxs = [i for i, line in enumerate(lines) if PROMPT_RULE.match(line)]
     if len(rule_idxs) >= 2 and len(lines) - 1 - rule_idxs[-1] <= 3:
-        footer = "\n".join(lines[rule_idxs[-1] + 1:])
-        if PROMPT_BUSY_FOOTER.search(footer):
-            return False
         top_i, bot_i = rule_idxs[-2], rule_idxs[-1]
         box_lines = lines[top_i + 1:bot_i]
         # agy 1.5.x renders a background-task strip in its own rule-framed row below the input box
@@ -10324,24 +10321,22 @@ def empty_prompt_box(pane):
                 and all(PROMPT_BG_TASK.match(l) for l in box_lines)):
             top_i, bot_i = rule_idxs[-3], rule_idxs[-2]
             box_lines = lines[top_i + 1:bot_i]
-        if top_i > 0 and PROMPT_SPINNER.match(lines[top_i - 1]):
-            return False
-        if not box_lines:
-            return False
-        first = box_lines[0]
-        if first.startswith("❯"):
-            return len(box_lines) == 1 and first[1:].strip() == ""
-        if first.startswith(">"):
-            if len(box_lines) == 1 and first[1:].strip() == "":
-                return True
-            joined = " ".join([first[1:].strip(), *(l.strip() for l in box_lines[1:])]).strip()
-            return bool(AGY_PLACEHOLDER.match(joined))
-        return False
-    # Fallback without horizontal rules: only Claude Code's unique `❯` on the last non-empty line,
-    # never bare `>` (which is indistinguishable from a markdown quote or continuation line).
-    if PROMPT_BUSY_FOOTER.search("\n".join(lines[-3:])):
-        return False
-    return lines[-1].startswith("❯") and lines[-1][1:].strip() == ""
+        if box_lines and box_lines[0].startswith(">"):
+            # agy's framed `>` input box: only here does `>` mean a prompt. Bare `>` elsewhere
+            # (markdown quote, continuation line) never reaches this branch.
+            if any(DIALOG_FOOTER.search(line) for line in lines[-4:]):
+                return False
+            if PROMPT_BUSY_FOOTER.search("\n".join(lines[rule_idxs[-1] + 1:])):
+                return False
+            if top_i > 0 and PROMPT_SPINNER.match(lines[top_i - 1]):
+                return False
+            joined = " ".join([box_lines[0][1:].strip(), *(l.strip() for l in box_lines[1:])]).strip()
+            return joined == "" or bool(AGY_PLACEHOLDER.match(joined))
+    # Claude Code's `❯` box (or any non-agy shape): the original predicate. The screen may hold
+    # several pure rules (body separators, a titled top bar) and status rows below the box, so
+    # take the last `❯` line rather than requiring the screen's last line to be one.
+    box = [line for line in lines if line.startswith("❯")]
+    return bool(box) and box[-1].strip() == "❯"
 
 
 def agy_worker_events_waiting(name, w, now_t):

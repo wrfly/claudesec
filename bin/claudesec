@@ -181,9 +181,10 @@ def pretrust_delegation(boss, w, project, agent):
 
 DEFAULT_CONFIG = {
     "secretary_name": "secretary",
-    "secretary_agent": "claude",      # "claude" (default) or "agy" (Antigravity CLI)
-    "secretary_model": None,          # None = whatever claude/agy defaults to
+    "secretary_agent": "claude",      # "claude" (default), "agy" (Antigravity CLI) or "ttadk" (`ttadk claude`)
+    "secretary_model": None,          # None = whatever claude/agy/ttadk defaults to
     "agy_secretary_model": None,      # overrides secretary_model when secretary_agent is "agy"
+    "ttadk_secretary_model": None,    # when secretary_agent is "ttadk": this, else secretary_model, else gemini-4-neon
     # Each agent's default model; the machine's ~/.claudesec/config.json overrides these.
     # worker_model: plain Claude Code. The *_worker_model keys below are per-agent (None: its own default).
     "worker_model": "claude-sonnet-5-5",
@@ -507,16 +508,29 @@ def claude_extra_args(cfg):
     return [str(a) for a in raw]
 
 
-SECRETARY_AGENTS = ("claude", "agy")
+SECRETARY_AGENTS = ("claude", "agy", "ttadk")
 
 
 def secretary_agent(cfg=None, override=None):
-    """Which CLI runs the secretary itself: 'claude' (default) or 'agy'."""
+    """Which CLI runs the secretary itself: 'claude' (default), 'agy', or 'ttadk' (`ttadk claude`)."""
     raw = override or os.environ.get("CLAUDESEC_SECRETARY_AGENT") or (cfg or config()).get("secretary_agent") or "claude"
     val = str(raw).strip().lower()
     if val not in SECRETARY_AGENTS:
         sys.exit(f"claudesec: unsupported secretary_agent {raw!r}; expected one of {', '.join(SECRETARY_AGENTS)}")
     return val
+
+
+def secretary_is_claude_code(cfg=None, override=None):
+    """Whether the secretary runs Claude Code: plainly, or through `ttadk claude`. Only agy doesn't.
+    Everything Claude Code brings (prompts, SendMessage, hooks, transcripts) applies to both."""
+    return secretary_agent(cfg, override=override) != "agy"
+
+
+def ttadk_secretary_model(cfg=None):
+    """The model the ttadk secretary passes to `ttadk claude -m`: ttadk_secretary_model, else
+    secretary_model, else gemini-4-neon (the user's pick)."""
+    cfg = cfg or config()
+    return str(cfg.get("ttadk_secretary_model") or cfg.get("secretary_model") or "gemini-4-neon")
 
 
 def secretary_run_cmd(new=False, wait_pids=(), extra_args=(), agent=None):
@@ -559,7 +573,7 @@ def cmd_start(args):
             # The replacement waits for these old processes in cmd_run: this caller may be a Bash
             # of the old secretary and die on respawn, so waiting after respawn here is too late.
             holders = secretary_holders()
-            if secretary_agent() == "claude":
+            if secretary_is_claude_code(override=sec_agent):
                 agy_h = agy_secretary_holder()
                 if agy_h:
                     holders = [*holders, agy_h]
@@ -3301,7 +3315,7 @@ def run_agy_secretary(args, cfg):
     requeue_delivered_events(hold=0, all_convs=True)
     sid = None
     if not args.new:
-        sid, stale = secretary_resume_id(cfg["secretary_name"])
+        sid, stale = secretary_resume_id(cfg["secretary_name"], "agy")
         recorded = None
         with contextlib.suppress(OSError):
             recorded = (HOME / "secretary.session").read_text().strip() or None
@@ -3368,7 +3382,8 @@ def run_agy_secretary(args, cfg):
 
 
 def run_secretary(args):
-    """Runs inside the secretary's tmux window: the secretary's Claude Code or agy process itself."""
+    """Runs inside the secretary's tmux window: the secretary's Claude Code (plain or through
+    ttadk) or agy process itself."""
     cfg = config()
     sec_agent = secretary_agent(cfg, override=getattr(args, "secretary_agent", None))
     if not in_secretary_pane(cfg["tmux_session"]):
@@ -3439,17 +3454,27 @@ def run_secretary(args):
     # can't be exec'd is skipped. 11-13 a launcher script whose first line had become "# !/bin/sh"
     # (fine from a shell, which runs such a file itself) was passed over for the bare claude after it,
     # without the launcher's CLAUDE_CONFIG_DIR: "No conversation found", and the secretary was gone.
-    exe = shutil.which("claude") or sys.exit("claude is not on PATH; nothing was started")
-    argv = [exe, "-n", cfg["secretary_name"],
+    if sec_agent == "ttadk":
+        # The same launcher its workers use: `ttadk claude -m MODEL --skip-check --`, then claude's
+        # own arguments below. The model goes to ttadk, not to claude.
+        ttadk = TTADK_RUNTIMES["claude"]
+        ttadk.preflight()
+        exe = shutil.which("ttadk") or sys.exit("ttadk is not on PATH; nothing was started")
+        launcher = ttadk.launcher(ttadk_secretary_model(cfg))
+        model_args = []
+    else:
+        exe = shutil.which("claude") or sys.exit("claude is not on PATH; nothing was started")
+        launcher = [exe]
+        model_args = ["--model", cfg["secretary_model"]] if cfg["secretary_model"] else []
+    argv = [*launcher, "-n", cfg["secretary_name"],
             *claude_extra_args(cfg),
             "--settings", str(settings),
-            "--append-system-prompt-file", str(secretary_prompt()), *fresh_prompt(),
+            "--append-system-prompt-file", str(secretary_prompt(agent=sec_agent)), *fresh_prompt(),
             "--allowedTools", "Bash(claudesec *)"]
-    if cfg["secretary_model"]:
-        argv += ["--model", cfg["secretary_model"]]
+    argv += model_args
     argv += plugin_args(cfg, SECRETARY_WHO)
     if not args.new:
-        sid, stale = secretary_resume_id(cfg["secretary_name"])
+        sid, stale = secretary_resume_id(cfg["secretary_name"], sec_agent)
         if sid:
             resumed_elsewhere = live_holder(sid)
             if resumed_elsewhere:
@@ -3517,7 +3542,8 @@ def run_secretary(args):
         detach("shelve-all")
         # A claude that fails at start takes its error with the window: keep it on screen.
         if code and time.time() - started < QUICK_EXIT:
-            print(f"\nclaudesec: the secretary's claude exited with status {code} right after it started; "
+            what = "claude" if sec_agent == "claude" else f"claude (through {sec_agent})"
+            print(f"\nclaudesec: the secretary's {what} exited with status {code} right after it started; "
                   f"its error is above.", file=sys.stderr)
             with contextlib.suppress(EOFError, OSError):
                 if sys.stdin.isatty():
@@ -3574,16 +3600,17 @@ def record_secretary_session(sid):
             tmp.unlink(missing_ok=True)
 
 
-def secretary_resume_id(name):
+def secretary_resume_id(name, agent=None):
     """(the session `claudesec run` resumes, the recorded one if that has no conversation).
     A missing/blank marker recovers too: only transcripts named `name`, never the last arbitrary
     session in HOME. Claude keys the directory by resolved cwd; older unresolved ones count too.
+    agent: the secretary agent this start uses (an override), else the configured one.
     (None, …): no secretary conversation to resume, so the secretary starts fresh."""
     try:
         recorded = (HOME / "secretary.session").read_text().strip() or None
     except OSError:
         recorded = None
-    if secretary_agent() == "agy":
+    if (agent or secretary_agent()) == "agy":
         if recorded and agy_conversation_exists(recorded):
             return recorded, None
         return None, recorded
@@ -4127,7 +4154,7 @@ def prepare_worker(name, cfg, initial, cwd, fresh_log=True, agent=None, memory=N
         # What the previous process of this worker was handed but never got to read (it died
         # mid-turn or was killed) goes back unread, at once: nothing is lost across a restart.
         requeue_delivered_events(hold=0, who=name, all_convs=True)
-    prompt = render_prompt((PROMPTS / ("worker-external.md" if agent.external or delegated or secretary_agent(cfg) != "claude" else "worker.md")).read_text())
+    prompt = render_prompt((PROMPTS / ("worker-external.md" if agent.external or delegated or not secretary_is_claude_code(cfg) else "worker.md")).read_text())
     prompt = (prompt.replace("{{NAME}}", name).replace("{{SECRETARY}}", cfg["secretary_name"])
               .replace("{{CLAUDESEC}}", hook_cmd()).replace("{{AGENT}}", agent.describe))
     if agent.protocol == "agy":
@@ -8461,7 +8488,7 @@ def cmd_report(args):
         sys.exit(f"no worker {args.name}")
     text = sys.stdin.read().strip() or sys.exit("empty report: pass it on stdin")
     w = read_registry()[1][args.name]
-    if secretary_agent() == "claude" and not is_external(w) and not w.get("delegated_by") \
+    if secretary_is_claude_code() and not is_external(w) and not w.get("delegated_by") \
             and claude_model(w.get("model")) and report_type(parse_report(text)) != "PROGRESS":
         sys.exit(f"NOT REPORTED: `report` takes only a PROGRESS from a Claude Code worker. Send a "
                  f"{report_type(parse_report(text))} with SendMessage(to: \"{config()['secretary_name']}\").")
@@ -8579,7 +8606,7 @@ def cmd_send(args):
     `claudesec watch` prints into its next turn when it is an agy worker, else pasted into its
     window."""
     w = read_registry()[1].get(args.name) or sys.exit(f"no worker {args.name}")
-    if not is_external(w) and secretary_agent() == "claude":
+    if not is_external(w) and secretary_is_claude_code():
         sys.exit(f"{args.name} is a Claude Code worker: use SendMessage(to: {args.name!r})")
     if not agent_running(w):
         sys.exit(f"{args.name} has no running agent (status {w['status']}); `claudesec wake {args.name}` it first")
@@ -10503,7 +10530,7 @@ def main():
     s_start.add_argument("--restart", action="store_true", help="reload prompt and hooks, keeping the conversation")
     s_start.add_argument("-d", "--detach", action="store_true", help="don't switch or attach to tmux")
     s_start.add_argument("--secretary-agent", dest="secretary_agent", choices=list(SECRETARY_AGENTS),
-                         help="override config secretary_agent (claude or agy)")
+                         help="override config secretary_agent (claude, agy or ttadk)")
     s_start.add_argument(
         "--claude-arg", dest="claude_arg", action="append", default=[], metavar="ARG",
         help="extra argument passed through to claude (repeatable)",

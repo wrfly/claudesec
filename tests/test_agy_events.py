@@ -1089,6 +1089,130 @@ class Supervision(EventsBase):
         self.assertEqual(self.cs.check_watch(now), "typed")
         typed = [k for k in keys if k[:1] == ("send-keys",) and "-l" in k]
         self.assertEqual(len(typed), 1)
+        self.assertEqual(typed[0][-1][:11], "[claudesec]")
+        self.assertEqual(keys[-1], ("send-keys", "-t", "%0", "Enter"))
+
+    def test_empty_prompt_box_handles_real_agy_gt_shapes_and_ignores_body_or_busy(self):
+        def check(screen):
+            self.cs.pane_text = lambda target, suggestion="mark": screen
+            return self.cs.empty_prompt_box("%0")
+
+        # 1) Real agy 1.5.24 idle empty `>` box (with previous user `>` turn in body)
+        self.assertTrue(check(
+            "> 请只回复 LIVE_OK\n"
+            "  LIVE_OK\n"
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "? for shortcuts          auto · Gemini 4 Neon · medium\n"
+        ))
+        # Also when an unrelated background-task strip sits in a framed row below the input box
+        self.assertTrue(check(
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "  ● [22:56:16] some-bg-task running\n"
+            "────────────────────────\n"
+            "? for shortcuts          auto · Gemini 4 Neon · medium · 1 task(s) · /tasks\n"
+        ))
+
+        # 2) Real agy 1.5.24 fresh idle `> Auto mode: ...` / Plan / Accept-edits placeholders
+        #    (even with announcement banner `┃ esc to dismiss` above the box)
+        self.assertTrue(check(
+            " ┃ Gemini 4 Carbon now available!\n"
+            " ┃ esc to dismiss\n"
+            "────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────\n"
+            "? for shortcuts          auto · Gemini 4 Neon · medium\n"
+        ))
+        self.assertTrue(check(
+            "────────────────────────\n"
+            "> Plan mode: research & plan only (shift+tab to cycle)\n"
+            "────────────────────────\n"
+            "? for shortcuts          plan · Gemini 4 Neon · medium\n"
+        ))
+        self.assertTrue(check(
+            "────────────────────────\n"
+            "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)\n"
+            "────────────────────────\n"
+            "? for shortcuts          accept-edits · Gemini 4 Neon · medium\n"
+        ))
+
+        # 3) Real user drafts (including one starting with "Auto mode" or multi-line quote draft)
+        self.assertFalse(check(
+            "────────────────────────\n"
+            "> 帮我看一下\n"
+            "────────────────────────\n"
+            "                         auto · Gemini 4 Neon · medium\n"
+        ))
+        self.assertFalse(check(
+            "────────────────────────\n"
+            "> Auto mode is broken\n"
+            "────────────────────────\n"
+            "? for shortcuts\n"
+        ))
+        self.assertFalse(check(
+            "────────────────────────\n"
+            ">\n"
+            "> quoted continuation\n"
+            "────────────────────────\n"
+        ))
+
+        # 4) `>` in body text (markdown blockquote / continuation), not a bottom framed prompt box
+        self.assertFalse(check(
+            "Here is the quoted excerpt:\n"
+            "> line one\n"
+            ">\n"
+        ))
+        self.assertFalse(check(
+            "Markdown quote above:\n"
+            ">\n"
+            "────────────────────────\n"
+            "> user draft\n"
+            "────────────────────────\n"
+            "? for shortcuts\n"
+        ))
+
+        # 5) agy actively generating: keeps showing `>` box, but footer says `esc to cancel` / spinner
+        self.assertFalse(check(
+            "> 请只回复 LIVE_OK\n"
+            "⣯  Generating...\n"
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "esc to cancel            auto · Gemini 4 Neon · medium\n"
+        ))
+
+        # 6) Modal dialog open at bottom
+        self.assertFalse(check(
+            "Do you trust this folder?\n"
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "Enter to confirm · Esc to cancel\n"
+        ))
+
+    def test_idle_agy_secretary_with_real_gt_prompt_and_no_watch_is_rescued(self):
+        self.cs.raise_alert("an event waiting while agy sits at >")
+        self.age_secretary_event(1, minutes=5)
+        now = time.time()
+        self.cs.secretary_session = lambda: {"agent": "agy", "status": "idle", "sessionId": "s",
+                                             "statusUpdatedAt": (now - 3600) * 1000}
+        self.cs.transcript_tail = lambda sid: (None, False)
+        self.cs.session_pane = lambda s: "%0"
+        self.cs.pane_text = lambda target, suggestion="mark": (
+            "────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────\n"
+            "? for shortcuts          auto · Gemini 4 Neon · medium\n"
+        )
+        self.cs.watcher_armed = lambda: False
+        keys = []
+        self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+        self.assertEqual(self.cs.check_watch(now), "typed")
+        typed = [k for k in keys if k[:1] == ("send-keys",) and "-l" in k]
+        self.assertEqual(len(typed), 1)
         self.assertTrue(typed[0][-1].startswith("[claudesec]"))
         self.assertEqual(keys[-1], ("send-keys", "-t", "%0", "Enter"))
 

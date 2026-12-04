@@ -18,6 +18,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from test_external_sessions import load
 
@@ -961,6 +962,118 @@ class AgyUsageQuotaAndCost(AgyBase):
         out_84_85 = run_case(0.16, 0.15)  # 84% used (yellow), 85% used (red)
         self.assertIn("\033[33m▰▰▰▰▰▰▰\033[0m\033[2m▱\033[0m \033[33m84%\033[0m", out_84_85)
         self.assertIn("\033[31m▰▰▰▰▰▰▰\033[0m\033[2m▱\033[0m \033[31m85%\033[0m", out_84_85)
+
+    def test_agy_screen_up_and_confirm_resume_with_two_line_statusline(self):
+        running_screen = (
+            "> 先读 /home/mr/.claudesec/workers/cl-docker-cred/initial.md\n"
+            "  全文：那是秘书给你的消息原文（任务书或唤醒说明），放在文件里只为不让它出现在命令行上。照它做。\n"
+            "5.2k in | 564 out | 292 thinking\n"
+            "● Bash(echo \"PATH=$PATH\") (ctrl+o to expand)\n"
+            "⡿  Running command...\n"
+            "└ Tip: You can switch conversations with /resume.\n"
+            "──────────────────────────────────────────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "──────────────────────────────────────────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓16k ⛁677.3k │ $0.71\n"
+        )
+        idle_screen = (
+            "──────────────────────────────────────────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "──────────────────────────────────────────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓16k ⛁677.3k │ $0.71\n"
+        )
+        bg_strip_screen = (
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "  ● [22:56:16] some-bg-task running\n"
+            "────────────────────────\n"
+            "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓16k ⛁677.3k │ $0.71\n"
+        )
+        history_question_screen = (
+            "Do you want to proceed with option A?\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ $0.71\n"
+        )
+        legacy_screen = (
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "? for shortcuts          auto · Gemini 4 Neon · medium\n"
+        )
+        trust_screen = (
+            "Do you trust this folder?\n"
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "Enter to confirm · Esc to cancel\n"
+        )
+        modal_screen = (
+            "Confirm action?\n"
+            "  1. Yes\n"
+            "  2. No\n"
+            "Enter to confirm · Esc to cancel\n"
+        )
+
+        # Positive cases
+        for s in (running_screen, idle_screen, bg_strip_screen, history_question_screen, legacy_screen):
+            self.assertTrue(self.cs.agy_screen_up(s), s)
+        # Negative cases
+        for s in ("", "   \n", "Loading session...\n", "Error: not found\n",
+                  "Quote:\n> foo\n> bar\n", trust_screen, modal_screen):
+            self.assertFalse(self.cs.agy_screen_up(s), s)
+
+        # confirm_resume succeeds on the real running two-line statusLine screen and
+        # after auto-answering a trust dialog.
+        agy = self.cs.AGENTS["agy"]
+        d = self.home / "workers" / "w1"
+        d.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(self.cs.time, "sleep", lambda _: None):
+            screens = iter(["", trust_screen, running_screen, running_screen, running_screen])
+            sent = []
+
+            def fake_tmux(*args, **kwargs):
+                if args[0] == "display":
+                    return "0"
+                if args[0] == "send-keys":
+                    sent.append(args)
+                return ""
+
+            self.cs.pane_text = lambda target, suggestion="mark": next(screens, running_screen)
+            self.cs.tmux = fake_tmux
+            verdict, last_screen = agy.confirm_resume("w1", "%9", d, "conv-1")
+            self.assertEqual(verdict, "ok")
+            self.assertIn("auto · Gemini 4 Neon", last_screen)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][-1], "Enter")
+
+            # Conversation history containing "Do you want to..." above the prompt box still succeeds
+            self.cs.pane_text = lambda target, suggestion="mark": history_question_screen
+            verdict2, _ = agy.confirm_resume("w1", "%9", d, "conv-1")
+            self.assertEqual(verdict2, "ok")
+
+    def test_answer_agy_secretary_dialogs_exits_on_two_line_statusline(self):
+        import threading
+        idle_screen = (
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓16k ⛁677.3k │ $0.71\n"
+        )
+        seen_targets = []
+        self.cs.pane_text = lambda target, suggestion="mark": seen_targets.append(target) or idle_screen
+        self.cs.tmux = lambda *a, **k: ""
+        with mock.patch.object(self.cs.time, "sleep", lambda _: None):
+            self.cs.answer_agy_secretary_dialogs("%0", threading.Event())
+        # Stopped on the very first poll and never passed screen text as a tmux target
+        self.assertEqual(seen_targets, ["%0"])
 
 
 if __name__ == "__main__":

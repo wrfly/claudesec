@@ -3354,7 +3354,7 @@ def answer_agy_secretary_dialogs(pane, stop_event):
         if AGY_TRUST.search(screen):
             tmux("send-keys", "-t", pane, "Enter", check=False)
             return
-        if AGY_UP.search(screen) or empty_prompt_box(screen):
+        if agy_screen_up(screen):
             return
 
 
@@ -4567,9 +4567,13 @@ class Agent:
         """A line for the user about a dialog that only they may answer, or ""."""
         return ""
 
+    def screen_up(self, screen):
+        """True when `screen` shows this agent's TUI is up (resumed or started)."""
+        return bool(self.up and self.up.search(screen.rstrip()))
+
     def confirm_resume(self, name, pane, d, sid):
         """Woken and up? An external agent's resumed conversation may report no session at start,
-        so the screen tells: self.up on it, and no question left."""
+        so the screen tells: screen_up on it, and no question left."""
         screen = ""
         for i in range(30):
             time.sleep(1)
@@ -4580,7 +4584,7 @@ class Agent:
                 continue
             if self.dialog_hint(screen):
                 return "dialog", screen
-            if i >= self.up_after and self.up.search(screen.rstrip()) and not DIALOG_FOOTER.search(screen[-600:]):
+            if i >= self.up_after and self.screen_up(screen) and not screen_dialog(screen):
                 return "ok", screen
         return "agent did not come up within 30s", screen
 
@@ -10535,39 +10539,57 @@ def session_pane(s):
 PROMPT_RULE = re.compile(r"^\s*─{4,}\s*$")
 PROMPT_BUSY_FOOTER = re.compile(r"(?:ctrl\+c|esc) to (?:interrupt|cancel|stop)", re.I)
 PROMPT_SPINNER = re.compile(r"^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+")
+PROMPT_SPINNER_SUB = re.compile(r"^\s*[└├]\s+")
 PROMPT_BG_TASK = re.compile(r"^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+")
 # agy 1.5.x renders an empty-box mode hint in bright black (\x1b[90m), e.g.:
 # "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"
 AGY_PLACEHOLDER = re.compile(r"^[A-Za-z][A-Za-z -]* mode:\s+.+\(shift\+tab to cycle\)\s*$", re.I)
 
 
-def empty_prompt_box(pane):
-    """True when `pane` shows an empty input box (Claude Code `❯` or agy `>`, no unsent user draft)
-    and the agent is not actively generating or showing a modal dialog.
-    For agy (`>`), only the bottom horizontal-rule-framed input box counts, so `>` in body quotes,
-    previous prompts, or streaming output never looks like an empty prompt."""
-    screen = pane_text(pane, suggestion="drop")
+def _prompt_box(lines):
+    """Locate the bottom horizontal-rule-framed input box (Claude Code `❯` or agy `>`).
+    Returns (top_i, box_lines, footer) or None when no such bottom box is present."""
+    rule_idxs = [i for i, line in enumerate(lines) if PROMPT_RULE.match(line)]
+    if len(rule_idxs) < 2 or len(lines) - 1 - rule_idxs[-1] > 3:
+        return None
+    footer = "\n".join(lines[rule_idxs[-1] + 1:])
+    top_i, bot_i = rule_idxs[-2], rule_idxs[-1]
+    box_lines = lines[top_i + 1:bot_i]
+    # agy 1.5.x renders a background-task strip in its own rule-framed row below the input box
+    # (e.g. "  ● [22:56:16] cmd running"); step up one rule pair to reach the input box itself.
+    if (len(rule_idxs) >= 3 and box_lines
+            and all(PROMPT_BG_TASK.match(l) for l in box_lines)):
+        top_i, bot_i = rule_idxs[-3], rule_idxs[-2]
+        box_lines = lines[top_i + 1:bot_i]
+    if not box_lines:
+        return None
+    return top_i, box_lines, footer
+
+
+def _spinner_above(lines, top_i):
+    """True when an active braille spinner sits immediately above the input box's top rule
+    (allowing up to 3 tree sub-lines like `└ Tip: ...` rendered beneath the spinner)."""
+    k = top_i - 1
+    skipped = 0
+    while k >= 0 and skipped < 3 and PROMPT_SPINNER_SUB.match(lines[k]):
+        k -= 1
+        skipped += 1
+    return k >= 0 and bool(PROMPT_SPINNER.match(lines[k]))
+
+
+def screen_empty_prompt_box(screen):
+    """Pure-screen version of empty_prompt_box()."""
     lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
     if not lines:
         return False
     if any(DIALOG_FOOTER.search(line) for line in lines[-4:]):
         return False
-    rule_idxs = [i for i, line in enumerate(lines) if PROMPT_RULE.match(line)]
-    if len(rule_idxs) >= 2 and len(lines) - 1 - rule_idxs[-1] <= 3:
-        footer = "\n".join(lines[rule_idxs[-1] + 1:])
+    box = _prompt_box(lines)
+    if box is not None:
+        top_i, box_lines, footer = box
         if PROMPT_BUSY_FOOTER.search(footer):
             return False
-        top_i, bot_i = rule_idxs[-2], rule_idxs[-1]
-        box_lines = lines[top_i + 1:bot_i]
-        # agy 1.5.x renders a background-task strip in its own rule-framed row below the input box
-        # (e.g. "  ● [22:56:16] cmd running"); step up one rule pair to reach the input box itself.
-        if (len(rule_idxs) >= 3 and box_lines
-                and all(PROMPT_BG_TASK.match(l) for l in box_lines)):
-            top_i, bot_i = rule_idxs[-3], rule_idxs[-2]
-            box_lines = lines[top_i + 1:bot_i]
-        if top_i > 0 and PROMPT_SPINNER.match(lines[top_i - 1]):
-            return False
-        if not box_lines:
+        if _spinner_above(lines, top_i):
             return False
         first = box_lines[0]
         if first.startswith("❯"):
@@ -10583,6 +10605,14 @@ def empty_prompt_box(pane):
     if PROMPT_BUSY_FOOTER.search("\n".join(lines[-3:])):
         return False
     return lines[-1].startswith("❯") and lines[-1][1:].strip() == ""
+
+
+def empty_prompt_box(pane):
+    """True when `pane` shows an empty input box (Claude Code `❯` or agy `>`, no unsent user draft)
+    and the agent is not actively generating or showing a modal dialog.
+    For agy (`>`), only the bottom horizontal-rule-framed input box counts, so `>` in body quotes,
+    previous prompts, or streaming output never looks like an empty prompt."""
+    return screen_empty_prompt_box(pane_text(pane, suggestion="drop"))
 
 
 def agy_worker_events_waiting(name, w, now_t):

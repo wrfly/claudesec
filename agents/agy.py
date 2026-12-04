@@ -4,6 +4,22 @@
 
 AGY_UP = re.compile(r"\? for shortcuts|(?:ctrl\+c|esc) to (?:interrupt|cancel)", re.I)
 AGY_TRUST = re.compile(r"Do you trust|Trust this (?:folder|workspace|directory)", re.I)
+
+
+def agy_screen_up(screen):
+    """True once agy's TUI is drawn on `screen` (idle or already running a turn), and not on a
+    modal/trust dialog. Recognizes both agy's default footer (`AGY_UP`) and the bottom
+    rule-framed `>` input box shown when a custom statusLine (`stack_with_default: false`)
+    replaces the default footer."""
+    if not screen or not screen.strip():
+        return False
+    if AGY_TRUST.search(screen) or screen_dialog(screen):
+        return False
+    if AGY_UP.search(screen.rstrip()):
+        return True
+    lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
+    box = _prompt_box(lines)
+    return bool(box and box[1][0].startswith(">"))
 AGY_AT_WORK = {"STARTING", "PROGRESS"}
 AGY_QUOTA_FILE = "agy-quota.json"
 AGY_QUOTA_TTL = 120
@@ -505,6 +521,9 @@ class Agy(Agent):
             time.sleep(1)
             return True
         return False
+
+    def screen_up(self, screen):
+        return agy_screen_up(screen)
 
     def interrupt(self, name, w):
         (worker_dir(name) / "interrupted").write_text(now())

@@ -1183,6 +1183,36 @@ class Supervision(EventsBase):
             "────────────────────────\n"
             "esc to cancel            auto · Gemini 4 Neon · medium\n"
         ))
+        # 5b) agy actively running with custom two-line statusLine (no `esc to cancel` in footer)
+        #     and a `└ Tip: ...` line between the braille spinner and the top rule
+        self.assertFalse(check(
+            "● Bash(echo \"PATH=$PATH\") (ctrl+o to expand)\n"
+            "⡿  Running command...\n"
+            "└ Tip: You can switch conversations with /resume.\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓16k ⛁677.3k │ $0.71\n"
+        ))
+        # 5c) agy idle with custom two-line statusLine (finished tool `└` output above, no spinner)
+        self.assertTrue(check(
+            "● Bash(echo \"PATH=$PATH\") (ctrl+o to expand)\n"
+            "└ PATH=/usr/bin:/bin\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓16k ⛁677.3k │ $0.71\n"
+        ))
+        # 5d) agy idle with user draft and custom two-line statusLine
+        self.assertFalse(check(
+            "────────────────────────────────────────\n"
+            "> 帮我看一下这个报错\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓16k ⛁677.3k │ $0.71\n"
+        ))
 
         # 6) Modal dialog open at bottom
         self.assertFalse(check(

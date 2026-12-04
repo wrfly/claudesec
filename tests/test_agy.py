@@ -162,10 +162,10 @@ class AgyWorker(AgyBase):
         self.assertIn("--resume conv-1", cmd)
         self.assertIn("-i ", cmd)
         self.assertIn(str(d / "initial.md"), cmd)
-        # Disabling both settings omits --settings; explicit --settings in agy_args is preserved
+        # Disabling all settings omits --settings; explicit --settings in agy_args is preserved
         cmd_off = self.cs.AGENTS["agy"].command(
             "w", "gemini-4-hydrogen-high", d,
-            {**cfg, "agy_secretary_statusline": False, "agy_hide_active_items": False},
+            {**cfg, "agy_secretary_statusline": False, "agy_hide_active_items": False, "agy_alt_screen_mode": False},
             resume="conv-1", prompt=False,
         )
         self.assertNotIn("--settings", cmd_off)
@@ -253,20 +253,45 @@ class DualModeSecretary(AgyBase):
                                 "--model", "gemini-4-hydrogen-high", "--resume", "conv-9", "--sandbox"])
         settings = json.loads(settings_path.read_text())
         self.assertTrue(settings["hideActiveItems"])
+        self.assertEqual(settings["altScreenMode"], "always")
         self.assertEqual(settings["statusLine"]["type"], "command")
         self.assertFalse(settings["statusLine"]["stack_with_default"])
         self.assertIn("claudesec-agy-statusline", settings["statusLine"]["command"])
 
-        # Disabling both settings omits --settings; explicit --settings in extra_args is preserved
+        # Disabling all settings omits --settings; explicit --settings in extra_args is preserved
         (self.home / "config.json").write_text(json.dumps({
             "language": "en", "secretary_agent": "agy",
-            "agy_secretary_statusline": False, "agy_hide_active_items": False}))
+            "agy_secretary_statusline": False, "agy_hide_active_items": False, "agy_alt_screen_mode": False}))
         self.cs.shutil.which = lambda c: "/usr/bin/agy" if c == "agy" else orig_which(c)
         try:
             _, argv_plain = self.cs.agy_secretary_argv(self.cs.config(), sid="conv-9")
         finally:
             self.cs.shutil.which = orig_which
         self.assertEqual(argv_plain, ["/usr/bin/agy", "--mode", "auto", "--resume", "conv-9"])
+
+    def test_agy_alt_screen_mode_config(self):
+        base_off = {"agy_secretary_statusline": False, "agy_hide_active_items": False}
+
+        # Default (missing key) writes "always"
+        p = self.cs.agy_secretary_settings_file(base_off)
+        self.assertIsNotNone(p)
+        self.assertEqual(json.loads(p.read_text()), {"altScreenMode": "always"})
+
+        # Explicit overrides ("default", "never", True -> "always")
+        for val, expected in [("default", "default"), ("never", "never"), (" always ", "always"), (True, "always")]:
+            p = self.cs.agy_secretary_settings_file({**base_off, "agy_alt_screen_mode": val})
+            self.assertIsNotNone(p, f"expected settings file for {val!r}")
+            self.assertEqual(json.loads(p.read_text()), {"altScreenMode": expected})
+
+        # False / empty / null / off values omit altScreenMode
+        for off_val in (False, "", "   ", None, "false", "off", "no", "0"):
+            p = self.cs.agy_secretary_settings_file({**base_off, "agy_alt_screen_mode": off_val})
+            self.assertIsNone(p, f"expected None for {off_val!r}")
+            p_with_hide = self.cs.agy_secretary_settings_file({
+                "agy_secretary_statusline": False, "agy_hide_active_items": True, "agy_alt_screen_mode": off_val,
+            })
+            self.assertIsNotNone(p_with_hide)
+            self.assertNotIn("altScreenMode", json.loads(p_with_hide.read_text()))
 
     def test_run_agy_secretary_starts_clears_hold_and_cleans_up(self):
         # Seed a pending Claude alert, a previously delivered event, and an active hold-off.

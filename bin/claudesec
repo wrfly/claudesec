@@ -206,6 +206,7 @@ DEFAULT_CONFIG = {
                                        # `claudesec watch` (see send_text); false: paste, as before
     "agy_secretary_statusline": True,  # custom agy statusLine (cache hit rate, tokens, cost, quota; subtracts watch task)
     "agy_hide_active_items": True,     # hideActiveItems: true via --settings so the routine `claudesec watch` bar stays hidden
+    "agy_alt_screen_mode": "always",   # altScreenMode via --settings ("always" pins input bar to bottom; false/""/null omits)
     # What `claudesec delegate` starts unless told --agent / --model: the first of these available here.
     "delegate_agent": ["cursor", "ttadk", "codex"],
     "delegate_model": None,           # None: the picked agent's default model
@@ -3288,11 +3289,18 @@ def agy_secretary_env():
 
 
 def agy_secretary_settings_file(cfg):
-    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems) without touching
-    the user's global ~/.gemini/antigravity-cli/settings.json. Returns Path or None."""
+    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems + altScreenMode)
+    without touching the user's global ~/.gemini/antigravity-cli/settings.json. Returns Path or None."""
     settings = {}
     if not setting_off(cfg.get("agy_hide_active_items", True)):
         settings["hideActiveItems"] = True
+    alt = cfg.get("agy_alt_screen_mode", "always")
+    if alt is True:
+        alt = "always"
+    if isinstance(alt, str):
+        alt = alt.strip()
+    if alt and not setting_off(alt):
+        settings["altScreenMode"] = str(alt)
     if not setting_off(cfg.get("agy_secretary_statusline", True)):
         sl = SELF.parent / "claudesec-agy-statusline"
         if sl.exists():

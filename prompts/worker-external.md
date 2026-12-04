@@ -72,7 +72,7 @@ DECISIONS 只为日后溯源，秘书不会转给用户，但会原样存档。�
 
 ## 干活
 
-- 秘书的话会直接出现在你的输入里（秘书用 `claudesec send` 粘贴进来）。
+- 秘书的话会出现在你的输入里（秘书用 `claudesec send` 转来）。
   以「用户决策：」开头的，是用户对你 NEED_DECISION 的回答。
 - 长输出别进对话：全量测试、构建、`curl` 拉 API、大 JSON / diff / 日志这类命令，把输出重定向到文件
   （`cmd > /tmp/claude-{{NAME}}/out.txt 2>&1`），只看 `tail`、`grep`、行数这些关键行。每一行进对话，

@@ -279,17 +279,28 @@ class DualModeSecretary(AgyBase):
         self.assertEqual(ask2["decision"], "allow")
         self.assertEqual(self.cs.queue_item_section("1"), "doing")
 
-        # Stop clears USER_TURN, marks idle; ERROR requeues inflight alerts with backoff
-        alerts = self.home / "alerts"
-        (alerts / "delivered").mkdir(parents=True, exist_ok=True)
-        (alerts / "delivered" / "a1.txt").write_text("worker w1 DONE")
-        (alerts / "inflight.json").write_text(json.dumps(["a1.txt"]))
+        # Stop clears USER_TURN, marks idle. An ERROR turn hands its events back unread with a
+        # backoff; a normal end acks what was handed over (agy put that output in front of it).
+        self.cs.record_event("worker w1 DONE")  # raise_alert is stubbed in this fixture
+        taken, _ = self.cs.pending_events()
+        self.assertIsNotNone(taken)
+        self.cs.take_event(taken)  # handed to that turn
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"terminationReason": "ERROR"}, {"CLAUDESEC_SECRETARY": "1"})
         self.assertFalse((self.home / self.cs.USER_TURN).exists())
         self.assertEqual(self.cs.read_agy_secretary_state()["status"], "idle")
-        self.assertTrue((alerts / "a1.txt").exists())
-        self.assertGreater(self.cs.read_agy_secretary_state()["quiet_until"], time.time())
+        self.assertEqual(self.cs.pending_events()[0]["status"], "new")  # owed again
+        self.assertGreater(self.cs.event_hold_until(), time.time())
+        self.cs.hold_events(0)
+
+        # A normal end acks it, and clears the backoff
+        self.cs.hold_events(90)
+        taken, _ = self.cs.pending_events()
+        self.cs.take_event(taken)
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"terminationReason": "COMPLETED"}, {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual(self.cs.all_events()[0]["status"], "acked")
+        self.assertEqual(self.cs.event_hold_until(), 0)
 
         # Non-user turn (alert message) denies ask_question
         self.run_hook(
@@ -303,18 +314,7 @@ class DualModeSecretary(AgyBase):
             {"CLAUDESEC_SECRETARY": "1"}))
         self.assertEqual(ask_denied["decision"], "deny")
 
-    def test_agy_prompt_box_detection_and_alert_batching(self):
-        idle_screen = "────────────────\n>\n────────────────\n? for shortcuts        auto · Gemini 4 Hydrogen · low\n"
-        draft_screen = "────────────────\n> hello world\n────────────────\n? for shortcuts\n"
-        busy_screen = "────────────────\n>\n────────────────\n? for shortcuts   ctrl+c to interrupt\n"
-        busy_esc_screen = "────────────────\n>\n────────────────\nesc to cancel     auto · Gemini 4 Hydrogen · low\n"
-        dialog_screen = "Do you trust this folder?\nEnter to confirm\n? for shortcuts\n>\n"
-        self.assertTrue(self.cs.agy_prompt_box_empty(idle_screen))
-        self.assertFalse(self.cs.agy_prompt_box_empty(draft_screen))
-        self.assertFalse(self.cs.agy_prompt_box_empty(busy_screen))
-        self.assertFalse(self.cs.agy_prompt_box_empty(busy_esc_screen))
-        self.assertFalse(self.cs.agy_prompt_box_empty(dialog_screen))
-
+    def test_alert_batching_still_serves_the_claude_watcher(self):
         alerts = self.home / "alerts"
         alerts.mkdir()
         (alerts / "1.txt").write_text("worker a DONE")
@@ -387,7 +387,7 @@ class DualModeSecretary(AgyBase):
             sys.stdin = old_in
         self.assertTrue(any("cw" in a for a in self.alerts))
 
-    def test_rollback_from_agy_to_claude_recovers_claude_session_and_inflight_alerts(self):
+    def test_rollback_from_agy_to_claude_recovers_claude_session_and_waiting_events(self):
         # Prior Claude Code secretary transcript exists under claude_project(HOME)
         proj = self.cs.claude_project(self.home.resolve())
         proj.mkdir(parents=True, exist_ok=True)
@@ -395,14 +395,12 @@ class DualModeSecretary(AgyBase):
             json.dumps({"type": "custom-title", "customTitle": "secretary"}, separators=(",", ":")) + "\n"
             + json.dumps({"type": "user", "message": {"content": "hi"}}, separators=(",", ":")) + "\n"
         )
-        # Active agy secretary session recorded in secretary.session + mid-turn inflight alert
+        # Active agy secretary session recorded in secretary.session, and an event it never read
         make_agy_db(self.cs.agy_dir() / "conversations" / "agy-sec-1.db",
                     [(1527, "gemini-4-hydrogen-low", time.time(), 1000, 10, 0, "r1")])
         (self.home / "secretary.session").write_text("agy-sec-1\n")
-        alerts = self.home / "alerts"
-        (alerts / "delivered").mkdir(parents=True, exist_ok=True)
-        (alerts / "delivered" / "pending-w.txt").write_text("worker w DONE")
-        (alerts / "inflight.json").write_text(json.dumps(["pending-w.txt"]))
+        self.cs.record_event("worker w DONE")
+        self.cs.hold_events(120)
 
         # Switch config back to claude: secretary_resume_id must recover claude-sec-old instead of exiting
         (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "claude"}))
@@ -410,10 +408,14 @@ class DualModeSecretary(AgyBase):
         self.assertEqual(sid, "claude-sec-old")
         self.assertEqual(stale, "agy-sec-1")
 
-        # Requeueing inflight alerts restores them to alerts/ without backoff
-        self.assertTrue(self.cs.requeue_inflight_alerts(backoff=0))
-        self.assertTrue((alerts / "pending-w.txt").exists())
-        self.assertFalse((alerts / "inflight.json").exists())
+        # events_to_alerts (what run_secretary does on this switch) hands the event to the Claude
+        # watcher as an alerts/ file, once, and clears the agy backoff
+        self.assertEqual(self.cs.events_to_alerts(), 1)
+        files = sorted((self.home / "alerts").glob("*.txt"))
+        self.assertEqual(len(files), 1)
+        self.assertIn("worker w DONE", files[0].read_text())
+        self.assertEqual(self.cs.pending_events()[0], None)  # nothing left for an agy watch
+        self.assertEqual(self.cs.event_hold_until(), 0)
 
     def test_cmd_status_prints_spend_and_reminders_in_default_claude_mode(self):
         (self.home / "config.json").write_text(json.dumps({"language": "en"}))

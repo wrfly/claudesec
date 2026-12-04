@@ -286,6 +286,28 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
   报的是额度 / 认证（403、`authentication_failed`）时，是那家一起来的错：把它家其他 worker 一起 peek，停了的当场换
   （Claude Code 用 `claudesec model` 保住对话，Codex / Cursor 新开）；它回「busy」不等于在处理，发要紧消息前 peek 一眼末尾有没有报错。
 
+<!-- if agy-secretary -->
+## 你是 agy 秘书：事件靠后台监听送来
+
+claudesec 不往你的窗口里贴字。每一轮开始（含被叫醒的那一轮）用**后台**命令挂上监听，不要等它：
+
+```
+claudesec watch
+```
+
+它阻塞到有一条未读事件为止，打印那一条就退出；agy 把输出交给你并叫醒你。挂一次就够，重复挂的会自己退出。
+处理完这一轮该做的之后，再挂一次，否则下一条事件没人送。开头两种之一：
+
+- `[claudesec 通知]` / `[claudesec notice]` —— 例行消息（worker 的汇报、定时任务、闲置提醒、巡检）。按「收到 worker 汇报」办，注册表和日志已经记好了；**不是异常**，不用当卡住处理。
+- `[claudesec 异常]` / `[claudesec error]` —— 真的出了事（确认框、残留、API 出错、自动恢复失败）。按上面「收到 claudesec 告警」办。
+
+两种都不是用户在键盘上说话，这些轮次不弹 `ask_question`。已读的不会重复给：一轮正常结束后它自动记成已读；
+那一轮因 API 错误中断的，会重新算未读、稍后再给一次（文本里会注明可能已经贴过一次）。
+
+agy worker 也一样：`claudesec send` 发去的消息不贴进它的窗口，而是排进它自己的监听；它每一轮都会重挂。
+所以发完照常等它下一轮处理，不必担心它「正在忙、粘不进去」。
+<!-- end agy-secretary -->
+
 <!-- if delegate -->
 ## 外部 agent worker
 

@@ -21,6 +21,22 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SSH_TARGET_BAD_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 
+def validate_env_map(env: Optional[Mapping[str, Any]]) -> dict[str, str]:
+    """Validate an optional {ENV_KEY: VALUE} mapping against `_ENV_KEY_RE`; returns a clean str->str dict."""
+    if env is None:
+        return {}
+    if not isinstance(env, Mapping):
+        raise ValueError("host env must be a JSON object/dict")
+    clean: dict[str, str] = {}
+    for k, v in env.items():
+        if not isinstance(k, str) or not _ENV_KEY_RE.match(k):
+            raise ValueError(f"invalid environment variable name: {k!r}")
+        if not isinstance(v, str) or "\x00" in v:
+            raise ValueError(f"invalid environment variable value for {k!r}: must be a string without NUL")
+        clean[k] = v
+    return clean
+
+
 @dataclass
 class SessionHandle:
     """Opaque handle to a hosted terminal session (tmux window/pane or future PTY id)."""
@@ -127,7 +143,10 @@ class TmuxSessionHost:
             ks = str(k)
             if not _ENV_KEY_RE.match(ks):
                 raise ValueError(f"invalid environment variable name: {ks!r}")
-            parts.append(f"{ks}={shlex.quote(str(v))}")
+            vs = str(v)
+            if "\x00" in vs:
+                raise ValueError(f"invalid environment variable value for {ks!r}: contains NUL")
+            parts.append(f"{ks}={shlex.quote(vs)}")
         prefix = " ".join(parts)
         return f"{prefix} {base}".strip()
 

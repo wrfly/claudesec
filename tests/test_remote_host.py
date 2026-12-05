@@ -1136,6 +1136,128 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cs.cmd_remote_view(SimpleNamespace(name="../../evil", retry_delay=0))
 
+    def test_remote_host_env_passthrough_on_spawn_and_wake_and_protects_core_vars(self):
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "en",
+            "hosts": {
+                "syd-env": {
+                    "target": "ubuntu@51.161.160.169",
+                    "env": {
+                        "GODEBUG": "netdns=cgo",
+                        "CLAUDESEC_WORKER": "hijack-worker",
+                        "CLAUDESEC_BRIDGE_SOCK": "/tmp/hijack.sock",
+                        "CLAUDESEC_HOME": "/tmp/hijack-home",
+                    },
+                },
+            },
+        }))
+        spawns = []
+
+        class FakeRemoteHost(RemoteSessionHost):
+            def remote_home(self):
+                return "/home/ubuntu"
+
+            def remote_dir_exists(self, path):
+                return True
+
+            def alive_windows(self):
+                return {"@101", "@102"}
+
+            def is_alive(self, handle):
+                return str(handle) in ("@101", "%101", "@102", "%102")
+
+            def resolve_worker_pane(self, target):
+                return "%101" if target == "@101" else "%102"
+
+            def spawn(self, name, cwd, cmd, env=None, *, target=None):
+                spawns.append((name, cwd, cmd, env, self._format_cmd(cmd, env)))
+                win = "@101" if len(spawns) == 1 else "@102"
+                return SessionHandle(id=win, name=name, backend="ssh-tmux")
+
+            def kill(self, handle):
+                pass
+
+        fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
+        self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
+        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, install_agy_hooks=True: {
+            "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
+            "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
+        }
+        self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
+        self.cs.stop_remote_bridge = lambda home, name: None
+        self.cs.cleanup_remote_worker_files = lambda h, name: None
+        self.cs.stuck_on_dialog = lambda name, win, agent, wait=8, host=None: False
+
+        # 1. spawn passes host.env while protecting CLAUDESEC_WORKER / CLAUDESEC_BRIDGE_SOCK
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_spawn(SimpleNamespace(
+                name="rw-env", dir="/srv/app", host="syd-env", model="gemini-3.1-pro",
+                discuss=False, agent="agy", for_worker=None, budget=None, effort=None,
+                profile=None, task="check dns",
+            ))
+        self.assertEqual(len(spawns), 1)
+        _, _, _, spawn_env, formatted_spawn = spawns[0]
+        self.assertEqual(spawn_env["GODEBUG"], "netdns=cgo")
+        self.assertEqual(spawn_env["CLAUDESEC_WORKER"], "rw-env")
+        self.assertEqual(spawn_env["CLAUDESEC_BRIDGE_SOCK"], "/home/ubuntu/.claudesec-remote/rw-env/bridge.sock")
+        self.assertNotIn("CLAUDESEC_HOME", spawn_env)
+        self.assertIn("GODEBUG=netdns=cgo", formatted_spawn)
+        self.assertNotIn("hijack-worker", formatted_spawn)
+        self.assertNotIn("/tmp/hijack.sock", formatted_spawn)
+
+        # Registry persists sanitized host_env
+        reg = json.loads((self.home / "registry.json").read_text())
+        self.assertEqual(reg["workers"]["rw-env"]["host_env"], {"GODEBUG": "netdns=cgo"})
+
+        # 2. shelve + wake still passes host.env (even if alias env is later omitted from config.json)
+        reg["workers"]["rw-env"]["session"] = "conv-env"
+        (self.home / "registry.json").write_text(json.dumps(reg))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_shelve(SimpleNamespace(name="rw-env", note="pause", as_name=None, force=False, handoff=False))
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "en",
+            "hosts": {"syd-env": "ubuntu@51.161.160.169"},
+        }))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_wake(SimpleNamespace(
+                name="rw-env", model=None, dir=None, brief=None, effort=None, quiet=True, instruction=""
+            ))
+        self.assertEqual(len(spawns), 2)
+        _, _, _, wake_env, formatted_wake = spawns[1]
+        self.assertEqual(wake_env["GODEBUG"], "netdns=cgo")
+        self.assertEqual(wake_env["CLAUDESEC_WORKER"], "rw-env")
+        self.assertEqual(wake_env["CLAUDESEC_BRIDGE_SOCK"], "/home/ubuntu/.claudesec-remote/rw-env/bridge.sock")
+        self.assertIn("GODEBUG=netdns=cgo", formatted_wake)
+        self.assertIn("--resume conv-env", formatted_wake)
+
+    def test_remote_host_env_rejects_invalid_keys_and_values(self):
+        bad_envs = [
+            {"BAD-KEY": "1"},
+            {"1BAD": "1"},
+            {"BAD;KEY": "1"},
+            {"": "1"},
+            {"GOOD_KEY": None},
+            {"GOOD_KEY": 123},
+            {"GOOD_KEY": ["list"]},
+            {"GOOD_KEY": "bad\x00val"},
+            ["NOT_A_DICT"],
+        ]
+        for bad in bad_envs:
+            (self.home / "config.json").write_text(json.dumps({
+                "language": "en",
+                "hosts": {"syd-bad": {"target": "ubuntu@51.161.160.169", "env": bad}},
+            }))
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.cs.resolve_host_config("syd-bad")
+                with self.assertRaises(SystemExit):
+                    self.cs.cmd_spawn(SimpleNamespace(
+                        name="rw-bad", dir="/srv/app", host="syd-bad", model="gemini-3.1-pro",
+                        discuss=False, agent="agy", for_worker=None, budget=None, effort=None,
+                        profile=None, task="t",
+                    ))
+
 
 if __name__ == "__main__":
     unittest.main()

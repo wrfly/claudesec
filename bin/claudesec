@@ -117,6 +117,7 @@ from core.host import (  # noqa: E402
     TmuxSessionHost,
     get_session_host,
     register_session_host,
+    validate_env_map,
 )
 from core.remote_bridge import (  # noqa: E402
     RemoteBridgeServer,
@@ -192,13 +193,41 @@ def session_host(cfg=None):
     return get_session_host(cfg if cfg is not None else config(), cs=_SELF_VIEW)
 
 
+_PROTECTED_WORKER_ENV = frozenset({
+    "CLAUDESEC_WORKER",
+    "CLAUDESEC_BRIDGE_SOCK",
+    "CLAUDESEC_HOME",
+    "CLAUDESEC_RC",
+    "CLAUDESEC_BRIDGE_TOKEN",
+})
+
+
+def _strip_protected_worker_env(env):
+    """Return a copy of `env` excluding core worker identity/bridge variables."""
+    if not env:
+        return {}
+    return {k: v for k, v in env.items() if k not in _PROTECTED_WORKER_ENV}
+
+
+def _merge_remote_worker_env(host_env, name, bridge_sock):
+    """Merge host-level env with worker identity env; core worker vars always win."""
+    clean = _strip_protected_worker_env(host_env)
+    if not clean:
+        return None
+    clean["CLAUDESEC_WORKER"] = name
+    if bridge_sock:
+        clean["CLAUDESEC_BRIDGE_SOCK"] = str(bridge_sock)
+    return clean
+
+
 def resolve_host_config(host_spec, cfg=None):
     """Resolve a `--host` argument or registry host entry against config.json `hosts` aliases.
-    Returns a dict with `target`, `tmux_session`, `identity_file`, `port`, `ssh_options`.
+    Returns a dict with `target`, `tmux_session`, `identity_file`, `port`, `ssh_options`, `env`.
     Supports:
       {"hosts": {"syd": "ubuntu@51.161.160.169"}}
       {"hosts": {"syd": {"target": "ubuntu@51.161.160.169", "identity_file": "~/.ssh/id_rsa_4096",
-                         "port": 22, "tmux_session": "claudesec-remote", "ssh_options": []}}}
+                         "port": 22, "tmux_session": "claudesec-remote", "ssh_options": [],
+                         "env": {"GODEBUG": "netdns=cgo"}}}}
     """
     raw = str(host_spec or "").strip()
     base = {
@@ -207,6 +236,7 @@ def resolve_host_config(host_spec, cfg=None):
         "identity_file": None,
         "port": None,
         "ssh_options": (),
+        "env": {},
     }
     if not raw:
         return base
@@ -221,6 +251,8 @@ def resolve_host_config(host_spec, cfg=None):
             base["port"] = entry.get("port")
             raw_opts = entry.get("ssh_options") or ()
             base["ssh_options"] = tuple(raw_opts) if isinstance(raw_opts, (list, tuple)) else (str(raw_opts),)
+            if "env" in entry and entry["env"] is not None:
+                base["env"] = validate_env_map(entry["env"])
         elif isinstance(entry, str) and entry.strip():
             base["target"] = entry.strip()
     return base
@@ -5328,9 +5360,13 @@ def cmd_spawn(args):
     if not task:
         sys.exit("empty task: pass the user's words on stdin")
     raw_host = getattr(args, "host", None)
-    hcfg = resolve_host_config(raw_host, cfg) if raw_host else None
+    try:
+        hcfg = resolve_host_config(raw_host, cfg) if raw_host else None
+    except ValueError as exc:
+        sys.exit(f"--host {raw_host!r}: {exc}")
     remote_target = hcfg["target"] if hcfg else ""
     remote_sess = hcfg["tmux_session"] if hcfg else DEFAULT_REMOTE_TMUX_SESSION
+    host_env = _strip_protected_worker_env(hcfg.get("env")) if hcfg else {}
     if remote_target:
         try:
             remote_host = host_for({
@@ -5451,7 +5487,8 @@ def cmd_spawn(args):
             host = remote_host
             target = None
             cmd = agent.spawn_command(name, model, d, cfg, remote=remote_ctx)
-            window = host.spawn(name, project, cmd).id
+            spawn_env = _merge_remote_worker_env(host_env, name, rpaths["bridge_sock"])
+            window = host.spawn(name, project, cmd, env=spawn_env).id
         except BaseException:
             stop_remote_bridge(HOME, name)
             cleanup_remote_worker_files(remote_host, name)
@@ -5478,6 +5515,7 @@ def cmd_spawn(args):
             **({"runtime": agent.runtime_name} if agent.runtime_name else {}),
             **({"host": remote_target, "remote_session": remote_sess} if remote_target else {}),
             **({"host_alias": raw_host} if raw_host and raw_host != remote_target else {}),
+            **({"host_env": host_env} if host_env else {}),
             "delegated_by": args.for_worker, "memory": memory,
             "mode": "discuss" if args.discuss else "task",
             "status": "STARTING", "started_at": now(), "last_report_at": None,
@@ -7771,7 +7809,18 @@ def cmd_wake(args):
         sys.exit(f"{name} is not shelved (status {w['status']})")
     sid, cwd = w["session"], w["dir"]
     is_remote = bool(w.get("host"))
-    remote_host = host_for(w, cfg) if is_remote else None
+    host_env = {}
+    if is_remote:
+        try:
+            remote_host = host_for(w, cfg)
+            lookup = w.get("host_alias") or w["host"]
+            hcfg = resolve_host_config(lookup, cfg)
+            saved_env = validate_env_map(w.get("host_env")) if w.get("host_env") else {}
+            host_env = _strip_protected_worker_env({**saved_env, **hcfg["env"]})
+        except ValueError as exc:
+            sys.exit(f"wake {name}: {exc}")
+    else:
+        remote_host = None
     agent, selected_model = model_destination(w, args.model)
     brief = getattr(args, "brief", None)
     fresh_text, sid_before = None, sid
@@ -7880,7 +7929,8 @@ def cmd_wake(args):
             set_effort(d, effort or w.get("effort"))
             cmd = agent.command(name, model, d, cfg, resume=None if fresh_text is not None else sid,
                                 prompt=not quiet, remote=remote_ctx)
-            window = remote_host.spawn(name, cwd, cmd).id
+            spawn_env = _merge_remote_worker_env(host_env, name, rpaths["bridge_sock"])
+            window = remote_host.spawn(name, cwd, cmd, env=spawn_env).id
         except BaseException:
             stop_remote_bridge(HOME, name)
             cleanup_remote_worker_files(remote_host, name)
@@ -7888,6 +7938,10 @@ def cmd_wake(args):
         with registry() as reg:
             reg["workers"][name].update(window=window, model=model, status="STARTING",
                                         session=sid if agent.external else None)
+            if host_env:
+                reg["workers"][name]["host_env"] = host_env
+            else:
+                reg["workers"][name].pop("host_env", None)
             if args.model:
                 reg["workers"][name]["agent"] = agent.name
                 reg["workers"][name].pop("runtime", None)
@@ -12478,9 +12532,9 @@ def _normalize_claude_arg_flags(tokens):
 def cmd_host_check(args):
     """Diagnose a remote SSH host's readiness for `claudesec spawn --host`."""
     cfg = config()
-    hcfg = resolve_host_config(args.host, cfg)
-    target = hcfg["target"]
     try:
+        hcfg = resolve_host_config(args.host, cfg)
+        target = hcfg["target"]
         h = RemoteSessionHost(
             ssh_target=target,
             remote_session=hcfg["tmux_session"],

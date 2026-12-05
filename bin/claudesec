@@ -33,6 +33,7 @@ Commands (the secretary calls these; you mostly only run `claudesec`):
                                     merged MRs, waited stale_days); the secretary is told of new ones
   claudesec dashboard on|off              panes beside the secretary, top to bottom: to-dos, decisions,
                                     progress, scheduled tasks (on by default)
+  claudesec sidebar on|off                live plan/steps and details sidebar beside each worker (on by default)
   claudesec review [--print]             spawn today's review worker: tidy the secretary's memory, propose prompt diffs
   claudesec send NAME < message.txt      the secretary's message to an external agent's worker
   claudesec model NAME MODEL [--force]   switch a worker's model: restart it on MODEL, conversation kept;
@@ -242,6 +243,7 @@ DEFAULT_CONFIG = {
                                       # refuse. None: half the CPU cores (at least 1); 0: no limit
     "cursor_nice": 10,                # their CPU priority (`nice -n`): they yield to the rest of the machine
     "dashboard": True,                # queue and progress panes beside the secretary (`claudesec dashboard off`)
+    "worker_sidebar": True,           # live plan/steps sidebar beside each worker (`claudesec sidebar off`)
     "language": None,                 # what the panes, status and queue say: "zh", "en"; None = see lang()
 }
 TERMINAL = {"DONE", "FAILED", "BLOCKED", "NEED_DECISION"}
@@ -419,6 +421,7 @@ def pane_text(target, suggestion="mark", timeout=None):
     a placeholder) dimmed, which plain text can't tell from a draft the user typed and didn't
     send. Dimmed text there is dropped; with suggestion="mark", a box holding only that shows it
     as 「CC 建议」."""
+    target = resolve_worker_pane(target)
     out = []
     for line in tmux("capture-pane", "-p", "-e", "-t", target, check=False, timeout=timeout).splitlines():
         runs = dim_runs(line)
@@ -644,6 +647,12 @@ DASH_REFRESH = 3
 DASH_PANES = ("notices", "queue", "status", "reminders")  # top to bottom (the user, 2026-10-27)
 DASH_SIDE = "right"  # of the secretary; config.json "dashboard_side": "left" puts the column there
 
+WORKER_SIDEBAR_MIN = 110     # window columns below which a worker keeps the whole window
+WORKER_SIDEBAR_SHARE = 32    # percent of the worker window the sidebar takes
+WORKER_SIDEBAR_REFRESH = 2   # seconds between redraws
+WORKER_SIDEBAR_ROLE = "worker-sidebar"
+WORKER_MAIN_ROLE = "worker"
+
 
 def window_panes(target):
     """(pane id, role, index) of each pane in target's window; role is "" when unmarked. A pane
@@ -657,11 +666,40 @@ def window_panes(target):
         if len(parts) < 3:
             continue
         pane, role, index = parts[:3]
-        shown = re.search(r"\bdashboard show(?:\s+(\w+))?", parts[3] if len(parts) > 3 else "")
-        if not role and shown:
-            role = shown[1] or "status"
+        cmd = parts[3] if len(parts) > 3 else ""
+        if not role:
+            shown = re.search(r"\bdashboard show(?:\s+(\w+))?", cmd)
+            if shown:
+                role = shown[1] or "status"
+            elif re.search(r"\bsidebar show\b", cmd):
+                role = WORKER_SIDEBAR_ROLE
         panes.append((pane, role, index))
     return panes
+
+
+def resolve_worker_pane(target):
+    """Given a tmux target, if it is a window id (@N) that currently has a worker sidebar pane,
+    resolve it to the worker's main pane id (%M) so capture-pane / send-keys never hit the sidebar.
+    For single-pane windows, pane ids (%M), or mocked tests without list-panes output, returns target."""
+    if not isinstance(target, str) or not target.startswith("@") or "." in target:
+        return target
+    panes = window_panes(target)
+    if not panes:
+        return target
+    has_sidebar = any(role == WORKER_SIDEBAR_ROLE for _, role, _ in panes)
+    if len(panes) <= 1 and not has_sidebar:
+        return target
+    marked = [p for p, role, _ in panes if role == WORKER_MAIN_ROLE]
+    if marked:
+        return marked[0]
+    others = sorted((int(i) if i.isdigit() else 999, p) for p, role, i in panes if role != WORKER_SIDEBAR_ROLE)
+    return others[0][1] if others else target
+
+
+def worker_pane(w):
+    """The tmux target for a worker's main pane (safe against sidebar splits)."""
+    win = w.get("window") if isinstance(w, dict) else w
+    return resolve_worker_pane(win) if win else None
 
 
 def dash_layout(cfg):
@@ -1698,8 +1736,524 @@ def cmd_dashboard(args):
         path.write_text(json.dumps(conf, indent=2, ensure_ascii=False) + "\n")
     if has_session(sess):
         arrange_dashboard(sess)
+        if args.action == "layout":
+            arrange_all_worker_sidebars(sess)
     if args.action != "layout":
         print(f"dashboard {'on' if config().get('dashboard', True) else 'off'}")
+
+
+# ---------- worker sidebar: live plan, steps and details beside each worker ----------
+
+def worker_sidebar_layout(cfg):
+    share = max(20, min(50, int(cfg.get("worker_sidebar_share", WORKER_SIDEBAR_SHARE))))
+    side = cfg.get("worker_sidebar_side", cfg.get("dashboard_side", DASH_SIDE))
+    return f"worker-sidebar:{share}:{side}", share, side
+
+
+def arrange_worker_sidebar(window, name, main_pane=None):
+    """Ensure a worker tmux window has (or does not have) its live sidebar pane according to
+    config `worker_sidebar` and the current window width. Focus always stays on the worker pane."""
+    if not window:
+        return
+    with open(HOME / "sidebar.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        arrange_worker_sidebar_locked(window, name, main_pane=main_pane)
+
+
+def arrange_worker_sidebar_locked(window, name, main_pane=None):
+    panes = window_panes(window)
+    if not panes and not main_pane:
+        return
+    main = main_pane or next((p for p, role, _ in panes if role == WORKER_MAIN_ROLE), None)
+    if not main:
+        others = sorted((int(i) if i.isdigit() else 999, p) for p, role, i in panes if role != WORKER_SIDEBAR_ROLE)
+        main = others[0][1] if others else None
+    if not main:
+        return
+    tmux("set-option", "-p", "-t", main, "@claudesec-role", WORKER_MAIN_ROLE, check=False)
+    width_str = tmux("display", "-p", "-t", main, "#{window_width}", check=False).strip()
+    win_width = int(width_str) if width_str.isdigit() else 0
+    cfg = config()
+    min_cols = int(cfg.get("worker_sidebar_min", WORKER_SIDEBAR_MIN))
+    want = bool(cfg.get("worker_sidebar", True)) and win_width >= min_cols
+    layout, share, side = worker_sidebar_layout(cfg)
+    have = [p for p, role, _ in panes if role == WORKER_SIDEBAR_ROLE]
+    stamps = {tmux("show-options", "-pqv", "-t", p, "@claudesec-layout", check=False).strip() for p in have}
+    if (len(have) == (1 if want else 0)) and (not want or stamps == {layout}):
+        return
+    for p in have:
+        tmux("kill-pane", "-t", p, check=False)
+    if not want:
+        return
+    left = ["-b"] if side == "left" else []
+    cmd = f"{hook_cmd()} sidebar show {shlex.quote(name)}"
+    sb = tmux("split-window", "-d", "-h", *left, "-l", f"{share}%", "-t", main, "-c", str(HOME),
+              "-P", "-F", "#{pane_id}", cmd, check=False).strip()
+    if sb:
+        tmux("set-option", "-p", "-t", sb, "@claudesec-role", WORKER_SIDEBAR_ROLE, check=False)
+        tmux("set-option", "-p", "-t", sb, "@claudesec-layout", layout, check=False)
+    tmux("select-pane", "-t", main, check=False)
+
+
+def arrange_all_worker_sidebars(sess=None):
+    """Re-layout sidebars for all live workers (e.g. on terminal resize or `claudesec sidebar on|off`)."""
+    alive = alive_windows()
+    for name, w in read_registry()[1].items():
+        if w.get("status") != "SHELVED" and w.get("window") in alive:
+            arrange_worker_sidebar(w["window"], name)
+
+
+def _split_next_steps(text):
+    """Split a PROGRESS NEXT field or task outline into individual step titles."""
+    if not text:
+        return []
+    raw = str(text).strip()
+    if not raw:
+        return []
+    # Split on numbered markers like "1) ", "2) ", "1. ", or semicolons / newlines
+    parts = re.split(r"(?:\r?\n+|\s*[;；]\s*(?=\d+[\)）、.])|\s+(?=\d+[\)）]\s*))", raw)
+    out = []
+    for part in parts:
+        # Also split inline "; " if there are numbered items inside
+        for sub in re.split(r"\s*[;；]\s*", part):
+            item = re.sub(r"^\s*(?:[-*•]\s+|\d+[\)）、.]\s*|\[\s*[xX ]?\s*\]\s*)", "", sub).strip()
+            if item and len(item) >= 2:
+                out.append(item)
+    return out[:12]
+
+
+def _claude_tool_detail(name, inp):
+    if not isinstance(inp, dict):
+        return ""
+    if name in ("Read", "Edit", "Write", "MultiEdit"):
+        p = inp.get("file_path") or inp.get("path") or ""
+        return Path(str(p)).name if p else ""
+    if name == "Bash":
+        s = inp.get("description") or inp.get("command") or ""
+        return " ".join(str(s).split())[:48]
+    if name in ("Grep", "Glob"):
+        return str(inp.get("pattern") or "")[:40]
+    if name in ("Agent", "Task"):
+        return str(inp.get("description") or inp.get("subagent_type") or "")[:40]
+    for v in inp.values():
+        if isinstance(v, str) and v.strip():
+            return " ".join(v.split())[:40]
+    return ""
+
+
+def claude_live_plan(sid):
+    """Extract live steps (TodoWrite / TaskCreate / TaskUpdate) and recent tool actions from a
+    Claude Code session transcript JSONL."""
+    result = {"steps": [], "source": "", "thinking": "", "actions": []}
+    if not sid:
+        return result
+    path = transcript(sid)
+    if path is None:
+        return result
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            # Read up to last 2 MiB to keep redraws fast on huge sessions
+            if size > 2 << 20:
+                f.seek(size - (2 << 20))
+                f.readline()  # discard partial first line
+            else:
+                f.seek(0)
+            raw = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return result
+
+    todos = []
+    tasks = {}
+    task_order = []
+    next_task_id = 1
+    actions = []
+
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") != "assistant":
+            continue
+        content = (e.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "thinking":
+                th = " ".join(str(block.get("thinking") or "").split())
+                if th:
+                    result["thinking"] = th[:180]
+                continue
+            if block.get("type") != "tool_use":
+                continue
+            tname = str(block.get("name") or "")
+            inp = block.get("input") or {}
+            if tname == "TodoWrite" and isinstance(inp, dict) and isinstance(inp.get("todos"), list):
+                parsed = []
+                for item in inp["todos"]:
+                    if isinstance(item, dict) and (item.get("content") or item.get("activeForm")):
+                        st = str(item.get("status") or "pending").lower()
+                        if st == "completed":
+                            st = "done"
+                        title = str(item.get("content") or item.get("activeForm")).strip()
+                        parsed.append({"status": st, "title": title})
+                if parsed:
+                    todos = parsed
+            elif tname == "TaskCreate" and isinstance(inp, dict):
+                tid = str(inp.get("id") or next_task_id)
+                next_task_id += 1
+                title = str(inp.get("subject") or inp.get("description") or "").strip()
+                if title:
+                    tasks[tid] = {"status": "pending", "title": title}
+                    if tid not in task_order:
+                        task_order.append(tid)
+            elif tname == "TaskUpdate" and isinstance(inp, dict):
+                tid = str(inp.get("taskId") or inp.get("id") or "")
+                if tid in tasks:
+                    st = str(inp.get("status") or "").lower()
+                    if st == "completed":
+                        st = "done"
+                    if st == "deleted":
+                        tasks.pop(tid, None)
+                    else:
+                        if st:
+                            tasks[tid]["status"] = st
+                        if inp.get("subject"):
+                            tasks[tid]["title"] = str(inp["subject"]).strip()
+            elif tname:
+                actions.append({"tool": tname, "detail": _claude_tool_detail(tname, inp), "status": "DONE"})
+
+    if todos:
+        result["steps"] = todos
+        result["source"] = "TodoWrite"
+    elif task_order:
+        result["steps"] = [tasks[tid] for tid in task_order if tid in tasks]
+        result["source"] = "TaskCreate"
+    result["actions"] = actions[-6:]
+    return result
+
+
+def log_and_task_plan(name):
+    """Extract fallback steps from the latest PROGRESS NEXT items and workers/<name>/task.md."""
+    steps = []
+    source = ""
+    entries = read_log(name)
+    # Check latest PROGRESS report for NEXT steps
+    for header, body in reversed(entries):
+        if header.endswith("worker→secretary"):
+            fields = parse_report(body)
+            rtype = fields.get("TYPE", "").strip().upper()
+            if rtype == "PROGRESS" and fields.get("NEXT"):
+                items = _split_next_steps(fields["NEXT"])
+                if items:
+                    steps = [{"status": "in_progress" if i == 0 else "pending", "title": t}
+                             for i, t in enumerate(items)]
+                    source = "progress"
+            break
+    if not steps:
+        task_file = worker_dir(name) / "task.md"
+        if task_file.is_file():
+            try:
+                text = task_file.read_text(errors="replace")
+            except OSError:
+                text = ""
+            parsed = []
+            for line in text.splitlines():
+                m = re.match(r"^\s*(?:[-*•]\s*\[([ xX])\]\s*|(?:\d+[\.)]|[-*•])\s+)(.+)$", line)
+                if m:
+                    chk, title = m.group(1), m.group(2).strip()
+                    if title:
+                        st = "done" if chk in ("x", "X") else "pending"
+                        parsed.append({"status": st, "title": title})
+            if parsed:
+                steps = parsed[:10]
+                source = "task.md"
+    return {"steps": steps, "source": source, "thinking": "", "actions": []}
+
+
+def worker_live_plan(name, w):
+    """Unified live plan/steps/actions extractor for agy, Claude Code, and other workers."""
+    agent = agent_of(w)
+    sid = w.get("session")
+    plan = {"steps": [], "source": "", "thinking": "", "actions": []}
+    if agent.name == "agy" and "agy_live_plan" in globals():
+        plan = agy_live_plan(sid)
+    elif not agent.external:
+        plan = claude_live_plan(sid)
+    if not plan.get("steps"):
+        fb = log_and_task_plan(name)
+        if fb["steps"]:
+            plan["steps"] = fb["steps"]
+            plan["source"] = fb["source"]
+    return plan
+
+
+def worker_git_summary(directory, cache=None, ttl=8.0):
+    """Lightweight git branch + dirty file count for a worker's directory (cached)."""
+    if not directory:
+        return None
+    now_m = time.monotonic()
+    if cache is not None and directory in cache and now_m - cache[directory][0] < ttl:
+        return cache[directory][1]
+    info = None
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(directory), "status", "--porcelain=v1", "-b"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1.5,
+        )
+        if r.returncode == 0 and r.stdout:
+            lines = r.stdout.splitlines()
+            branch = ""
+            if lines and lines[0].startswith("## "):
+                head = lines[0][3:].split("...")[0].strip()
+                branch = head.replace("No commits yet on ", "")
+            changed = sum(1 for l in lines[1:] if l.strip())
+            info = (branch, changed)
+    except (OSError, subprocess.SubprocessError):
+        info = None
+    if cache is not None:
+        cache[directory] = (now_m, info)
+    return info
+
+
+def _step_glyph(status):
+    st = str(status or "pending").lower()
+    if st in ("done", "completed"):
+        return GREEN, "✔"
+    if st == "in_progress":
+        return f"{BOLD};{YELLOW}", "▶"
+    if st == "failed":
+        return RED, "✕"
+    if st == "skipped":
+        return DIM, "⊘"
+    return DIM, "○"
+
+
+def worker_sidebar_blocks(name, cols, git_cache=None):
+    """Build (header, blocks, footer) for a worker's right-side live plan/details sidebar."""
+    _, workers = read_registry()
+    w = workers.get(name)
+    if not w:
+        hdr = bar(f" {name}", tr("未找到 ", "not found "), cols)
+        return hdr, [fixed([(DIM, tr("  registry 中没有这个 worker", "  worker not in registry"))])], ()
+
+    agent = agent_of(w)
+    status = w.get("status") or "STARTING"
+    busy = False
+    with contextlib.suppress(Exception):
+        busy = worker_busy(name, w)
+    if status in STATUS_LOOK:
+        _, _, st_words, st_color = STATUS_LOOK[status]
+        st_text = tr(*st_words)
+    else:
+        st_color, st_text = DIM, status
+    if w.get("mode") == "discuss" and status not in ("DONE", "FAILED"):
+        st_color, st_text = CYAN, tr("讨论中", "discussing")
+    elif busy and status in ("STARTING", "PROGRESS"):
+        st_color, st_text = YELLOW, tr("运行中", "busy")
+    elif not busy and status == "PROGRESS":
+        st_color, st_text = DIM, tr("空闲", "idle")
+
+    hdr = bar(f" {name}", f"{st_text} ", cols)
+    blocks = []
+
+    # 1. Overview
+    plan = worker_live_plan(name, w)
+    raw_model = (w.get("model") or "default").replace("claude-", "")
+    if raw_model == "default" and plan.get("model"):
+        raw_model = str(plan["model"])
+    elapsed = ago(w.get("started_at")) if w.get("started_at") else ""
+    use = worker_usage({name: w}).get(name)
+    money_str = worker_moneys({name: w}).get(name) or ""
+    tok_parts = []
+    if use:
+        u_word = usage_word(use)
+        if u_word and u_word != "-":
+            tok_parts.append(u_word)
+        if len(use) >= 3:
+            hit = cache_hit_word(use[0], use[1], use[2])
+            if hit and hit != "-":
+                tok_parts.append(tr(f"缓存 {hit}", f"cache {hit}"))
+    if money_str and money_str != "-":
+        tok_parts.append(money_str)
+    if elapsed:
+        tok_parts.append(tr(f"耗时 {elapsed}", f"up {elapsed}"))
+
+    d_path = w.get("dir") or ""
+    d_name = Path(d_path).name if d_path else "-"
+    git_info = worker_git_summary(d_path, cache=git_cache)
+    dir_line = d_name
+    if git_info:
+        branch, changed = git_info
+        delta = f" · {changed}Δ" if changed else ""
+        dir_line = f"{d_name} ({branch}{delta})" if branch else f"{d_name}{delta}"
+
+    overview_lines = [
+        [(CYAN, f" {agent.label}"), (DIM, f" · {raw_model}")],
+        [(DIM, " " + tr("目录 ", "dir ")), ("", dir_line)],
+    ]
+    if tok_parts:
+        overview_lines.append([(DIM, " " + " · ".join(tok_parts))])
+    if w.get("pending_ask"):
+        overview_lines.append([(RED, " ⚠ " + " ".join(str(w["pending_ask"]).split()))])
+    task_summary = " ".join(str(w.get("task") or "").split())
+    if task_summary:
+        overview_lines.extend(wrap([(DIM, " " + tr("任务: ", "task: ")), ("", task_summary[:140])], cols))
+    blocks.append(fixed(*overview_lines))
+
+    # 2. Live Plan & Steps
+    steps = plan.get("steps") or []
+    done_n = sum(1 for s in steps if str(s.get("status", "")).lower() in ("done", "completed"))
+    plan_title = tr("计划与步骤", "Plan & steps")
+    if steps:
+        plan_title += f" ({done_n}/{len(steps)})"
+    plan_lines = [[], heading(plan_title, cols)]
+    if steps:
+        for s in steps:
+            g_style, glyph = _step_glyph(s.get("status"))
+            t_style = (BOLD if str(s.get("status", "")).lower() == "in_progress"
+                       else DIM if str(s.get("status", "")).lower() in ("done", "completed", "skipped") else "")
+            plan_lines.extend(wrap([(g_style, f" {glyph} "), (t_style, s["title"])], cols, cols - 3))
+    else:
+        plan_lines.append([(DIM, tr("  （尚无显式步骤，以下展示实时动作）", "  (no explicit steps yet; showing live actions)"))])
+
+    if plan.get("thinking"):
+        plan_lines.append([])
+        plan_lines.extend(wrap([(DIM, " 💭 " + plan["thinking"])], cols, cols - 4))
+
+    actions = plan.get("actions") or []
+    if actions:
+        plan_lines.extend([[], heading(tr("最近动作", "Recent actions"), cols)])
+        for a in actions[-5:]:
+            running = str(a.get("status") or "").upper() == "RUNNING"
+            mark_style, mark = (f"{BOLD};{YELLOW}", "⟳") if running else (DIM, "▸")
+            detail = f" {a['detail']}" if a.get("detail") else ""
+            plan_lines.extend(wrap([(mark_style, f" {mark} "), (CYAN if running else "", a["tool"]), (DIM, detail)], cols, cols - 3))
+    blocks.append(fixed(*plan_lines))
+
+    # 3. Recent Reports / Timeline
+    reports = []
+    for header, body in reversed(read_log(name)):
+        if header.endswith("worker→secretary"):
+            ts = header.split(" ", 1)[0]
+            fields = parse_report(body)
+            rtype = fields.get("TYPE", "").strip().upper() or "REPORT"
+            did = " ".join((fields.get("DID") or fields.get("RESULT") or body).split())
+            reports.append((ts, rtype, did))
+            if len(reports) >= 5:
+                break
+    if reports:
+        rep_lines = [[], heading(tr("最近汇报", "Recent reports"), cols)]
+        for ts, rtype, did in reports:
+            when = ago(ts)
+            badge_style = (GREEN if rtype == "DONE" else RED if rtype in ("FAILED", "BLOCKED")
+                           else YELLOW if rtype == "NEED_DECISION" else CYAN)
+            rep_lines.extend(wrap(
+                [(DIM, f" {when:>3} " if when else " "), (badge_style, rtype), ("", f" {did[:100]}")],
+                cols, cols - 5,
+            ))
+        blocks.append(fixed(*rep_lines))
+
+    footer = [[(DIM, tr(" ↑↓ 滚 · 点击回主窗", " ↑↓ scroll · click returns focus"))]]
+    return hdr, blocks, footer
+
+
+def show_worker_sidebar(name):
+    """Live-refresh loop for a worker's right-side plan/steps sidebar pane."""
+    me = os.environ.get("TMUX_PANE", "")
+    fd = sys.stdin.fileno()
+    saved = None
+    with contextlib.suppress(termios.error):
+        saved = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+    wake, waker = os.pipe()
+    os.set_blocking(waker, False)
+    signal.signal(signal.SIGWINCH, lambda *_: None)
+    signal.set_wakeup_fd(waker)
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+    top, shown, content, due, main_pane = 0, None, None, 0, None
+    git_cache = {}
+    code, reload = code_stamp(), False
+    try:
+        while True:
+            size = shutil.get_terminal_size()
+            if time.monotonic() >= due and code_changed(code):
+                reload = True
+                break
+            if time.monotonic() >= due or content is None or content[0] != size:
+                if me:
+                    panes = window_panes(me)
+                    main_pane = next((p for p, role, _ in panes if role == WORKER_MAIN_ROLE), None)
+                    if main_pane is None:
+                        others = [p for p, role, _ in panes if role != WORKER_SIDEBAR_ROLE]
+                        main_pane = others[0] if others else None
+                    if main_pane is None:
+                        return  # worker pane is gone: exit so the window closes cleanly
+                cur_name = resolve(name)
+                if me and cur_name not in read_registry()[1]:
+                    my_win = tmux("display-message", "-p", "-t", me, "#{window_id}", check=False).strip()
+                    if my_win:
+                        for n, w in read_registry()[1].items():
+                            if w.get("window") == my_win:
+                                cur_name = n
+                                break
+                try:
+                    content = (size, *worker_sidebar_blocks(cur_name, max(16, size.columns - 1), git_cache=git_cache))
+                except Exception as e:
+                    content = (size, bar(f" {cur_name}", "err ", max(16, size.columns - 1)),
+                               [fixed([("", repr(e))])], ())
+                due = time.monotonic() + WORKER_SIDEBAR_REFRESH
+            body, _ = unfold(content[2], set())
+            lines, top, _ = dash_view(content[1], body, size.lines, top, content[3] if len(content) > 3 else ())
+            frame = "\x1b[K\r\n".join(paint(fit(line, size.columns - 1)) for line in lines)
+            if frame != shown:
+                sys.stdout.write("\x1b[H" + frame + "\x1b[K\x1b[J")
+                sys.stdout.flush()
+                shown = frame
+            ready, _, _ = select.select([fd, wake] if saved else [wake], [], [], max(0.0, due - time.monotonic()))
+            if wake in ready:
+                os.read(wake, 512)
+            if fd not in ready:
+                continue
+            data = os.read(fd, 4096)
+            if not data:
+                return
+            scroll, clicks, _ = dash_input(data, max(1, size.lines - 3))
+            top += scroll
+            if clicks and main_pane and me:
+                tmux("select-pane", "-t", main_pane, check=False)
+    finally:
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        if saved:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+    if reload:
+        os.execv(sys.executable, [sys.executable, str(SELF), "sidebar", "show", resolve(name)])
+
+
+def cmd_sidebar(args):
+    sess = config()["tmux_session"]
+    if args.action == "show":
+        if not args.name:
+            sys.exit("usage: claudesec sidebar show <worker>")
+        show_worker_sidebar(args.name)
+        return
+    if args.action in ("on", "off"):
+        path = HOME / "config.json"
+        conf = json.loads(path.read_text()) if path.exists() else {}
+        conf["worker_sidebar"] = args.action == "on"
+        path.write_text(json.dumps(conf, indent=2, ensure_ascii=False) + "\n")
+    if has_session(sess):
+        arrange_all_worker_sidebars(sess)
+    if args.action != "layout":
+        print(f"worker_sidebar {'on' if config().get('worker_sidebar', True) else 'off'}")
 
 
 QUEUE_INTRO = """# 决策队列
@@ -4299,9 +4853,11 @@ def cmd_spawn(args):
             reg["focus"] = name
     append_log(name, "task", task)
     set_worker_budget_marker(name, budget_usd)
+    arrange_worker_sidebar(window, name)
     if args.discuss:
         # The user talks to a discussion worker directly, so take them there now.
         tmux("select-window", "-t", window, check=False)
+        tmux("select-pane", "-t", resolve_worker_pane(window), check=False)
     if not stuck_on_dialog(name, window, agent, wait=agent.start_wait):
         verb = "discussion window opened and switched to" if args.discuss else "spawned"
         print(f"{verb} {name} ({model}) in window {window}, dir {project}")
@@ -4590,7 +5146,7 @@ class Agent:
 
     def interrupt(self, name, w):
         """Stop its turn; returns the key sent."""
-        tmux("send-keys", "-t", w["window"], self.interrupt_key)
+        tmux("send-keys", "-t", worker_pane(w), self.interrupt_key)
         return self.interrupt_key
 
     # --- its conversations
@@ -4725,7 +5281,7 @@ class ClaudeCode(Agent):
         return confirm_resume(name, pane, d, sid)
 
     def interrupt(self, name, w):
-        tmux("send-keys", "-t", w["window"], "Escape")
+        tmux("send-keys", "-t", worker_pane(w), "Escape")
         return "Escape"
 
     def conversation_exists(self, sid):
@@ -4853,7 +5409,7 @@ def agent_running(w):
     """An external worker's agent is up in its window."""
     if w.get("window") not in alive_windows():
         return False  # no -t "" below: that would ask about the caller's own pane
-    return tmux("display", "-p", "-t", w["window"], "#{pane_dead}", check=False).strip() == "0"
+    return tmux("display", "-p", "-t", worker_pane(w), "#{pane_dead}", check=False).strip() == "0"
 
 
 def delegate_model(agent, cfg=None):
@@ -5081,13 +5637,14 @@ def stuck_on_dialog(name, target, agent, wait=8):
     """Catch dialogs that would stall a window nobody is looking at."""
     for _ in range(wait):
         time.sleep(1)
-        pane = pane_text(target, suggestion="drop")
+        pane_target = resolve_worker_pane(target)
+        pane = pane_text(pane_target, suggestion="drop")
         if not pane and target not in alive_windows():
             w = read_registry()[1].get(name)
             if w is None or w["status"] in TERMINAL:  # a quick job: done already, archived and closed
                 return False
             sys.exit(f"worker {name}: {target} exited right away")
-        if agent.answer_dialog(name, target, pane):
+        if agent.answer_dialog(name, pane_target, pane):
             continue
         hint = agent.dialog_hint(pane)
         if hint or re.search(r"trust this folder|Do you trust|Enter to confirm|Do you want to", pane):
@@ -5869,6 +6426,7 @@ def cmd_adopt(args):
         with registry() as reg:
             reg["focus"] = name
         append_log(name, "task", f"adopted {label} (session {sid}, {cwd})")
+        arrange_worker_sidebar(window, name, main_pane=pane)
         shown = ensure_name(name, pane, sid)
         if shown != name:
             sys.exit(f"adopt INCOMPLETE: {label} resumed as worker {name} in window {window} (session {sid}), "
@@ -6661,6 +7219,7 @@ def cmd_wake(args):
                 w.pop("handoff_at", None)
         append_log(name, "task", f"woken{' quietly' if quiet else ''} (session {new_sid}, {cwd})"
                    + (" from handoff brief" if fresh_text is not None else ""))
+        arrange_worker_sidebar(window, name, main_pane=pane)
         shown = name if agent.external else ensure_name(name, pane, new_sid)
         if shown != name:
             sys.exit(f"wake INCOMPLETE: {name} resumed in window {window}, but other sessions address it as "
@@ -7012,7 +7571,13 @@ def ensure_name(name, pane, sid):
     return shown
 
 
-def cmd_status(args):
+BRIEFING_SHELVED_LIMIT = 5
+BRIEFING_NOTES_MAX = 1200
+BRIEFING_HISTORY_LIMIT = 8
+BRIEFING_HISTORY_LINE_MAX = 140
+
+
+def cmd_status(args, *, shelved_limit=None, include_notices=True):
     focus, workers = read_registry()
     active = {n: w for n, w in workers.items() if w["status"] != "SHELVED"}
     shelved = {n: w for n, w in workers.items() if w["status"] == "SHELVED"}
@@ -7021,22 +7586,44 @@ def cmd_status(args):
     else:
         print(tr("没有 worker。", "No workers."))
     if shelved:
-        print(tr("\n搁置（没有进程在跑；claudesec wake 唤醒）：", "\nShelved (no process running; claudesec wake brings one back):"))
-        rows = [tr(("名字", "目录", "搁置于", "token", "备注 / 最后一轮"), ("name", "dir", "shelved", "tokens", "note / last turn"))]
-        usage = worker_usage(shelved)
-        for n, w in shelved.items():
-            rows.append((n, Path(w["dir"]).name, (w.get("shelved_at") or "")[:16].replace("T", " "), usage_word(usage[n]),
-                         (w.get("shelf_summary") or w.get("last_summary") or "").replace("\n", " ")[:60]))
-        print_rows(rows)
+        if shelved_limit is not None:
+            ordered = sorted(
+                shelved.items(),
+                key=lambda kv: (kv[1].get("shelved_at") or kv[1].get("last_report_at") or kv[1].get("started_at") or "", kv[0]),
+                reverse=True,
+            )
+            shown_items = ordered[:max(0, int(shelved_limit))]
+            shown_map = dict(shown_items)
+            total = len(shelved)
+            if total > len(shown_items):
+                print(tr(
+                    f"\n搁置（共 {total} 个，仅列最近 {len(shown_items)} 个；其余用 `claudesec status` 查，唤醒用 `claudesec wake`）：",
+                    f"\nShelved ({total} total, showing {len(shown_items)} most recent; run `claudesec status` for the rest, `claudesec wake` to resume):",
+                ))
+            else:
+                print(tr("\n搁置（没有进程在跑；claudesec wake 唤醒）：",
+                         "\nShelved (no process running; claudesec wake brings one back):"))
+        else:
+            shown_items = list(shelved.items())
+            shown_map = shelved
+            print(tr("\n搁置（没有进程在跑；claudesec wake 唤醒）：", "\nShelved (no process running; claudesec wake brings one back):"))
+        if shown_items:
+            rows = [tr(("名字", "目录", "搁置于", "token", "备注 / 最后一轮"), ("name", "dir", "shelved", "tokens", "note / last turn"))]
+            usage = worker_usage(shown_map)
+            for n, w in shown_items:
+                rows.append((n, Path(w["dir"]).name, (w.get("shelved_at") or "")[:16].replace("T", " "), usage_word(usage[n]),
+                             (w.get("shelf_summary") or w.get("last_summary") or "").replace("\n", " ")[:60]))
+            print_rows(rows)
     spend = spend_today_line(blocking_quota=not (HOME / "agy-quota.json").exists())
     if spend:
         print("\n" + spend)
     print_reminders()
-    items = open_notices()
-    if items:
-        print(tr("\n待办事项（要用户去做的事；claudesec notice done 编号）：", "\nTo do (for the user; claudesec notice done N):"))
-        for n, t, text in items:
-            print(f"  #{n} " + (f"[{t}] " if t else "") + text)
+    if include_notices:
+        items = open_notices()
+        if items:
+            print(tr("\n待办事项（要用户去做的事；claudesec notice done 编号）：", "\nTo do (for the user; claudesec notice done N):"))
+            for n, t, text in items:
+                print(f"  #{n} " + (f"[{t}] " if t else "") + text)
     print()
     for agent in AGENTS.values():
         if agent.name != "claude":
@@ -8216,7 +8803,9 @@ def cmd_discuss(args):
         (worker_dir(args.name) / "mode").write_text(mode)  # for its plugins' claude_args, at its next wake
         append_log(args.name, "mode", mode)
         if mode == "discuss" and w.get("window") in alive_windows():
+            arrange_worker_sidebar(w["window"], args.name)
             tmux("select-window", "-t", w["window"], check=False)
+            tmux("select-pane", "-t", worker_pane(w), check=False)
     mode = read_registry()[1][args.name].get("mode") or "task"
     print(tr(f"{args.name}：{'讨论模式' if mode == 'discuss' else '任务模式'}",
              f"{args.name}: {'discussion' if mode == 'discuss' else 'task'} mode"))
@@ -8769,10 +9358,11 @@ def send_text(name, w, text, by="secretary", force_paste=False):
             append_log(name, f"{by}→worker", text)
             return "queued"
         lifecycle_note(f"{now()} {name}: its rules predate `claudesec watch`, pasted the message instead")
+    target = worker_pane(w)
     subprocess.run(["tmux", "load-buffer", "-b", "claudesec-send", "-"], input=f"{head}\n{text}", text=True, check=True)
-    tmux("paste-buffer", "-p", "-d", "-b", "claudesec-send", "-t", w["window"])
+    tmux("paste-buffer", "-p", "-d", "-b", "claudesec-send", "-t", target)
     time.sleep(0.5)  # Enter apart from the paste, as when typed by hand
-    tmux("send-keys", "-t", w["window"], "Enter")
+    tmux("send-keys", "-t", target, "Enter")
     append_log(name, f"{by}→worker", text)
     return "pasted"
 
@@ -9424,6 +10014,25 @@ def secretary_hook(fn):
     return guarded
 
 
+def _secretary_notes_summary(path, max_chars=BRIEFING_NOTES_MAX):
+    """Compact summary of secretary-notes.md for startup briefing."""
+    try:
+        raw = path.read_text().strip()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    if len(raw) <= max_chars:
+        return raw
+    cut = raw.rfind("\n", 0, max_chars)
+    if cut < max_chars // 2:
+        cut = max_chars
+    return raw[:cut].rstrip() + "\n" + tr(
+        f"…（已截断，全文见 {path}）",
+        f"... (truncated; full notes in {path})",
+    )
+
+
 def secretary_startup_briefing(watchdog_note=""):
     out = [tr(f"[claudesec] 状态目录 {HOME}；你的宪法文件 {PROMPTS / 'secretary.md'}",
               f"[claudesec] State directory {HOME}; your constitution {PROMPTS / 'secretary.md'}")]
@@ -9433,22 +10042,15 @@ def secretary_startup_briefing(watchdog_note=""):
     buf, old = io.StringIO(), sys.stdout
     sys.stdout = buf
     try:
-        cmd_status(None)
+        cmd_status(None, shelved_limit=BRIEFING_SHELVED_LIMIT, include_notices=False)
     finally:
         sys.stdout = old
     out += ["", tr("当前状态（来自 registry，以此为准）：", "Current state (from the registry; it is authoritative):"),
             buf.getvalue().rstrip()]
-    index = HOME / "history" / "INDEX.md"
-    if index.exists():
-        lines = [l for l in index.read_text().splitlines() if l.startswith("- ")]
-        if lines:
-            out += ["", tr(f"历史索引最近 {min(20, len(lines))} 条（全部见 {index}）：",
-                           f"The last {min(20, len(lines))} lines of the history index (all of it: {index}):"), *lines[-20:]]
-    lessons = HOME / "lessons.md"
-    if lessons.exists():
-        n = sum(1 for l in open_part(lessons).splitlines() if l.startswith("- "))
-        if n:
-            out += ["", tr(f"lessons.md 里有 {n} 条教训待复盘。", f"lessons.md has {n} lessons waiting for the review.")]
+    notes = HOME / "secretary-notes.md"
+    notes_summary = _secretary_notes_summary(notes) if notes.exists() else ""
+    if notes_summary:
+        out += ["", tr(f"秘书备忘摘要（{notes}）：", f"Secretary notes summary ({notes}):"), notes_summary]
     queue = HOME / "queue.md"
     if queue.exists():
         open_items, section = {}, None
@@ -9464,19 +10066,38 @@ def secretary_startup_briefing(watchdog_note=""):
                            f"The decision queue {queue} has {len(todo)} undecided (To ask, Waiting; ask the user one "
                            "at a time):"), *todo]
         if open_items.get("backlog"):
+            joined = tr("；", "; ").join(l.strip()[2:] for l in open_items["backlog"])
+            if len(joined) > 600:
+                joined = joined[:600].rstrip() + "…"
             out += [tr(f"另有 {len(open_items['backlog'])} 件在「搁置」，用户提起前不问：",
                        f"And {len(open_items['backlog'])} in Backlog, not to be asked about until the user brings them up: ")
-                    + tr("；", "; ").join(l.strip()[2:] for l in open_items["backlog"])]
+                    + joined]
         if open_items.get("ideas"):
+            joined = tr("；", "; ").join(l.strip()[2:] for l in open_items["ideas"])
+            if len(joined) > 600:
+                joined = joined[:600].rstrip() + "…"
             out += [tr(f"「记录」里 {len(open_items['ideas'])} 条是用户让记下的想法，不是要问的问题：",
                        f"Ideas holds {len(open_items['ideas'])} notes the user asked to keep, not questions: ")
-                    + tr("；", "; ").join(l.strip()[2:] for l in open_items["ideas"])]
+                    + joined]
     notices = open_notices()
     if notices:
         out += ["", tr(f"待办事项 {HOME / 'notices.md'} 里有 {len(notices)} 件要用户去做的事（不是决策；用户做完 `claudesec notice done 编号`）：",
                        f"The to-do list {HOME / 'notices.md'} has {len(notices)} things for the user to do (not decisions; "
                        "when the user has done one, `claudesec notice done N`):"),
                 *(f"- #{n} " + (f"[{t}] " if t else "") + text for n, t, text in notices)]
+    lessons = HOME / "lessons.md"
+    if lessons.exists():
+        n = sum(1 for l in open_part(lessons).splitlines() if l.startswith("- "))
+        if n:
+            out += ["", tr(f"lessons.md 里有 {n} 条教训待复盘。", f"lessons.md has {n} lessons waiting for the review.")]
+    index = HOME / "history" / "INDEX.md"
+    if index.exists():
+        lines = [l for l in index.read_text().splitlines() if l.startswith("- ")]
+        if lines:
+            recent = [l if len(l) <= BRIEFING_HISTORY_LINE_MAX else l[:BRIEFING_HISTORY_LINE_MAX - 1].rstrip() + "…"
+                      for l in lines[-BRIEFING_HISTORY_LIMIT:]]
+            out += ["", tr(f"历史索引最近 {len(recent)} 条（全部见 {index}）：",
+                           f"The last {len(recent)} lines of the history index (all of it: {index}):"), *recent]
     return "\n".join(out)[:9500]
 
 
@@ -10065,8 +10686,9 @@ def check_stuck(now_t=None):
     for name, w in read_registry()[1].items():
         if w["status"] == "SHELVED" or w.get("window") not in live:
             continue
-        screen = pane_text(w["window"], suggestion="drop")
-        answered = agent_of(w).answer_dialog(name, w["window"], screen)
+        target = worker_pane(w)
+        screen = pane_text(target, suggestion="drop")
+        answered = agent_of(w).answer_dialog(name, target, screen)
         if isinstance(answered, str):  # a note for the secretary
             raise_alert(answered)
             raised.append(answered)
@@ -10641,7 +11263,7 @@ def rescue_agy_worker(name, w, dry_run=False):
             return None
         append_log(name, "watch-rescue", tr("有消息没挂监听，已催它起一轮", "messages with no watch: started a turn"))
         return "escape"
-    if not empty_prompt_box(w["window"]):
+    if not empty_prompt_box(worker_pane(w)):
         return None  # the user has a draft (or prompt isn't ready): don't paste over it
     # Idle already: a no-op line starts its next turn, and its prompt hook supplies the messages
     # before the model runs. Pasted, not queued: a queued line would wait for the very watch
@@ -11159,6 +11781,8 @@ def main():
     s = queue.add_parser("number")
     s = sub.add_parser("dashboard"); s.add_argument("action", choices=["on", "off", "layout", "show"])
     s.add_argument("what", nargs="?", choices=list(DASH_PANES)); s.set_defaults(fn=cmd_dashboard)
+    s = sub.add_parser("sidebar"); s.add_argument("action", choices=["on", "off", "layout", "show"])
+    s.add_argument("name", nargs="?"); s.set_defaults(fn=cmd_sidebar)
     s = sub.add_parser("review"); s.add_argument("--print", action="store_true"); s.set_defaults(fn=cmd_review)
     s = sub.add_parser("report"); s.add_argument("name"); s.set_defaults(fn=cmd_report)
     s = sub.add_parser("send"); s.add_argument("name"); s.set_defaults(fn=cmd_send)

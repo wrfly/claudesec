@@ -158,6 +158,120 @@ def agy_conversation_db(sid):
     return p if p.is_file() else None
 
 
+def agy_transcript(sid):
+    if not sid:
+        return None
+    p = agy_dir() / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    return p if p.is_file() else None
+
+
+def _agy_unwrap_arg(val):
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] in "[{" and s[-1] in "]}")):
+            with contextlib.suppress(ValueError):
+                return json.loads(s)
+        return val
+    return val
+
+
+def _agy_tool_detail(name, args):
+    if not isinstance(args, dict):
+        return ""
+    unwrapped = {k: _agy_unwrap_arg(v) for k, v in args.items()}
+    if name in ("read_file", "edit_file", "write_file"):
+        p = unwrapped.get("Path") or unwrapped.get("path") or ""
+        return Path(str(p)).name if p else ""
+    if name == "run_command":
+        s = unwrapped.get("toolSummary") or unwrapped.get("CommandLine") or ""
+        return " ".join(str(s).split())[:48]
+    if name == "invoke_subagent":
+        return str(unwrapped.get("Role") or unwrapped.get("TypeName") or "")[:40]
+    if name == "search_web":
+        return str(unwrapped.get("query") or "")[:44]
+    if name in ("manage_task", "manage_subagents", "swarm"):
+        return str(unwrapped.get("Action") or unwrapped.get("action") or "")[:32]
+    for v in unwrapped.values():
+        if isinstance(v, str) and v.strip():
+            return " ".join(v.split())[:40]
+    return ""
+
+
+def agy_live_plan(sid):
+    """Extract live steps (update_steps), latest thinking, and recent tool actions from an agy
+    conversation's transcript.jsonl (with lightweight SQLite fallback)."""
+    result = {"steps": [], "source": "", "thinking": "", "actions": [], "model": "", "step_count": 0}
+    path = agy_transcript(sid)
+    if path is not None:
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            text = ""
+        actions = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            result["step_count"] += 1
+            etype = entry.get("type")
+            if etype == "PLANNER_RESPONSE":
+                if entry.get("model"):
+                    result["model"] = str(entry["model"])
+                th = " ".join(str(entry.get("thinking") or "").split())
+                if th:
+                    result["thinking"] = th[:180]
+                for tc in entry.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("name") or "")
+                    targs = tc.get("args") or {}
+                    if tname == "update_steps":
+                        raw = _agy_unwrap_arg(targs.get("steps") if isinstance(targs, dict) else None)
+                        if isinstance(raw, list):
+                            parsed = []
+                            for item in raw:
+                                if isinstance(item, dict) and item.get("title"):
+                                    parsed.append({
+                                        "status": str(item.get("status") or "pending").lower(),
+                                        "title": str(item["title"]).strip(),
+                                    })
+                            if parsed:
+                                result["steps"] = parsed
+                                result["source"] = "update_steps"
+                    elif tname:
+                        actions.append({
+                            "tool": tname,
+                            "detail": _agy_tool_detail(tname, targs),
+                            "status": str(entry.get("status") or "DONE"),
+                        })
+            elif etype == "GENERIC" and entry.get("status") == "RUNNING" and actions:
+                actions[-1]["status"] = "RUNNING"
+        result["actions"] = actions[-6:]
+        return result
+
+    db = agy_conversation_db(sid)
+    if db is not None:
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+            row = conn.execute("SELECT COUNT(*) FROM steps").fetchone()
+            if row:
+                result["step_count"] = int(row[0] or 0)
+        except sqlite3.Error:
+            pass
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+    return result
+
+
 def agy_conversation_exists(sid):
     return agy_conversation_db(sid) is not None
 

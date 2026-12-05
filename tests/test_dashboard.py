@@ -51,6 +51,8 @@ class Dashboard(unittest.TestCase):
         self.calls = []
         self.cs.tmux = self.fake_tmux
         self.window_width = 126
+        self.window_height = 37
+        self.pane_options = {}
         self.panes = [("%1", "secretary", "0")]
 
     def tearDown(self):
@@ -60,10 +62,22 @@ class Dashboard(unittest.TestCase):
         self.calls.append(args)
         if args[0] == "list-panes":  # a pane is (id, role, index[, start command[, layout stamp]])
             return "".join(f"{p[0]}|{p[1]}|{p[2]}|{p[3] if len(p) > 3 else ''}\n" for p in self.panes)
+        if args[0] == "set-option" and "-p" in args and "-t" in args:
+            target = args[args.index("-t") + 1]
+            self.pane_options[(target, args[-2])] = args[-1]
+            return ""
         if args[0] == "show-options":
-            pane = next(p for p in self.panes if p[0] == args[args.index("-t") + 1])
+            target = args[args.index("-t") + 1]
+            opt = args[-1]
+            if (target, opt) in self.pane_options:
+                return self.pane_options[(target, opt)] + "\n"
+            if opt == "@claudesec-dash-focus":
+                return "\n"
+            pane = next(p for p in self.panes if p[0] == target)
             return (pane[4] if len(pane) > 4 else "") + "\n"
         if args[0] == "display":
+            if "#{window_height}" in args:
+                return f"{self.window_height}\n"
             return f"{self.window_width}\n"
         if args[0] == "split-window":
             return f"%{len(self.calls) + 10}\n"
@@ -432,12 +446,67 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(click(starts[busy] + 1), ("jump", "@2"))
         self.assertEqual(click(starts[gone]), ("fold", gone))
         self.assertEqual(click(starts[gone] + 1), ("fold", gone))  # its window is gone
-        self.assertEqual(self.cs.click_action(0, rowmap, keys, blocks, opened), ("all", None))
+        self.assertEqual(self.cs.click_action(0, rowmap, keys, blocks, opened), ("focus", None))
         short, _, shortmap = self.cs.dash_view(title, body, 5, 0, footer)
         self.assertIn(self.cs.tr("↓ 还有", "↓ "), plain(short[-1]))
         self.assertIsNone(self.cs.click_action(len(short) - 1, shortmap, keys, blocks, opened))
         # only the workers pane goes anywhere: a queue item's content still just folds
         self.assertIsNone(self.cs.jump_window(("q", 12, "web", "提交开 PR？")))
+
+    def test_dash_heights_focus_and_equal(self):
+        roles = ("notices", "queue", "status", "reminders")
+        self.assertEqual(self.cs.dash_heights(37, roles), [9, 9, 8, 8])
+        self.assertEqual(self.cs.dash_heights(37, roles, "notices"), [31, 1, 1, 1])
+        self.assertEqual(self.cs.dash_heights(37, roles, "queue"), [1, 31, 1, 1])
+        self.assertEqual(self.cs.dash_heights(37, roles, "status"), [1, 1, 31, 1])
+        self.assertEqual(self.cs.dash_heights(37, roles, "reminders"), [1, 1, 1, 31])
+        self.assertIsNone(self.cs.dash_heights(6, roles, "status"))
+
+    def test_toggle_dashboard_focus_maximize_switch_and_restore(self):
+        self.panes += self.current("notices", "queue", "status", "reminders")
+        resizes = lambda: [(a[a.index("-t") + 1], a[a.index("-y") + 1])
+                           for a in self.calls if a[0] == "resize-pane"]
+        # 1. Click status title: maximize status, collapse others to 1 row
+        self.calls = []
+        self.assertEqual(self.cs.toggle_dashboard_focus("status", "%1"), "status")
+        self.assertEqual(self.pane_options[("%1", "@claudesec-dash-focus")], "status")
+        self.assertEqual(resizes(), [("%5", "1"), ("%6", "1"), ("%7", "31")])
+        # 2. Click queue title while status is focused: switch directly to queue
+        self.calls = []
+        self.assertEqual(self.cs.toggle_dashboard_focus("queue", "%1"), "queue")
+        self.assertEqual(self.pane_options[("%1", "@claudesec-dash-focus")], "queue")
+        self.assertEqual(resizes(), [("%5", "1"), ("%6", "31"), ("%7", "1")])
+        # 3. Click queue title again: restore equal 4-pane heights
+        self.calls = []
+        self.assertEqual(self.cs.toggle_dashboard_focus("queue", "%1"), "")
+        self.assertEqual(self.pane_options[("%1", "@claudesec-dash-focus")], "")
+        self.assertEqual(resizes(), [("%5", "9"), ("%6", "9"), ("%7", "8")])
+
+    def test_arrange_dashboard_preserves_focus_on_resize_and_rebuild(self):
+        self.panes += self.current("notices", "queue", "status", "reminders")
+        self.pane_options[("%1", "@claudesec-dash-focus")] = "status"
+        self.window_height = 49
+        self.calls = []
+        self.cs.arrange_dashboard("claudesec")
+        # Kept existing panes without killing/recreating, and re-applied focused heights (49-3-3=43)
+        self.assertFalse([a for a in self.calls if a[0] in ("kill-pane", "split-window")])
+        resizes = [(a[a.index("-t") + 1], a[a.index("-y") + 1])
+                   for a in self.calls if a[0] == "resize-pane"]
+        self.assertEqual(resizes, [("%5", "1"), ("%6", "1"), ("%7", "43")])
+        # Rebuilding panes from scratch (e.g. narrow -> wide) also restores focus
+        self.panes = [("%1", "secretary", "0")]
+        self.calls = []
+        self.cs.arrange_dashboard("claudesec")
+        self.assertEqual(self.roles_made(), ["notices", "queue", "status", "reminders"])
+        resizes = [a[a.index("-y") + 1] for a in self.calls if a[0] == "resize-pane"]
+        self.assertEqual(resizes, ["1", "1", "43"])
+
+    def test_collapsed_pane_renders_only_title_bar_and_click_focuses(self):
+        title, body = [("", " 任务进展 ")], [[("", "w1")], [("", "w2")]]
+        lines, top, rowmap = self.cs.dash_view(title, body, 1, 0, [[("", "spend")]])
+        self.assertEqual((len(lines), top, rowmap), (1, 0, [None]))
+        self.assertEqual(plain(lines[0]), " 任务进展 ")
+        self.assertEqual(self.cs.click_action(0, rowmap, [], [], set()), ("focus", None))
 
     def test_an_unfolded_worker_says_its_content_goes_to_its_window(self):
         (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {

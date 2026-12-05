@@ -930,6 +930,65 @@ def arrange_dashboard(sess):
         arrange_dashboard_locked(sess)
 
 
+def dash_focus(sec):
+    """The focused (maximized) dashboard pane role on secretary pane `sec`, or "" when equal."""
+    focus = tmux("show-options", "-pqv", "-t", sec, "@claudesec-dash-focus", check=False).strip()
+    return focus if focus in DASH_PANES else ""
+
+
+def set_dash_focus(sec, role):
+    """Record the focused dashboard pane role on secretary pane `sec` ("" for equal layout)."""
+    val = role if role in DASH_PANES else ""
+    tmux("set-option", "-p", "-t", sec, "@claudesec-dash-focus", val, check=False)
+    return val
+
+
+def dash_heights(total_height, roles, focus=""):
+    """Target row height for each dashboard pane in top-to-bottom order.
+    When `focus` is one of `roles`, that pane takes all remaining rows and every other pane
+    is collapsed to 1 row (title bar only). Otherwise rows are split evenly across `roles`.
+    Returns None if `total_height` cannot fit every pane."""
+    n = len(roles)
+    if n == 0:
+        return []
+    avail = total_height - (n - 1)
+    if avail < n:
+        return None
+    if focus in roles:
+        return [avail - (n - 1) if r == focus else 1 for r in roles]
+    base, extra = divmod(avail, n)
+    return [base + (1 if i < extra else 0) for i in range(n)]
+
+
+def apply_dash_heights(sec, panes, focus=""):
+    """Resize the dashboard panes in `sec`'s window to match `focus` ("" restores equal heights).
+    Resizes top-to-bottom for the first N-1 panes so tmux gives the bottom pane the remainder."""
+    by_role = {role: p for p, role, _ in panes if role in DASH_PANES}
+    ordered = [(r, by_role[r]) for r in DASH_PANES if r in by_role]
+    if len(ordered) < 2:
+        return False
+    height = int(tmux("display", "-p", "-t", sec, "#{window_height}", check=False).strip() or 0)
+    heights = dash_heights(height, [r for r, _ in ordered], focus)
+    if not heights:
+        return False
+    for (_, p), h in list(zip(ordered, heights))[:-1]:
+        tmux("resize-pane", "-t", p, "-y", str(h), check=False)
+    return True
+
+
+def toggle_dashboard_focus(role, sec):
+    """Click on dashboard pane `role`'s title bar: maximize it and collapse the others to 1 row,
+    switch from another focused pane directly to `role`, or restore equal heights if already focused."""
+    if not sec:
+        return ""
+    with open(HOME / "dashboard.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        nxt = "" if (not role or role not in DASH_PANES or dash_focus(sec) == role) else role
+        set_dash_focus(sec, nxt)
+        apply_dash_heights(sec, window_panes(sec), nxt)
+        return nxt
+
+
 def arrange_dashboard_locked(sess):
     sec = secretary_pane(sess)
     if not sec:
@@ -938,13 +997,17 @@ def arrange_dashboard_locked(sess):
     width = int(tmux("display", "-p", "-t", sec, "#{window_width}", check=False).strip() or 0)
     cfg = config()
     want = list(DASH_PANES) if cfg.get("dashboard", True) and width >= DASH_MIN else []
+    panes = window_panes(sec)
     # "both" is the combined pane earlier versions put in a narrower window. A list, not a dict
     # by role: a doubled dashboard must not pass for the wanted one.
-    have = [(role, p) for p, role, _ in window_panes(sec) if role in (*DASH_PANES, "both", "dashboard")
+    have = [(role, p) for p, role, _ in panes if role in (*DASH_PANES, "both", "dashboard")
             or role and role != "secretary"]  # any other mark is a dashboard role of another version
     layout = dash_layout(cfg)
     stamps = {tmux("show-options", "-pqv", "-t", p, "@claudesec-layout", check=False).strip() for _, p in have}
+    focus = dash_focus(sec)
     if sorted(role for role, _ in have) == sorted(want) and (not want or stamps == {layout}):
+        if want and focus:
+            apply_dash_heights(sec, panes, focus)
         return
     for _, p in have:
         tmux("kill-pane", "-t", p, check=False)
@@ -956,12 +1019,16 @@ def arrange_dashboard_locked(sess):
                 "-P", "-F", "#{pane_id}", f"{dash} {want[0]}").strip()
     tmux("set-option", "-p", "-t", prev, "@claudesec-role", want[0], check=False)
     tmux("set-option", "-p", "-t", prev, "@claudesec-layout", layout, check=False)
+    created = [(prev, want[0], "1")]
     for i, role in enumerate(want[1:], 1):  # each split leaves the panes above an equal share
         left_n = len(want) - i
         prev = tmux("split-window", "-d", "-v", "-l", f"{100 * left_n // (left_n + 1)}%", "-t", prev,
                     "-c", str(HOME), "-P", "-F", "#{pane_id}", f"{dash} {role}").strip()
         tmux("set-option", "-p", "-t", prev, "@claudesec-role", role, check=False)
         tmux("set-option", "-p", "-t", prev, "@claudesec-layout", layout, check=False)
+        created.append((prev, role, str(i + 1)))
+    if focus:
+        apply_dash_heights(sec, created, focus)
     tmux("select-pane", "-t", sec, check=False)  # focus stays with the secretary
 
 
@@ -1380,7 +1447,8 @@ def item_age(num, section, note, meta=None):
 
 # A pane's body is a list of blocks (key, folded, unfolded): the lines of one item folded to one
 # line, and all of them. Headings and spacing have key None and don't fold. Everything starts
-# folded; a click on an item unfolds it, a click on the title bar (or Tab) does all of them.
+# folded; a click on an item unfolds it, Tab does all of them, and a click on the title bar
+# maximizes that pane (collapsing the others to 1 row) or restores equal heights.
 
 def fixed(*lines):
     return None, list(lines), list(lines)
@@ -1658,12 +1726,13 @@ def jump_window(key):
 
 
 def click_action(row, rowmap, keys, blocks, opened):
-    """What a click on shown row asks for: ("all", None) on the title bar (every item folds or
-    unfolds), ("jump", window) on a line of an unfolded item's content (the user 2026-11-18:
+    """What a click on shown row asks for: ("focus", None) on the title bar (maximize this pane
+    and collapse the other dashboard panes, or restore equal layout if already maximized),
+    ("jump", window) on a line of an unfolded item's content (the user 2026-11-18:
     the title opens a worker, its content goes to the worker's window), ("fold", key) on a
     title line, None where there is nothing to click."""
     if row == 0:
-        return "all", None
+        return "focus", None
     if row >= len(rowmap) or rowmap[row] is None:
         return None
     key, at = keys[rowmap[row]], rowmap[row]
@@ -1793,7 +1862,10 @@ def show_dashboard(what):
                 action = click_action(row, rowmap, keys, content[2], opened)
                 if action is None:
                     continue
-                if action[0] == "all":
+                if action[0] == "focus":
+                    if me and sec:
+                        toggle_dashboard_focus(what, sec)
+                elif action[0] == "all":
                     everything = not everything
                 elif action[0] == "jump":
                     tmux("select-window", "-t", action[1], check=False)
@@ -1841,6 +1913,13 @@ def cmd_dashboard(args):
     sess = config()["tmux_session"]
     if args.action == "show":
         show_dashboard(args.what or "status")
+        return
+    if args.action == "focus":
+        if has_session(sess):
+            sec = secretary_pane(sess)
+            if sec:
+                nxt = toggle_dashboard_focus(args.what or "", sec)
+                print(f"dashboard focus: {nxt or 'equal'}")
         return
     if args.action in ("on", "off"):
         path = HOME / "config.json"
@@ -12063,7 +12142,7 @@ def main():
     s.add_argument("to", choices=[*QUEUE_SECTIONS, *(w for ws in QUEUE_SECTIONS.values() for w in ws)])
     s.add_argument("--note")
     s = queue.add_parser("number")
-    s = sub.add_parser("dashboard"); s.add_argument("action", choices=["on", "off", "layout", "show"])
+    s = sub.add_parser("dashboard"); s.add_argument("action", choices=["on", "off", "layout", "show", "focus"])
     s.add_argument("what", nargs="?", choices=list(DASH_PANES)); s.set_defaults(fn=cmd_dashboard)
     s = sub.add_parser("sidebar"); s.add_argument("action", choices=["on", "off", "layout", "show"])
     s.add_argument("name", nargs="?"); s.set_defaults(fn=cmd_sidebar)

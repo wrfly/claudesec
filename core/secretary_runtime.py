@@ -105,7 +105,7 @@ class ClaudeCodeSecretaryRuntime:
             replace=replace,
             secretary_agent=self.name,
             wait_pid=list(wait_pids),
-            extra_args=list(extra_args),
+            claude_extra=list(extra_args),
         )
         return self._cs.run_secretary(args)
 
@@ -203,9 +203,9 @@ class AgySecretaryRuntime:
             replace=replace,
             secretary_agent=self.name,
             wait_pid=list(wait_pids),
-            extra_args=list(extra_args),
+            claude_extra=list(extra_args),
         )
-        return self._cs.run_agy_secretary(args, self._cs.config())
+        return self._cs.run_secretary(args)
 
     def deliver_event(
         self,

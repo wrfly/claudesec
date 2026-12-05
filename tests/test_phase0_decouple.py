@@ -146,6 +146,27 @@ class SecretaryRuntimeTests(unittest.TestCase):
         fb = standalone_agy.inject_turn_context(["hello"])
         self.assertEqual(fb, {"injectSteps": [{"systemMessage": {"systemMessage": "hello"}}]})
 
+        # run_loop parameter pass-through: both runtimes dispatch to cs.run_secretary with claude_extra
+        seen = []
+        orig_run = self.cs.run_secretary
+        self.cs.run_secretary = lambda a: seen.append(a)
+        try:
+            rt_claude.run_loop(new=True, extra_args=("--foo", "1"), wait_pids=("123:abc",), replace=True)
+            rt_agy.run_loop(new=False, extra_args=("--bar",), wait_pids=("456:def",), replace=True)
+        finally:
+            self.cs.run_secretary = orig_run
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0].secretary_agent, "claude")
+        self.assertTrue(seen[0].new)
+        self.assertTrue(seen[0].replace)
+        self.assertEqual(seen[0].wait_pid, ["123:abc"])
+        self.assertEqual(seen[0].claude_extra, ["--foo", "1"])
+        self.assertEqual(seen[1].secretary_agent, "agy")
+        self.assertFalse(seen[1].new)
+        self.assertTrue(seen[1].replace)
+        self.assertEqual(seen[1].wait_pid, ["456:def"])
+        self.assertEqual(seen[1].claude_extra, ["--bar"])
+
     def test_path_b_direct_api_runtime_contract_and_delivery(self):
         received = []
 

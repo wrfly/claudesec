@@ -88,7 +88,6 @@ class UmbSqliteStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
@@ -97,6 +96,7 @@ class UmbSqliteStore:
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(_SCHEMA_SQL)
                 conn.commit()
             finally:
@@ -405,30 +405,31 @@ class UmbSqliteStore:
             try:
                 for path in files:
                     legacy_id = int(path.stem)
-                    exists = conn.execute(
-                        "SELECT 1 FROM events WHERE target = ? AND legacy_file_id = ?",
-                        (target, legacy_id),
-                    ).fetchone()
-                    if exists is not None:
-                        continue
                     try:
                         rec = json.loads(path.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         continue
                     if not isinstance(rec, dict):
                         continue
+                    ev_target = str(rec.get("to") or target)
+                    exists = conn.execute(
+                        "SELECT 1 FROM events WHERE target = ? AND legacy_file_id = ?",
+                        (ev_target, legacy_id),
+                    ).fetchone()
+                    if exists is not None:
+                        continue
                     text = str(rec.get("text") or "")
                     first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-                    conn.execute(
+                    cur = conn.execute(
                         """
-                        INSERT INTO events (
+                        INSERT OR IGNORE INTO events (
                             target, source, kind, subtype, priority, wake_policy, fp,
                             status, summary, text, payload_ref, conv_id, retry_count,
                             created_at, delivered_at, acked_at, legacy_file_id, meta_json
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
                         """,
                         (
-                            str(rec.get("to") or target),
+                            ev_target,
                             str(rec.get("from") or "system"),
                             str(rec.get("kind") or "report"),
                             str(rec.get("subtype") or ""),
@@ -447,7 +448,8 @@ class UmbSqliteStore:
                             legacy_id,
                         ),
                     )
-                    imported += 1
+                    if cur.rowcount > 0:
+                        imported += 1
                 if imported:
                     conn.commit()
             finally:

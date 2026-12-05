@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from core.direct_secretary import DirectApiSecretaryRuntime
@@ -43,7 +44,22 @@ from core.umb_store import UmbSqliteStore
 
 DEFAULT_DAEMON_HOST = "127.0.0.1"
 DEFAULT_DAEMON_PORT = 17830
+MAX_WS_MESSAGE_BYTES = 1024 * 1024  # 1 MiB cap per frame and reassembled WS message
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_STATE_FILE_LOCK = threading.RLock()
+
+
+def _validate_worker_name(name: str) -> str:
+    """Validate worker name against path traversal and CLI flag injection."""
+    s = str(name or "").strip()
+    if not s or ".." in s or s.startswith("-") or not _WORKER_NAME_RE.fullmatch(s):
+        raise ValueError(f"invalid worker name: {name!r}")
+    return s
+
+
+def _unique_tmp_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
 
 
 def _utc_now_iso() -> str:
@@ -60,9 +76,10 @@ class WebSocketClosed(Exception):
 class WebSocketConnection:
     """Minimal RFC 6455 WebSocket framing over a raw connected TCP socket."""
 
-    def __init__(self, sock: socket.socket):
+    def __init__(self, sock: socket.socket, *, max_message_bytes: int = MAX_WS_MESSAGE_BYTES):
         self.sock = sock
         self._send_lock = threading.Lock()
+        self.max_message_bytes = max(1024, int(max_message_bytes))
         self.closed = False
 
     @staticmethod
@@ -73,7 +90,10 @@ class WebSocketConnection:
     def _recv_exact(self, n: int) -> bytes:
         buf = bytearray()
         while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
+            try:
+                chunk = self.sock.recv(n - len(buf))
+            except (OSError, ValueError) as exc:
+                raise WebSocketClosed(f"recv error: {exc}") from exc
             if not chunk:
                 raise WebSocketClosed("EOF")
             buf.extend(chunk)
@@ -107,15 +127,18 @@ class WebSocketConnection:
     def send_json(self, obj: Any) -> None:
         self.send_text(json.dumps(obj, ensure_ascii=False))
 
-    def recv_message(self, timeout: Optional[float] = None) -> Optional[str]:
-        """Receive one text message (returns None on timeout; raises WebSocketClosed on close/EOF)."""
+    def _read_single_frame(self, timeout: Optional[float]) -> Optional[tuple[bool, int, bytes]]:
         if self.closed:
             raise WebSocketClosed("already closed")
         if timeout is not None:
-            readable, _, _ = select.select([self.sock], [], [], timeout)
+            try:
+                readable, _, _ = select.select([self.sock], [], [], timeout)
+            except (OSError, ValueError) as exc:
+                raise WebSocketClosed(f"select error: {exc}") from exc
             if not readable:
                 return None
         b1, b2 = self._recv_exact(2)
+        fin = bool(b1 & 0x80)
         opcode = b1 & 0x0F
         masked = bool(b2 & 0x80)
         length = b2 & 0x7F
@@ -123,33 +146,80 @@ class WebSocketConnection:
             (length,) = struct.unpack("!H", self._recv_exact(2))
         elif length == 127:
             (length,) = struct.unpack("!Q", self._recv_exact(8))
+        if length > self.max_message_bytes:
+            self.close(code=1009)
+            raise WebSocketClosed(f"message too large: {length} > {self.max_message_bytes}")
         mask_key = self._recv_exact(4) if masked else b""
         payload = self._recv_exact(length) if length else b""
         if masked and payload:
             payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        return fin, opcode, payload
 
-        if opcode == 0x8:  # close
-            self.close()
-            raise WebSocketClosed("client close")
-        if opcode == 0x9:  # ping
-            with contextlib.suppress(WebSocketClosed):
-                self.send_frame(payload, opcode=0xA)
-            return None
-        if opcode == 0xA:  # pong
-            return None
-        if opcode in (0x1, 0x2, 0x0):
-            return payload.decode("utf-8", errors="replace")
-        return None
+    def recv_message(self, timeout: Optional[float] = None) -> Optional[str]:
+        """Receive one (possibly fragmented) text/binary message with OOM protection."""
+        fragments: Optional[bytearray] = None
+        first = True
+        while True:
+            frame = self._read_single_frame(timeout if first else max(timeout or 5.0, 5.0))
+            if frame is None:
+                if fragments is None:
+                    return None
+                raise WebSocketClosed("fragment timeout")
+            first = False
+            fin, opcode, payload = frame
 
-    def close(self) -> None:
+            if opcode == 0x8:  # close
+                self.close()
+                raise WebSocketClosed("client close")
+            if opcode == 0x9:  # ping (may interleave fragments)
+                with contextlib.suppress(WebSocketClosed):
+                    self.send_frame(payload, opcode=0xA)
+                if fragments is None:
+                    return None
+                continue
+            if opcode == 0xA:  # pong
+                if fragments is None:
+                    return None
+                continue
+
+            if opcode in (0x1, 0x2):
+                if fragments is not None:
+                    self.close(code=1002)
+                    raise WebSocketClosed("unexpected data frame during fragmentation")
+                if fin:
+                    return payload.decode("utf-8", errors="replace")
+                fragments = bytearray(payload)
+                continue
+
+            if opcode == 0x0:  # continuation
+                if fragments is None:
+                    self.close(code=1002)
+                    raise WebSocketClosed("unexpected continuation frame")
+                if len(fragments) + len(payload) > self.max_message_bytes:
+                    self.close(code=1009)
+                    raise WebSocketClosed("reassembled message too large")
+                fragments.extend(payload)
+                if fin:
+                    return bytes(fragments).decode("utf-8", errors="replace")
+                continue
+
+            return None
+
+    def close(self, code: Optional[int] = None) -> None:
         if self.closed:
             return
         with self._send_lock:
             if self.closed:
                 return
             self.closed = True
+            close_payload = struct.pack("!H", code) if code is not None else b""
+            frame = bytes([0x88, len(close_payload)]) + close_payload
             with contextlib.suppress(OSError):
-                self.sock.sendall(b"\x88\x00")
+                self.sock.sendall(frame)
+            with contextlib.suppress(OSError):
+                self.sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                self.sock.close()
 
 
 # ---------- State Readers (Compatible with existing ~/.claudesec/ files) ----------
@@ -222,26 +292,27 @@ def _parse_queue_md(home: Path) -> list[dict[str, Any]]:
 
 
 def _mark_queue_item_answered(home: Path, number: int, answer: str) -> bool:
-    """Mark `#<number>` answered in `<home>/queue.md` (best-effort, preserves format)."""
+    """Mark `#<number>` answered in `<home>/queue.md` (locked, atomic)."""
     path = home / "queue.md"
-    if not path.is_file():
-        return False
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    pat = re.compile(rf"^(- )\[ \]( #{number}\b.*)$")
-    changed = False
-    new_lines: list[str] = []
-    for line in lines:
-        m = pat.match(line)
-        if m and not changed:
-            new_lines.append(f"{m.group(1)}[x]{m.group(2)} — 用户决策：{answer}")
-            changed = True
-        else:
-            new_lines.append(line)
-    if changed:
-        tmp = path.with_name(f".queue.md.{os.getpid()}.tmp")
-        tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-        tmp.replace(path)
-    return changed
+    with _STATE_FILE_LOCK:
+        if not path.is_file():
+            return False
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        pat = re.compile(rf"^(- )\[ \]( #{number}\b.*)$")
+        changed = False
+        new_lines: list[str] = []
+        for line in lines:
+            m = pat.match(line)
+            if m and not changed:
+                new_lines.append(f"{m.group(1)}[x]{m.group(2)} — 用户决策：{answer}")
+                changed = True
+            else:
+                new_lines.append(line)
+        if changed:
+            tmp = _unique_tmp_path(path)
+            tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        return changed
 
 
 def _parse_notices_md(home: Path) -> list[dict[str, Any]]:
@@ -273,24 +344,25 @@ def _parse_notices_md(home: Path) -> list[dict[str, Any]]:
 
 def _mark_notice_done(home: Path, number: int) -> bool:
     path = home / "notices.md"
-    if not path.is_file():
-        return False
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    pat = re.compile(rf"^(- )\[ \]( #{number}\b.*)$")
-    changed = False
-    new_lines: list[str] = []
-    for line in lines:
-        m = pat.match(line)
-        if m and not changed:
-            new_lines.append(f"{m.group(1)}[x]{m.group(2)}")
-            changed = True
-        else:
-            new_lines.append(line)
-    if changed:
-        tmp = path.with_name(f".notices.md.{os.getpid()}.tmp")
-        tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-        tmp.replace(path)
-    return changed
+    with _STATE_FILE_LOCK:
+        if not path.is_file():
+            return False
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        pat = re.compile(rf"^(- )\[ \]( #{number}\b.*)$")
+        changed = False
+        new_lines: list[str] = []
+        for line in lines:
+            m = pat.match(line)
+            if m and not changed:
+                new_lines.append(f"{m.group(1)}[x]{m.group(2)}")
+                changed = True
+            else:
+                new_lines.append(line)
+        if changed:
+            tmp = _unique_tmp_path(path)
+            tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        return changed
 
 
 def _read_reminders(home: Path) -> list[dict[str, Any]]:
@@ -306,36 +378,41 @@ def _read_reminders(home: Path) -> list[dict[str, Any]]:
 
 def _cancel_reminder(home: Path, rem_id: str) -> bool:
     path = home / "reminders.json"
-    if not path.is_file():
-        return False
-    raw = _read_json_file(path, None)
-    if raw is None:
-        return False
-    changed = False
-    if isinstance(raw, list):
-        for r in raw:
-            if isinstance(r, dict) and str(r.get("id", "")) == str(rem_id):
-                r["cancelled"] = True
-                changed = True
-    elif isinstance(raw, dict):
-        if isinstance(raw.get("reminders"), list):
-            for r in raw["reminders"]:
+    with _STATE_FILE_LOCK:
+        if not path.is_file():
+            return False
+        raw = _read_json_file(path, None)
+        if raw is None:
+            return False
+        changed = False
+        if isinstance(raw, list):
+            for r in raw:
                 if isinstance(r, dict) and str(r.get("id", "")) == str(rem_id):
                     r["cancelled"] = True
                     changed = True
-        elif str(rem_id) in raw and isinstance(raw[str(rem_id)], dict):
-            raw[str(rem_id)]["cancelled"] = True
-            changed = True
-    if changed:
-        tmp = path.with_name(f".reminders.json.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
-    return changed
+        elif isinstance(raw, dict):
+            if isinstance(raw.get("reminders"), list):
+                for r in raw["reminders"]:
+                    if isinstance(r, dict) and str(r.get("id", "")) == str(rem_id):
+                        r["cancelled"] = True
+                        changed = True
+            elif str(rem_id) in raw and isinstance(raw[str(rem_id)], dict):
+                raw[str(rem_id)]["cancelled"] = True
+                changed = True
+        if changed:
+            tmp = _unique_tmp_path(path)
+            tmp.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        return changed
 
 
 def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
     """Read live step/plan telemetry and recent report entries for a worker."""
-    wdir = home / "workers" / name
+    safe_name = _validate_worker_name(name)
+    workers_root = (home / "workers").resolve()
+    wdir = (workers_root / safe_name).resolve()
+    if workers_root not in wdir.parents:
+        raise PermissionError(f"worker path escapes workers root: {name!r}")
     steps: list[dict[str, Any]] = []
     reports: list[dict[str, Any]] = []
 
@@ -411,6 +488,7 @@ class ClaudeSecDaemon:
 
         self._ws_lock = threading.RLock()
         self._event_clients: list[WebSocketConnection] = []
+        self._pty_clients: list[WebSocketConnection] = []
 
         self.umb = umb_store or UmbSqliteStore(self.home)
         self.pty_host = pty_host or PtyDaemonHost(on_change=self._on_pty_change)
@@ -425,6 +503,8 @@ class ClaudeSecDaemon:
 
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._server_thread: Optional[threading.Thread] = None
+        self._stop_lock = threading.Lock()
+        self._stopped = False
         self._started_at: Optional[str] = None
         self._cockpit_path = Path(__file__).resolve().parent / "cockpit.html"
 
@@ -435,10 +515,27 @@ class ClaudeSecDaemon:
             if len(existing) >= 16:
                 return existing
         tok = secrets.token_urlsafe(32)
-        tok_path.write_text(tok + "\n", encoding="utf-8")
-        with contextlib.suppress(OSError):
-            os.chmod(tok_path, 0o600)
+        tmp_path = _unique_tmp_path(tok_path)
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(tok + "\n")
+            os.replace(str(tmp_path), str(tok_path))
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
         return tok
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        """Allow only loopback origins matching this daemon's port (prevents CSWSH/CSRF)."""
+        val = str(origin or "").strip().rstrip("/").lower()
+        allowed = {
+            f"http://127.0.0.1:{self.port}",
+            f"http://localhost:{self.port}",
+            f"http://[::1]:{self.port}",
+        }
+        return val in allowed
 
     def attach_secretary(self, secretary: DirectApiSecretaryRuntime) -> None:
         if self._sec_unsub is not None:
@@ -678,20 +775,28 @@ class ClaudeSecDaemon:
                 u = urllib.parse.urlsplit(self.path)
                 return u.path, urllib.parse.parse_qs(u.query)
 
-            def _extract_token(self, query: dict[str, list[str]]) -> Optional[str]:
+            def _extract_token(self, query: dict[str, list[str]], *, allow_query: bool = True) -> Optional[str]:
                 auth = self.headers.get("Authorization") or ""
                 if auth.lower().startswith("bearer "):
                     return auth[7:].strip()
-                toks = query.get("token")
-                if toks:
-                    return toks[0]
+                if allow_query:
+                    toks = query.get("token")
+                    if toks:
+                        return toks[0]
                 return None
 
-            def _require_auth(self, query: dict[str, list[str]]) -> bool:
-                if daemon.verify_token(self._extract_token(query)):
+            def _require_auth(self, query: dict[str, list[str]], *, allow_query: bool = True) -> bool:
+                if daemon.verify_token(self._extract_token(query, allow_query=allow_query)):
                     return True
                 self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
                 return False
+
+            def _check_origin(self) -> bool:
+                origin = self.headers.get("Origin")
+                if origin is not None and not daemon.is_allowed_origin(origin):
+                    self._send_json({"error": "forbidden origin"}, status=HTTPStatus.FORBIDDEN)
+                    return False
+                return True
 
             def _read_json_body(self) -> dict[str, Any]:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -723,6 +828,8 @@ class ClaudeSecDaemon:
                 self.wfile.write(body)
 
             def _upgrade_websocket(self) -> Optional[WebSocketConnection]:
+                if not self._check_origin():
+                    return None
                 key = self.headers.get("Sec-WebSocket-Key")
                 if not key:
                     self._send_json({"error": "missing Sec-WebSocket-Key"}, status=HTTPStatus.BAD_REQUEST)
@@ -767,6 +874,8 @@ class ClaudeSecDaemon:
                 ws = self._upgrade_websocket()
                 if ws is None:
                     return
+                with daemon._ws_lock:
+                    daemon._pty_clients.append(ws)
 
                 def _on_chunk(_sid: str, chunk: bytes) -> None:
                     with contextlib.suppress(WebSocketClosed, OSError):
@@ -805,6 +914,9 @@ class ClaudeSecDaemon:
                 finally:
                     detach()
                     ws.close()
+                    with daemon._ws_lock:
+                        with contextlib.suppress(ValueError):
+                            daemon._pty_clients.remove(ws)
 
             # ---------- GET ----------
 
@@ -866,12 +978,21 @@ class ClaudeSecDaemon:
                 m_steps = re.match(r"^/api/workers/([^/]+)/steps$", path)
                 if m_steps:
                     name = urllib.parse.unquote(m_steps.group(1))
-                    self._send_json(_read_worker_steps(daemon.home, name))
+                    try:
+                        _validate_worker_name(name)
+                        self._send_json(_read_worker_steps(daemon.home, name))
+                    except (ValueError, PermissionError) as exc:
+                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                     return
 
                 m_peek = re.match(r"^/api/workers/([^/]+)/peek$", path)
                 if m_peek:
                     name = urllib.parse.unquote(m_peek.group(1))
+                    try:
+                        _validate_worker_name(name)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                        return
                     lines = int((query.get("lines") or ["80"])[0])
                     text = daemon.pty_host.capture_screen(name, lines=lines)
                     self._send_json({"worker": name, "lines": lines, "text": text})
@@ -883,13 +1004,20 @@ class ClaudeSecDaemon:
 
             def do_POST(self) -> None:
                 path, query = self._parsed()
-                if not self._require_auth(query):
+                if not self._check_origin():
+                    return
+                if not self._require_auth(query, allow_query=False):
+                    return
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                length = int(self.headers.get("Content-Length") or 0)
+                if (ctype and ctype != "application/json") or (length > 0 and ctype != "application/json"):
+                    self._send_json({"error": "Content-Type must be application/json"}, status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                     return
                 body = self._read_json_body()
 
                 try:
                     if path == "/api/workers":
-                        name = str(body.get("name") or "").strip()
+                        name = _validate_worker_name(str(body.get("name") or "").strip())
                         cmd = body.get("cmd")
                         cwd = str(body.get("cwd") or daemon.home)
                         if not name or not cmd:
@@ -988,7 +1116,7 @@ class ClaudeSecDaemon:
 
                     m_wact = re.match(r"^/api/workers/([^/]+)/(send|interrupt|wake|shelve|kill|resize)$", path)
                     if m_wact:
-                        name = urllib.parse.unquote(m_wact.group(1))
+                        name = _validate_worker_name(urllib.parse.unquote(m_wact.group(1)))
                         action = m_wact.group(2)
                         if action == "send":
                             text = str(body.get("text") or "")
@@ -1092,32 +1220,59 @@ class ClaudeSecDaemon:
         }
 
     def stop(self) -> None:
-        if self._sec_unsub is not None:
-            self._sec_unsub()
-            self._sec_unsub = None
-        if self._umb_unsub is not None:
-            self._umb_unsub()
-            self._umb_unsub = None
-        if self.secretary is not None:
-            self.secretary.stop_background_loop()
-        with self._ws_lock:
-            for ws in list(self._event_clients):
-                ws.close()
-            self._event_clients.clear()
-        self.pty_host.shutdown_all()
-        if self._httpd is not None:
-            with contextlib.suppress(Exception):
-                self._httpd.shutdown()
-            with contextlib.suppress(Exception):
-                self._httpd.server_close()
-            self._httpd = None
-        if self._server_thread is not None and self._server_thread.is_alive():
-            if threading.current_thread() is not self._server_thread:
-                self._server_thread.join(timeout=2.0)
-        self._remove_pid_info()
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            if self._sec_unsub is not None:
+                self._sec_unsub()
+                self._sec_unsub = None
+            if self._umb_unsub is not None:
+                self._umb_unsub()
+                self._umb_unsub = None
+            if self.secretary is not None:
+                self.secretary.stop_background_loop()
+            with self._ws_lock:
+                for ws in list(self._event_clients):
+                    ws.close()
+                self._event_clients.clear()
+                for ws in list(self._pty_clients):
+                    ws.close()
+                self._pty_clients.clear()
+            self.pty_host.shutdown_all()
+            if self._httpd is not None:
+                with contextlib.suppress(Exception):
+                    self._httpd.shutdown()
+                with contextlib.suppress(Exception):
+                    self._httpd.server_close()
+                self._httpd = None
+            if self._server_thread is not None and self._server_thread.is_alive():
+                if threading.current_thread() is not self._server_thread:
+                    self._server_thread.join(timeout=2.0)
+            self._remove_pid_info()
 
 
 # ---------- Daemon Process Management Helpers (for CLI) ----------
+
+
+def _pid_alive(pid: int) -> bool:
+    """Return True if `pid` is alive and NOT a Linux zombie."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            txt = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = txt.rfind(")")
+            if rparen != -1:
+                fields = txt[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+    return True
 
 
 def read_daemon_info(home: Path) -> Optional[dict[str, Any]]:
@@ -1125,11 +1280,7 @@ def read_daemon_info(home: Path) -> Optional[dict[str, Any]]:
     if not isinstance(info, dict):
         return None
     pid = info.get("pid")
-    if not isinstance(pid, int) or pid <= 0:
-        return None
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    if not isinstance(pid, int) or not _pid_alive(pid):
         return None
     return info
 
@@ -1174,9 +1325,7 @@ def stop_daemon(home: Path, *, timeout: float = 5.0) -> bool:
         os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
+        if not _pid_alive(pid):
             with contextlib.suppress(OSError):
                 (Path(home) / "daemon.json").unlink(missing_ok=True)
             return True

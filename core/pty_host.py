@@ -125,6 +125,8 @@ class RingTerminalBuffer:
     def append(self, data: bytes) -> None:
         if not data:
             return
+        if len(data) > self.max_bytes:
+            data = data[-self.max_bytes:]
         with self._lock:
             self._chunks.append(data)
             self._total += len(data)
@@ -239,6 +241,8 @@ class PosixPtyBackend(PtyBackend):
 
     def kill_process_tree(self, proc: subprocess.Popen[Any], pgid: Optional[int], grace: float = 1.5) -> None:
         if proc.poll() is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=0.5)
             return
         # Prefer process group termination to clean up sub-processes cleanly
         if pgid is not None:
@@ -251,6 +255,8 @@ class PosixPtyBackend(PtyBackend):
         deadline = time.monotonic() + max(0.1, float(grace))
         while time.monotonic() < deadline:
             if proc.poll() is not None:
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=0.5)
                 return
             time.sleep(0.05)
 
@@ -261,8 +267,8 @@ class PosixPtyBackend(PtyBackend):
             else:
                 with contextlib.suppress(OSError):
                     proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=1.0)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2.0)
 
 
 class WindowsConPtyBackend(PtyBackend):
@@ -378,8 +384,12 @@ class PtySession:
         finally:
             rc = self._proc.poll()
             if rc is None:
+                # Reap child if it exited right as the loop ended
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    rc = self._proc.wait(timeout=0.2)
+                    rc = self._proc.wait(timeout=1.0)
+            else:
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    self._proc.wait(timeout=0.2)
             self.exit_code = rc
             if self.exited_at is None:
                 self.exited_at = time.time()
@@ -435,22 +445,36 @@ class PtySession:
     def is_alive(self) -> bool:
         return self._proc.poll() is None
 
-    def write(self, data: Union[bytes, str]) -> None:
+    def write(self, data: Union[bytes, str], *, timeout: float = 5.0) -> None:
         raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
         if not raw:
             return
+        deadline = time.monotonic() + max(0.1, float(timeout))
         with self._write_lock:
             fd = self._master_fd
-            if fd < 0 or self._proc.poll() is not None:
+            if fd < 0 or self._stop.is_set() or self._proc.poll() is not None:
                 raise RuntimeError(f"PTY session {self.id!r} is not alive")
             offset = 0
             while offset < len(raw):
+                if self._stop.is_set() or self._master_fd < 0 or self._proc.poll() is not None:
+                    raise RuntimeError(f"PTY session {self.id!r} closed during write")
                 chunk = raw[offset : offset + PASTE_CHUNK_BYTES]
                 try:
                     written = os.write(fd, chunk)
                     offset += max(1, written)
                 except BlockingIOError:
-                    select.select([], [fd], [], 0.1)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(f"PTY session {self.id!r} write timed out") from None
+                    try:
+                        _, writable, _ = select.select([], [fd], [], min(0.1, rem))
+                    except (OSError, ValueError) as exc:
+                        raise RuntimeError(f"PTY session {self.id!r} fd error: {exc}") from exc
+                    if not writable and time.monotonic() >= deadline:
+                        raise TimeoutError(f"PTY session {self.id!r} write timed out") from None
+                    continue
+                except OSError as exc:
+                    raise RuntimeError(f"PTY session {self.id!r} write error: {exc}") from exc
                 if offset < len(raw):
                     time.sleep(0.005)
 
@@ -496,13 +520,18 @@ class PtySession:
         return self._buffer.capture_lines(lines=lines)
 
     def kill(self, grace: float = 1.5) -> None:
+        # Strict teardown order to avoid closing master_fd while _reader holds it:
+        # 1) signal stop, 2) terminate + reap process tree, 3) join reader, 4) close fd.
         self._stop.set()
         self._backend.kill_process_tree(self._proc, self._pgid, grace=grace)
-        self._close_master_fd()
         if self._reader.is_alive() and threading.current_thread() is not self._reader:
-            self._reader.join(timeout=1.0)
+            self._reader.join(timeout=2.0)
+        self._close_master_fd()
         if self.exit_code is None:
             self.exit_code = self._proc.poll()
+            if self.exit_code is None:
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    self.exit_code = self._proc.wait(timeout=1.0)
         if self.exited_at is None:
             self.exited_at = time.time()
 
@@ -589,6 +618,16 @@ class PtyDaemonHost:
         cols: int = DEFAULT_COLS,
         rows: int = DEFAULT_ROWS,
     ) -> SessionHandle:
+        name_str = str(name)
+        with self._lock:
+            existing_id = self._by_name.get(name_str)
+            if existing_id is not None:
+                existing = self._sessions.get(existing_id)
+                if existing is not None and existing.is_alive():
+                    raise ValueError(f"PTY session {name_str!r} is already running")
+                self._sessions.pop(existing_id, None)
+                self._by_name.pop(name_str, None)
+
         argv = _normalize_cmd(cmd)
         session_id = f"pty-{uuid.uuid4().hex[:8]}"
 
@@ -597,7 +636,7 @@ class PtyDaemonHost:
 
         sess = PtySession(
             session_id=session_id,
-            name=str(name),
+            name=name_str,
             cwd=str(cwd),
             argv=argv,
             env=dict(env or {}),
@@ -609,7 +648,7 @@ class PtyDaemonHost:
         )
         with self._lock:
             self._sessions[session_id] = sess
-            self._by_name[str(name)] = session_id
+            self._by_name[name_str] = session_id
             if self._focused_id is None:
                 self._focused_id = session_id
         self._notify("session_spawn", sess.to_dict())

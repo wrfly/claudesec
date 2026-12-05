@@ -223,15 +223,22 @@ class GeminiProvider(ModelProvider):
                     resp_obj = raw_content
                 else:
                     resp_obj = {"result": str(raw_content)}
-                contents.append({
-                    "role": "user",
-                    "parts": [{
-                        "functionResponse": {
-                            "name": name,
-                            "response": resp_obj,
-                        }
-                    }],
-                })
+                part = {
+                    "functionResponse": {
+                        "name": name,
+                        "response": resp_obj,
+                    }
+                }
+                # Merge consecutive tool responses into a single role="user" content entry
+                if (
+                    contents
+                    and contents[-1].get("role") == "user"
+                    and contents[-1].get("parts")
+                    and "functionResponse" in contents[-1]["parts"][0]
+                ):
+                    contents[-1]["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
         return contents
 
     def _ensure_context_cache(self, system_prompt: str, tools: Sequence[ToolSpec]) -> Optional[str]:
@@ -295,7 +302,24 @@ class GeminiProvider(ModelProvider):
             if g_tools:
                 body["tools"] = g_tools
 
-        data = self._http("POST", url, {}, body, self.timeout)
+        try:
+            data = self._http("POST", url, {}, body, self.timeout)
+        except RuntimeError as exc:
+            # If cachedContent expired or was rejected (400/404), invalidate and retry inline
+            if cached_name and ("HTTP 400" in str(exc) or "HTTP 404" in str(exc)):
+                self._cached_content_name = None
+                self._cached_content_expires = 0.0
+                self._cached_key = None
+                retry_body = dict(body)
+                retry_body.pop("cachedContent", None)
+                if system_prompt:
+                    retry_body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+                g_tools = self._to_gemini_tools(tools)
+                if g_tools:
+                    retry_body["tools"] = g_tools
+                data = self._http("POST", url, {}, retry_body, self.timeout)
+            else:
+                raise
         candidates = data.get("candidates") or []
         parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
         text_chunks: list[str] = []
@@ -376,14 +400,23 @@ class AnthropicProvider(ModelProvider):
                 if blocks:
                     out.append({"role": "assistant", "content": blocks})
             elif role == "tool":
-                out.append({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": str(msg.get("tool_call_id") or ""),
-                        "content": str(msg.get("content", "")),
-                    }],
-                })
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": str(msg.get("tool_call_id") or ""),
+                    "content": str(msg.get("content", "")),
+                }
+                # Merge consecutive tool_result blocks into a single role="user" message
+                if (
+                    out
+                    and out[-1].get("role") == "user"
+                    and isinstance(out[-1].get("content"), list)
+                    and out[-1]["content"]
+                    and isinstance(out[-1]["content"][0], dict)
+                    and out[-1]["content"][0].get("type") == "tool_result"
+                ):
+                    out[-1]["content"].append(block)
+                else:
+                    out.append({"role": "user", "content": [block]})
         return out
 
     def complete(
@@ -771,6 +804,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
         self.umb_store = umb_store
 
         self._lock = threading.RLock()
+        self._turn_lock = threading.Lock()
         self._messages: list[dict[str, Any]] = []
         self._decisions: dict[str, dict[str, Any]] = {}
         self._usage_totals: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0}
@@ -1008,9 +1042,26 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
                 except Exception as exc:
                     if self.umb_store is not None and isinstance(ev_id, int):
                         self.umb_store.requeue([ev_id])
+                        refreshed = self.umb_store.get_event(ev_id)
+                        if refreshed and int(refreshed.get("retry_count") or 0) <= 3 and not self._stop_event.is_set():
+                            def _retry_push(e: dict[str, Any] = refreshed) -> None:
+                                if not self._stop_event.is_set():
+                                    self._wake_queue.put({"kind": "umb_event", "event": e})
+                            t = threading.Timer(0.25, _retry_push)
+                            t.daemon = True
+                            t.start()
                     self._emit_ui("secretary_error", {"error": str(exc), "event_id": ev_id})
 
     # ---------- Tool Execution ----------
+
+    _SENSITIVE_READ_NAMES = frozenset({
+        "daemon.token",
+        "config.json",
+        "daemon.json",
+    })
+    _SENSITIVE_READ_SUFFIXES = (".key", ".pem")
+    _WRITE_MEMORY_ALLOWED_TOP_MD = frozenset({"lessons.md"})
+    _WRITE_MEMORY_ALLOWED_DIRS = frozenset({"memory", "notes", "briefs"})
 
     def _safe_home_path(self, rel_path: str) -> Path:
         raw = str(rel_path or "").strip()
@@ -1021,6 +1072,44 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
         if candidate != base and base not in candidate.parents:
             raise PermissionError(f"access denied: {rel_path!r} is outside CLAUDESEC_HOME ({base})")
         return candidate
+
+    def _check_readable_state_path(self, target: Path) -> None:
+        base = self.home.resolve()
+        rel = target.relative_to(base)
+        parts = rel.parts
+        name = target.name
+        lower = name.lower()
+        if name in self._SENSITIVE_READ_NAMES:
+            raise PermissionError(f"access denied: reading sensitive file {rel.as_posix()!r} is forbidden")
+        if lower == "umb.db" or lower.startswith("umb.db-"):
+            raise PermissionError(f"access denied: reading database file {rel.as_posix()!r} is forbidden")
+        if any(p.lower() == "secrets" for p in parts):
+            raise PermissionError(f"access denied: reading under secrets/ ({rel.as_posix()!r}) is forbidden")
+        if any(lower.endswith(sfx) for sfx in self._SENSITIVE_READ_SUFFIXES):
+            raise PermissionError(f"access denied: reading key/cert file {rel.as_posix()!r} is forbidden")
+        if lower == ".env" or lower.startswith(".env."):
+            raise PermissionError(f"access denied: reading env file {rel.as_posix()!r} is forbidden")
+
+    def _check_writable_memory_path(self, target: Path) -> None:
+        base = self.home.resolve()
+        rel = target.relative_to(base)
+        parts = rel.parts
+        if not parts:
+            raise PermissionError("access denied: cannot write to CLAUDESEC_HOME root")
+        if len(parts) == 1:
+            if parts[0] in self._WRITE_MEMORY_ALLOWED_TOP_MD:
+                return
+            raise PermissionError(
+                f"access denied: write_memory only allows memory/, notes/, briefs/ (*.md), or lessons.md; got {rel.as_posix()!r}"
+            )
+        top_dir = parts[0]
+        if top_dir == "memory":
+            return
+        if top_dir in self._WRITE_MEMORY_ALLOWED_DIRS and target.suffix.lower() == ".md":
+            return
+        raise PermissionError(
+            f"access denied: write_memory cannot write control-plane path {rel.as_posix()!r}"
+        )
 
     def _exec_tool(self, call: ToolCall) -> dict[str, Any]:
         name = call.name
@@ -1053,6 +1142,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
 
             if name == "read_state_file":
                 target = self._safe_home_path(str(args.get("path") or ""))
+                self._check_readable_state_path(target)
                 if not target.is_file():
                     return {"ok": False, "error": f"file not found: {target.name}"}
                 max_chars = int(args.get("max_chars") or 16000)
@@ -1061,6 +1151,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
 
             if name == "write_memory":
                 target = self._safe_home_path(str(args.get("path") or ""))
+                self._check_writable_memory_path(target)
                 content = str(args.get("content") or "")
                 append = bool(args.get("append", False))
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1132,85 +1223,97 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
 
     def process_turn(self, user_or_event_text: str, *, source: str = "user") -> dict[str, Any]:
         """Run one complete reasoning + tool-calling turn synchronously and persist state."""
-        with self._lock:
-            self._busy = True
-            progress_notes = list(self._pending_progress)
-            self._pending_progress.clear()
-
-        self._emit_ui("secretary_turn_start", {"source": source, "text": user_or_event_text})
-        try:
-            content = str(user_or_event_text)
-            if progress_notes:
-                joined = "\n".join(f"- {p}" for p in progress_notes[-20:])
-                content = f"[claudesec PROGRESS batch]\n{joined}\n\n{content}"
-
+        with self._turn_lock:
             with self._lock:
-                self._messages.append({
-                    "role": "user",
-                    "content": content,
-                    "source": source,
-                    "at": _utc_now_iso(),
-                })
+                self._busy = True
+                progress_notes = list(self._pending_progress)
+                self._pending_progress.clear()
+                rollback_idx = len(self._messages)
 
-            final_text = ""
-            executed_tools: list[dict[str, Any]] = []
-            for _round in range(self.max_tool_rounds):
+            self._emit_ui("secretary_turn_start", {"source": source, "text": user_or_event_text})
+            completed_turn = False
+            try:
+                content = str(user_or_event_text)
+                if progress_notes:
+                    joined = "\n".join(f"- {p}" for p in progress_notes[-20:])
+                    content = f"[claudesec PROGRESS batch]\n{joined}\n\n{content}"
+
                 with self._lock:
-                    msgs_snapshot = list(self._messages)
-                resp = self.provider.complete(msgs_snapshot, self.tools, self.system_prompt)
-                with self._lock:
-                    for k in ("input_tokens", "output_tokens", "cached_tokens"):
-                        self._usage_totals[k] += int(resp.usage.get(k) or 0)
-                    assistant_msg: dict[str, Any] = {
-                        "role": "assistant",
-                        "content": resp.text,
-                        "model": resp.model,
-                        "provider": resp.provider,
+                    self._messages.append({
+                        "role": "user",
+                        "content": content,
+                        "source": source,
                         "at": _utc_now_iso(),
-                    }
-                    if resp.tool_calls:
-                        assistant_msg["tool_calls"] = [
-                            {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                            for tc in resp.tool_calls
-                        ]
-                    self._messages.append(assistant_msg)
-                    self._save_state()
+                    })
 
-                if resp.text:
-                    final_text = resp.text
-
-                if not resp.tool_calls:
-                    break
-
-                for tc in resp.tool_calls:
-                    self._emit_ui("secretary_tool_call", {"id": tc.id, "name": tc.name, "arguments": tc.arguments})
-                    result = self._exec_tool(tc)
-                    executed_tools.append({"id": tc.id, "name": tc.name, "result": result})
-                    self._emit_ui("secretary_tool_result", {"id": tc.id, "name": tc.name, "result": result})
+                final_text = ""
+                executed_tools: list[dict[str, Any]] = []
+                for _round in range(self.max_tool_rounds):
                     with self._lock:
-                        self._messages.append({
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "name": tc.name,
-                            "content": json.dumps(result, ensure_ascii=False),
+                        msgs_snapshot = list(self._messages)
+                    resp = self.provider.complete(msgs_snapshot, self.tools, self.system_prompt)
+                    with self._lock:
+                        for k in ("input_tokens", "output_tokens", "cached_tokens"):
+                            self._usage_totals[k] += int(resp.usage.get(k) or 0)
+                        assistant_msg: dict[str, Any] = {
+                            "role": "assistant",
+                            "content": resp.text,
+                            "model": resp.model,
+                            "provider": resp.provider,
                             "at": _utc_now_iso(),
-                        })
+                        }
+                        if resp.tool_calls:
+                            assistant_msg["tool_calls"] = [
+                                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                                for tc in resp.tool_calls
+                            ]
+                        self._messages.append(assistant_msg)
                         self._save_state()
 
-            turn_result = {
-                "text": final_text,
-                "tool_calls": executed_tools,
-                "provider": self.provider.provider_name,
-                "model": self.provider.model,
-                "usage_totals": dict(self._usage_totals),
-                "at": _utc_now_iso(),
-            }
-            self._emit_ui("secretary_message", turn_result)
-            return turn_result
-        finally:
-            with self._lock:
-                self._busy = False
-                self._last_idle_at = time.time()
+                    if resp.text:
+                        final_text = resp.text
+
+                    if not resp.tool_calls:
+                        break
+
+                    for tc in resp.tool_calls:
+                        self._emit_ui("secretary_tool_call", {"id": tc.id, "name": tc.name, "arguments": tc.arguments})
+                        result = self._exec_tool(tc)
+                        executed_tools.append({"id": tc.id, "name": tc.name, "result": result})
+                        self._emit_ui("secretary_tool_result", {"id": tc.id, "name": tc.name, "result": result})
+                        with self._lock:
+                            self._messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": json.dumps(result, ensure_ascii=False),
+                                "at": _utc_now_iso(),
+                            })
+                            self._save_state()
+
+                completed_turn = True
+                turn_result = {
+                    "text": final_text,
+                    "tool_calls": executed_tools,
+                    "provider": self.provider.provider_name,
+                    "model": self.provider.model,
+                    "usage_totals": dict(self._usage_totals),
+                    "at": _utc_now_iso(),
+                }
+                self._emit_ui("secretary_message", turn_result)
+                return turn_result
+            except Exception:
+                if not completed_turn:
+                    with self._lock:
+                        self._messages = self._messages[:rollback_idx]
+                        if progress_notes:
+                            self._pending_progress = progress_notes + self._pending_progress
+                        self._save_state()
+                raise
+            finally:
+                with self._lock:
+                    self._busy = False
+                    self._last_idle_at = time.time()
 
     def handle_user_message(self, text: str) -> dict[str, Any]:
         return self.process_turn(text, source="user")

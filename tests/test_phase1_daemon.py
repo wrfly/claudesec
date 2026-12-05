@@ -30,7 +30,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from core.daemon import ClaudeSecDaemon, daemon_status, stop_daemon
+from core.daemon import ClaudeSecDaemon, WebSocketClosed, daemon_status, stop_daemon
 from core.direct_secretary import (
     AnthropicProvider,
     DirectApiSecretaryRuntime,
@@ -59,14 +59,24 @@ def _load_claudesec_module():
     return mod
 
 
-def _http_json(url: str, *, method: str = "GET", token: str | None = None, body: dict | None = None):
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    token: str | None = None,
+    body: dict | None = None,
+    extra_headers: dict[str, str] | None = None,
+    raw_body: bytes | None = None,
+):
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    data = None
+    data = raw_body
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -88,12 +98,14 @@ def _http_json(url: str, *, method: str = "GET", token: str | None = None, body:
 class _MiniWsClient:
     """Minimal RFC 6455 WebSocket client for testing Daemon WS endpoints."""
 
-    def __init__(self, host: str, port: int, path: str):
+    def __init__(self, host: str, port: int, path: str, *, origin: str | None = None):
         self.sock = socket.create_connection((host, port), timeout=5.0)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
+        origin_hdr = f"Origin: {origin}\r\n" if origin is not None else ""
         req = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
+            f"{origin_hdr}"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
@@ -122,10 +134,10 @@ class _MiniWsClient:
         del self._buf[:n]
         return out
 
-    def send_text(self, text: str) -> None:
-        payload = text.encode("utf-8")
+    def send_frame(self, payload: bytes, *, opcode: int = 0x1, fin: bool = True) -> None:
         mask = os.urandom(4)
-        header = bytearray([0x81])
+        first = (0x80 if fin else 0x00) | (opcode & 0x0F)
+        header = bytearray([first])
         length = len(payload)
         if length < 126:
             header.append(0x80 | length)
@@ -138,6 +150,9 @@ class _MiniWsClient:
         header.extend(mask)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         self.sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self.send_frame(text.encode("utf-8"), opcode=0x1, fin=True)
 
     def recv_json(self, timeout: float = 5.0):
         self.sock.settimeout(timeout)
@@ -683,6 +698,367 @@ class TestPhase1Coexistence(unittest.TestCase):
                 self.assertFalse(daemon_status(home)["running"])
             finally:
                 stop_daemon(home)
+
+
+class TestPhase1ReviewRegressions(unittest.TestCase):
+    """Targeted regression tests for all 8 rv-phase1 blocking findings + PoCs."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="claudesec-rv-reg-")
+        self.home = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    # Blocker #1: CSWSH & CSRF Origin validation + POST Bearer-only + Content-Type
+    def test_blocker1_cswsh_and_csrf_guards(self) -> None:
+        daemon = ClaudeSecDaemon(self.home, host="127.0.0.1", port=0)
+        info = daemon.start(background=True)
+        try:
+            base = info["url"]
+            tok = daemon.token
+
+            # WS upgrade with evil Origin -> rejected (403)
+            with self.assertRaises(RuntimeError) as cm:
+                _MiniWsClient("127.0.0.1", daemon.port, f"/ws/events?token={tok}", origin="https://evil.example")
+            self.assertIn("403", str(cm.exception))
+
+            # WS upgrade with valid loopback Origin -> allowed (101)
+            ws = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/events?token={tok}", origin=f"http://127.0.0.1:{daemon.port}")
+            try:
+                self.assertEqual(ws.recv_json(timeout=3.0)["type"], "hello")
+            finally:
+                ws.close()
+
+            # POST with ?token= query param ONLY (no Authorization header) -> 401
+            code, _ = _http_json(f"{base}/api/events?token={tok}", method="POST", body={"text": "csrf"})
+            self.assertEqual(code, 401)
+
+            # POST with Bearer token + evil Origin -> 403
+            code, _ = _http_json(
+                f"{base}/api/events",
+                method="POST",
+                token=tok,
+                body={"text": "csrf"},
+                extra_headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(code, 403)
+
+            # POST with text/plain Content-Type -> 415
+            code, _ = _http_json(
+                f"{base}/api/events",
+                method="POST",
+                token=tok,
+                raw_body=b'{"text":"x"}',
+                extra_headers={"Content-Type": "text/plain"},
+            )
+            self.assertEqual(code, 415)
+        finally:
+            daemon.stop()
+
+    # Blocker #2: Worker name whitelist & path traversal protection
+    def test_blocker2_worker_name_validation_and_traversal(self) -> None:
+        daemon = ClaudeSecDaemon(self.home, host="127.0.0.1", port=0)
+        info = daemon.start(background=True)
+        try:
+            base = info["url"]
+            tok = daemon.token
+            for bad in ("..%2F..%2Fetc", "--flag", "foo..bar", "bad%2Fname"):
+                code, _ = _http_json(f"{base}/api/workers/{bad}/steps", token=tok)
+                self.assertEqual(code, 400, f"expected 400 for steps {bad}")
+                code, _ = _http_json(f"{base}/api/workers/{bad}/wake", method="POST", token=tok, body={})
+                self.assertEqual(code, 400, f"expected 400 for wake {bad}")
+                code, _ = _http_json(f"{base}/api/workers/{bad}/shelve", method="POST", token=tok, body={})
+                self.assertEqual(code, 400, f"expected 400 for shelve {bad}")
+                code, _ = _http_json(f"{base}/api/workers/{bad}/interrupt", method="POST", token=tok, body={})
+                self.assertEqual(code, 400, f"expected 400 for interrupt {bad}")
+
+            code, _ = _http_json(
+                f"{base}/api/workers",
+                method="POST",
+                token=tok,
+                body={"name": "../escape", "cmd": ["/bin/sh"]},
+            )
+            self.assertEqual(code, 400)
+        finally:
+            daemon.stop()
+
+    # Blocker #3 (PoC regression): read_state_file credential deny & write_memory allowlist
+    def test_blocker3_credential_leak_and_control_plane_overwrite_poc(self) -> None:
+        (self.home / "daemon.token").write_text("SECRET_TOKEN_VALUE\n", encoding="utf-8")
+        (self.home / "config.json").write_text('{"api_key":"top-secret"}', encoding="utf-8")
+        (self.home / "daemon.json").write_text('{"pid":1}', encoding="utf-8")
+        (self.home / "umb.db").write_text("sqlite", encoding="utf-8")
+        (self.home / "umb.db-wal").write_text("wal", encoding="utf-8")
+        (self.home / "secrets").mkdir(parents=True, exist_ok=True)
+        (self.home / "secrets" / "cred.txt").write_text("secret", encoding="utf-8")
+        (self.home / "tls.key").write_text("privkey", encoding="utf-8")
+        (self.home / ".env").write_text("GEMINI_API_KEY=abc", encoding="utf-8")
+        (self.home / "queue.md").write_text("## 待决定\n- [ ] #1 ok\n", encoding="utf-8")
+
+        sec = DirectApiSecretaryRuntime(
+            home=self.home,
+            provider=OpenAICompatibleProvider(model="m", api_key="k", http_client=lambda *a: {}),
+        )
+        tc = lambda n, a: type("TC", (), {"name": n, "arguments": a})()
+
+        for forbidden in ("daemon.token", "config.json", "daemon.json", "umb.db", "umb.db-wal", "secrets/cred.txt", "tls.key", ".env"):
+            res = sec._exec_tool(tc("read_state_file", {"path": forbidden}))
+            self.assertFalse(res["ok"], f"read_state_file should block {forbidden}")
+
+        # Allowed state read
+        ok_read = sec._exec_tool(tc("read_state_file", {"path": "queue.md"}))
+        self.assertTrue(ok_read["ok"])
+
+        # Blocked control-plane overwrites
+        for forbidden_w in ("config.json", "daemon.token", "registry.json", "umb.db", "notes/evil.json"):
+            res = sec._exec_tool(tc("write_memory", {"path": forbidden_w, "content": "pwned"}))
+            self.assertFalse(res["ok"], f"write_memory should block {forbidden_w}")
+        self.assertIn("top-secret", (self.home / "config.json").read_text(encoding="utf-8"))
+
+        # Allowed memory/note writes
+        for allowed_w in ("memory/prefs.md", "notes/summary.md", "lessons.md"):
+            res = sec._exec_tool(tc("write_memory", {"path": allowed_w, "content": "ok"}))
+            self.assertTrue(res["ok"], f"write_memory should allow {allowed_w}")
+
+    # Blocker #4 (PoC regression): daemon stop exits gracefully without 5s SIGKILL deadlock & cleans PTY
+    @unittest.skipIf(sys.platform == "win32", "POSIX signal/PTY test")
+    def test_blocker4_daemon_stop_graceful_no_deadlock_and_no_orphan_pty(self) -> None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = os.environ.copy()
+        env["CLAUDESEC_HOME"] = str(self.home)
+        env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        child_pid = None
+        try:
+            p_start = subprocess.run(
+                [sys.executable, str(REPO / "bin" / "claudesec"), "daemon", "start", "--port", str(port)],
+                capture_output=True, text=True, env=env, timeout=15,
+            )
+            self.assertEqual(p_start.returncode, 0, p_start.stderr)
+            tok = (self.home / "daemon.token").read_text(encoding="utf-8").strip()
+            # Check token file mode is strictly 0600
+            self.assertEqual(os.stat(self.home / "daemon.token").st_mode & 0o777, 0o600)
+
+            code, created = _http_json(
+                f"http://127.0.0.1:{port}/api/workers",
+                method="POST",
+                token=tok,
+                body={"name": "orphan-check", "cmd": ["sleep", "60"], "cwd": str(self.home)},
+            )
+            self.assertEqual(code, 201)
+            child_pid = int(created["session"]["pid"])
+
+            t0 = time.monotonic()
+            p_stop = subprocess.run(
+                [sys.executable, str(REPO / "bin" / "claudesec"), "daemon", "stop"],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(p_stop.returncode, 0, p_stop.stderr)
+            # Must exit gracefully well below the 5s SIGKILL fallback
+            self.assertLess(elapsed, 3.0, f"daemon stop took {elapsed:.2f}s (deadlock?)")
+
+            # Spawned PTY child must have been terminated by pty_host.shutdown_all()
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                    time.sleep(0.05)
+                except OSError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"PTY child pid {child_pid} was orphaned after daemon stop")
+        finally:
+            stop_daemon(self.home)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, 9)
+                except OSError:
+                    pass
+
+    # Blocker #5: WS OOM cap, FIN=0 fragmentation reassembly, and /ws/pty socket cleanup on stop()
+    @unittest.skipIf(sys.platform == "win32", "POSIX PTY WS test")
+    def test_blocker5_ws_fragmentation_oom_and_pty_cleanup(self) -> None:
+        daemon = ClaudeSecDaemon(self.home, host="127.0.0.1", port=0)
+        info = daemon.start(background=True)
+        try:
+            base = info["url"]
+            tok = daemon.token
+            code, created = _http_json(
+                f"{base}/api/workers",
+                method="POST",
+                token=tok,
+                body={"name": "frag-shell", "cmd": ["/bin/sh"], "cwd": str(self.home)},
+            )
+            self.assertEqual(code, 201)
+            sid = created["session"]["id"]
+
+            # 1. Fragmented FIN=0 + continuation FIN=1 message works cleanly
+            ws = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/pty/{sid}?token={tok}")
+            try:
+                self.assertEqual(ws.recv_json(timeout=3.0)["type"], "snapshot")
+                full = json.dumps({"type": "input", "data": "echo FRAG_OK\r"}).encode("utf-8")
+                mid = len(full) // 2
+                ws.send_frame(full[:mid], opcode=0x1, fin=False)
+                ws.send_frame(full[mid:], opcode=0x0, fin=True)
+                out = ""
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline and "FRAG_OK" not in out:
+                    pkt = ws.recv_json(timeout=1.0)
+                    if pkt.get("type") == "output":
+                        out += pkt.get("data", "")
+                self.assertIn("FRAG_OK", out)
+            finally:
+                ws.close()
+
+            # 2. Oversized WS frame header (>1 MiB) is rejected without OOM
+            ws_big = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/events?token={tok}")
+            try:
+                self.assertEqual(ws_big.recv_json(timeout=3.0)["type"], "hello")
+                # Claim 2 MiB payload without sending 2 MiB; server must close immediately
+                hdr = bytearray([0x81, 0x80 | 127]) + struct.pack("!Q", 2 * 1024 * 1024) + b"\x00\x00\x00\x00"
+                ws_big.sock.sendall(bytes(hdr))
+                ws_big.sock.settimeout(2.0)
+                data = ws_big.sock.recv(16)
+                # Server sends close frame (0x88) or EOF
+                self.assertTrue(data == b"" or (data[0] & 0x0F) == 0x8)
+            finally:
+                ws_big.close()
+
+            # 3. Tracked /ws/pty client is closed when daemon.stop() runs
+            ws_pty2 = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/pty/{sid}?token={tok}")
+            self.assertEqual(ws_pty2.recv_json(timeout=3.0)["type"], "snapshot")
+            daemon.stop()
+            ws_pty2.sock.settimeout(2.0)
+            try:
+                tail = ws_pty2.sock.recv(16)
+                self.assertTrue(tail == b"" or (tail[0] & 0x0F) == 0x8)
+            except OSError:
+                pass
+            finally:
+                ws_pty2.close()
+        finally:
+            daemon.stop()
+
+    # Blocker #6: PTY single-chunk ring cap, duplicate name guard, zombie reaping, write timeout
+    @unittest.skipIf(sys.platform == "win32", "POSIX PTY test")
+    def test_blocker6_pty_hardening_and_reaping(self) -> None:
+        buf = RingTerminalBuffer(max_bytes=4096)
+        buf.append(b"Z" * 10000)
+        self.assertEqual(len(buf.snapshot_bytes()), 4096)
+
+        host = PtyDaemonHost()
+        try:
+            h1 = host.spawn("dup-test", str(self.home), ["/bin/sh"])
+            with self.assertRaises(ValueError):
+                host.spawn("dup-test", str(self.home), ["/bin/sh"])
+            host.kill(h1)
+
+            # Short-lived child exits and is reaped (no zombie)
+            h_short = host.spawn("short-exit", str(self.home), ["/bin/sh", "-c", "exit 0"])
+            sess = host.get_session(h_short)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and (sess.is_alive() or sess.exit_code is None):
+                time.sleep(0.05)
+            self.assertFalse(sess.is_alive())
+            self.assertEqual(sess.exit_code, 0)
+        finally:
+            host.shutdown_all()
+
+    # Blocker #7: process_turn serialization, error rollback, multi-tool merging, Gemini cache fallback
+    def test_blocker7_concurrency_rollback_multitool_and_cache_fallback(self) -> None:
+        # 1. Consecutive role="tool" merged into single role="user" for Anthropic & Gemini
+        msgs = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "name": "a", "arguments": {}},
+                {"id": "t2", "name": "b", "arguments": {}},
+            ]},
+            {"role": "tool", "tool_call_id": "t1", "name": "a", "content": '{"ok":true}'},
+            {"role": "tool", "tool_call_id": "t2", "name": "b", "content": '{"ok":true}'},
+        ]
+        ant = AnthropicProvider._to_anthropic_messages(msgs)
+        self.assertEqual(len(ant), 3)
+        self.assertEqual(ant[2]["role"], "user")
+        self.assertEqual(len(ant[2]["content"]), 2)
+
+        gem = GeminiProvider._to_gemini_contents(msgs)
+        self.assertEqual(len(gem), 3)
+        self.assertEqual(gem[2]["role"], "user")
+        self.assertEqual(len(gem[2]["parts"]), 2)
+
+        # 2. Gemini cachedContent 404 triggers cache invalidation & inline retry
+        gem_calls: list[dict] = []
+
+        def mock_gem_404(method, url, headers, body, timeout):
+            if "/cachedContents" in url:
+                return {"name": "cachedContents/expired-1"}
+            gem_calls.append(dict(body))
+            if len(gem_calls) == 1:
+                raise RuntimeError("HTTP 404 from generateContent: cachedContent not found")
+            return {"candidates": [{"content": {"parts": [{"text": "recovered inline"}]}}]}
+
+        gp = GeminiProvider(model="gemini-2.5-pro", api_key="k", enable_context_cache=True, min_cache_chars=5, http_client=mock_gem_404)
+        resp = gp.complete([{"role": "user", "content": "hi"}], [], "system prompt long enough")
+        self.assertEqual(resp.text, "recovered inline")
+        self.assertEqual(len(gem_calls), 2)
+        self.assertIn("cachedContent", gem_calls[0])
+        self.assertNotIn("cachedContent", gem_calls[1])
+        self.assertIn("systemInstruction", gem_calls[1])
+
+        # 3. process_turn rollback on provider error + serialization under concurrency
+        in_flight = 0
+        max_concurrent = 0
+        fail_first = True
+
+        def mock_oai(method, url, headers, body, timeout):
+            nonlocal in_flight, max_concurrent, fail_first
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            try:
+                time.sleep(0.05)
+                if fail_first:
+                    fail_first = False
+                    raise RuntimeError("transient 503")
+                return {"choices": [{"message": {"content": "ok"}}]}
+            finally:
+                in_flight -= 1
+
+        sec = DirectApiSecretaryRuntime(
+            home=self.home,
+            provider=OpenAICompatibleProvider(model="m", api_key="k", http_client=mock_oai),
+        )
+        with self.assertRaises(RuntimeError):
+            sec.handle_user_message("will fail")
+        # Dangling user message must be rolled back
+        self.assertEqual(len(sec.status_snapshot()["messages"]), 0)
+
+        t1 = threading.Thread(target=sec.handle_user_message, args=("msg1",))
+        t2 = threading.Thread(target=sec.handle_user_message, args=("msg2",))
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+        self.assertEqual(max_concurrent, 1)
+        roles = [m["role"] for m in sec.status_snapshot()["messages"]]
+        self.assertEqual(roles, ["user", "assistant", "user", "assistant"])
+
+    # Blocker #8 (PoC regression): sync_from_legacy_events with to != target must not crash
+    def test_blocker8_legacy_sync_different_target_idempotent_poc(self) -> None:
+        ev_dir = self.home / "events"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        (ev_dir / "000001.json").write_text(json.dumps({
+            "id": 1, "at": "2026-12-05T10:00:00+08:00", "kind": "send",
+            "status": "new", "fp": "fp-w1", "to": "worker:w1", "text": "hello w1",
+        }), encoding="utf-8")
+        store = UmbSqliteStore(self.home)
+        self.assertEqual(store.sync_from_legacy_events(self.home, target="secretary"), 1)
+        # Second sync with target="secretary" (while rec["to"] == "worker:w1") must NOT raise IntegrityError
+        self.assertEqual(store.sync_from_legacy_events(self.home, target="secretary"), 0)
+        evs = store.list_events(target="worker:w1")
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["text"], "hello w1")
 
 
 if __name__ == "__main__":

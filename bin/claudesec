@@ -732,9 +732,13 @@ def cmd_daemon(args):
             sec = _build_direct_secretary_for_daemon(cfg, umb) if use_direct else None
             d = ClaudeSecDaemon(HOME, host=host, port=int(port), umb_store=umb, secretary=sec, claudesec_bin=SELF)
 
+            stop_once = threading.Event()
+
             def _handle_sig(_signum, _frame):
-                d.stop()
-                sys.exit(0)
+                # Never call httpd.shutdown() on the serve_forever() thread (deadlocks).
+                if not stop_once.is_set():
+                    stop_once.set()
+                    threading.Thread(target=d.stop, name="daemon-sig-stop", daemon=True).start()
 
             with contextlib.suppress(ValueError):
                 signal.signal(signal.SIGTERM, _handle_sig)

@@ -264,6 +264,7 @@
   let activeTab = "decisions";
   let selectedSteps = null;
   let eventsWs = null;
+  let eventsReconnectTimer = null;
   let ptyWs = null;
   let termBuffer = "";
 
@@ -295,13 +296,18 @@
 
   function connectEventsWs() {
     if (!token) return;
-    if (eventsWs) { try { eventsWs.close(); } catch (_) {} }
+    if (eventsReconnectTimer) { clearTimeout(eventsReconnectTimer); eventsReconnectTimer = null; }
+    if (eventsWs) {
+      eventsWs.onclose = null;
+      try { eventsWs.close(); } catch (_) {}
+    }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     eventsWs = new WebSocket(`${proto}//${location.host}/ws/events?token=${encodeURIComponent(token)}`);
     eventsWs.onopen = () => { $("connDot").className = "dot ok"; };
     eventsWs.onclose = () => {
       $("connDot").className = "dot warn";
-      setTimeout(connectEventsWs, 2500);
+      if (eventsReconnectTimer) clearTimeout(eventsReconnectTimer);
+      eventsReconnectTimer = setTimeout(connectEventsWs, 2500);
     };
     eventsWs.onmessage = () => { refreshState(); };
   }
@@ -442,6 +448,8 @@
       const sec = state.secretary || {};
       $("centerTitle").textContent = "Secretary";
       $("centerSub").textContent = sec.provider ? `${sec.provider} / ${sec.model}` : (sec.runtime || "external");
+      const activeId = document.activeElement && document.activeElement.id;
+      if (activeId === "swModel" || activeId === "swProvider") return;
       $("centerActions").innerHTML = sec.runtime === "direct" ? `
         <select id="swProvider">
           <option value="gemini" ${sec.provider === "gemini" ? "selected" : ""}>gemini</option>

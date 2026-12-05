@@ -611,7 +611,7 @@ class Agy(Agent):
             note += tr(f" · 额度 {q}", f" · quota {q}")
         return note
 
-    def command(self, name, model, d, cfg, resume=None, prompt=True):
+    def command(self, name, model, d, cfg, resume=None, prompt=True, remote=None):
         args = ["agy"]
         if model not in (None, "default"):
             args += ["--model", model]
@@ -619,19 +619,47 @@ class Agy(Agent):
         agy_args = (["--mode", "auto"] if raw_args is None
                     else (shlex.split(raw_args) if isinstance(raw_args, str) else [str(a) for a in raw_args]))
         args += agy_args
-        if not _has_cli_flag(agy_args, "--settings"):
+        if not remote and not _has_cli_flag(agy_args, "--settings"):
             settings_path = agy_secretary_settings_file(cfg)
             if settings_path:
                 args += ["--settings", str(settings_path)]
         if resume:
             args += ["--resume", resume]
         if prompt:
-            args += ["-i", pointer_message(d / "initial.md")]
-        return self.env(name) + " ".join(shlex.quote(a) for a in args)
+            initial_path = remote["initial_md"] if (remote and remote.get("initial_md")) else (d / "initial.md")
+            args += ["-i", pointer_message(initial_path)]
+        if remote:
+            env_parts = [f"CLAUDESEC_WORKER={shlex.quote(name)}"]
+            if remote.get("bridge_sock"):
+                env_parts.append(f"CLAUDESEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
+            if remote.get("bridge_token"):
+                env_parts.append(f"CLAUDESEC_BRIDGE_TOKEN={shlex.quote(str(remote['bridge_token']))}")
+            env_prefix = " ".join(env_parts) + " "
+        else:
+            env_prefix = self.env(name)
+        return env_prefix + " ".join(shlex.quote(a) for a in args)
 
-    def answer_dialog(self, name, target, screen):
+    def spawn_command(self, name, model, d, cfg, remote=None):
+        if remote:
+            shim = shlex.quote(str(remote["claudesec_bin"]))
+            env_parts = [
+                f"CLAUDESEC_WORKER={shlex.quote(name)}",
+                "CLAUDESEC_RC=$?",
+            ]
+            if remote.get("bridge_sock"):
+                env_parts.append(f"CLAUDESEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
+            if remote.get("bridge_token"):
+                env_parts.append(f"CLAUDESEC_BRIDGE_TOKEN={shlex.quote(str(remote['bridge_token']))}")
+            return (
+                self.command(name, model, d, cfg, remote=remote)
+                + f"; {' '.join(env_parts)} {shim} hook agent-exit {shlex.quote(name)}"
+            )
+        return super().spawn_command(name, model, d, cfg)
+
+    def answer_dialog(self, name, target, screen, host=None):
         if AGY_TRUST.search(screen):
-            tmux("send-keys", "-t", target, "Enter", check=False)
+            with contextlib.suppress(subprocess.CalledProcessError):
+                (host or session_host()).send_key(target, "Enter")
             time.sleep(1)
             return True
         return False

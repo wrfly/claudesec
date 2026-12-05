@@ -112,9 +112,22 @@ if str(REPO) not in sys.path:
 from core.host import (  # noqa: E402
     SessionHandle,
     SessionHost,
+    DEFAULT_REMOTE_TMUX_SESSION,
+    RemoteSessionHost,
     TmuxSessionHost,
     get_session_host,
     register_session_host,
+)
+from core.remote_bridge import (  # noqa: E402
+    RemoteBridgeServer,
+    bridge_socket_path,
+    bridge_token_path,
+    deploy_remote_worker_files,
+    ensure_bridge_token,
+    remote_host_check,
+    remote_worker_paths,
+    start_remote_bridge,
+    stop_remote_bridge,
 )
 from core.secretary_runtime import (  # noqa: E402
     AgySecretaryRuntime,
@@ -175,6 +188,65 @@ _SELF_VIEW = _SelfView()
 def session_host(cfg=None):
     """Active SessionHost implementation (defaults to TmuxSessionHost; Phase 1 adds PtyDaemonHost)."""
     return get_session_host(cfg if cfg is not None else config(), cs=_SELF_VIEW)
+
+
+def resolve_host_target(host_spec, cfg=None):
+    """Resolve a `--host` argument or registry host entry against config.json `hosts` aliases.
+    Returns `(ssh_target, remote_tmux_session)`.
+    Supports `{"hosts": {"syd": "ubuntu@51.161.160.169"}}` or
+    `{"hosts": {"syd": {"target": "ubuntu@51.161.160.169", "tmux_session": "claudesec-remote"}}}`."""
+    raw = str(host_spec or "").strip()
+    if not raw:
+        return "", DEFAULT_REMOTE_TMUX_SESSION
+    c = cfg if cfg is not None else config()
+    hosts_map = c.get("hosts") if isinstance(c, dict) else None
+    if isinstance(hosts_map, dict) and raw in hosts_map:
+        entry = hosts_map[raw]
+        if isinstance(entry, dict):
+            target = str(entry.get("target") or entry.get("host") or raw).strip()
+            sess = str(entry.get("tmux_session") or DEFAULT_REMOTE_TMUX_SESSION).strip()
+            return target, sess
+        if isinstance(entry, str) and entry.strip():
+            return entry.strip(), DEFAULT_REMOTE_TMUX_SESSION
+    return raw, DEFAULT_REMOTE_TMUX_SESSION
+
+
+def host_for(w, cfg=None):
+    """Return the SessionHost managing worker `w`: RemoteSessionHost when `w['host']` is set,
+    otherwise the local `session_host(cfg)` (TmuxSessionHost by default)."""
+    if isinstance(w, dict) and w.get("host"):
+        target, default_sess = resolve_host_target(w["host"], cfg=cfg)
+        remote_sess = str(w.get("remote_session") or default_sess or DEFAULT_REMOTE_TMUX_SESSION)
+        return RemoteSessionHost(
+            ssh_target=target,
+            remote_session=remote_sess,
+            control_dir=HOME / "ssh",
+            cs=_SELF_VIEW,
+        )
+    return session_host(cfg)
+
+
+def _worker_alive(w, local_alive=None, remote_cache=None):
+    """Return True if worker `w`'s window is alive on its host (local or remote)."""
+    if not isinstance(w, dict) or not w.get("window"):
+        return False
+    win = w["window"]
+    if w.get("host"):
+        h = host_for(w)
+        key = (h.ssh_target, h.remote_session)
+        if remote_cache is not None:
+            if key not in remote_cache:
+                try:
+                    remote_cache[key] = h.alive_windows()
+                except Exception:
+                    remote_cache[key] = set()
+            return win in remote_cache[key]
+        try:
+            return h.is_alive(win)
+        except Exception:
+            return False
+    alive = local_alive if local_alive is not None else alive_windows()
+    return win in alive
 
 
 def secretary_runtime(agent_name=None, cfg=None):
@@ -5120,14 +5192,22 @@ def stdin_text(wait=1.0):
 def spawn_default_agent(cfg, model=None):
     """The agent `spawn` starts when not told --agent: a Ferry model only Ferry serves; otherwise
     config spawn_agent, unless the model asked for is Claude's (the user, 2026-11-11: dispatch only
-    on ttadk claude + deepseek-v4.1-flash; a `--model claude-opus-5-5` is still Claude Code). An
-    agent that isn't usable here falls back to Claude Code on worker_model (the user, 2026-12-01:
-    with ttadk out, plain Claude Code on sonnet-5-5). None: Claude Code."""
+    on ttadk claude + deepseek-v4.1-flash; a `--model claude-opus-5-5` is still Claude Code). When
+    `spawn_agent` is a non-ttadk agent (e.g. `agy`), a non-Claude model such as `gemini-...` stays
+    on `spawn_agent` instead of falling back to Claude Code. An agent that isn't usable here falls
+    back to Claude Code on worker_model (the user, 2026-12-01: with ttadk out, plain Claude Code
+    on sonnet-5-5). None: Claude Code."""
     if model and ferry_model(model) and "ferry" in AGENTS:
         return "ferry"
     agent = cfg.get("spawn_agent")
-    if not agent or agent == "claude" or (model and not ttadk_model(model)):
+    if not agent or agent == "claude":
         return None
+    if model:
+        if agent == "ttadk":
+            if not ttadk_model(model):
+                return None
+        elif claude_model(model) or model.endswith("[1m]"):
+            return None
     if agent in AGENTS and not AGENTS[agent].available()[0]:
         return None
     return agent
@@ -5160,12 +5240,27 @@ def cmd_spawn(args):
     old = workers.get(name)
     if old and old["status"] == "SHELVED":
         sys.exit(f"{name} is a shelved worker: `claudesec wake {name}` it, or `claudesec close {name}` to forget it")
-    if old and old.get("window") in alive_windows():
+    if old and _worker_alive(old):
         sys.exit(f"worker {name} is already running in window {old['window']}")
     task = getattr(args, "task", None) or stdin_text()
     if not task:
         sys.exit("empty task: pass the user's words on stdin")
-    if args.dir:
+    raw_host = getattr(args, "host", None)
+    remote_target, remote_sess = resolve_host_target(raw_host, cfg) if raw_host else ("", DEFAULT_REMOTE_TMUX_SESSION)
+    remote_host = (
+        host_for({"host": remote_target, "remote_session": remote_sess}, cfg)
+        if remote_target else None
+    )
+    if remote_host is not None:
+        if args.dir:
+            project = str(args.dir)
+            if not remote_host.remote_dir_exists(project):
+                sys.exit(f"--dir {project}: no such directory on {remote_target}. Create it first, or leave --dir out.")
+        else:
+            rpaths_tmp = remote_worker_paths(remote_host.remote_home(), name)
+            remote_host.ensure_remote_dir(rpaths_tmp["work_dir"], mode="0700")
+            project = rpaths_tmp["work_dir"]
+    elif args.dir:
         project = str(Path(args.dir).expanduser().resolve())
         if not Path(project).is_dir():  # tmux opens the window in home instead (11-30 useregress)
             sys.exit(f"--dir {project}: no such directory. Create it first, or leave --dir out for a "
@@ -5216,10 +5311,11 @@ def cmd_spawn(args):
         sys.exit(f"--budget: only for Claude Code workers (claudesec can't see what a {agent.label} "
                  "agent spends), and above 0" if agent.external else "--budget must be above 0")
     model = model if agent.external or args.model else unpaid(model)  # a model asked for by name is kept
-    agent.require(f"spawn --agent {chosen or 'claude'}" + ("" if args.agent or not chosen else " (config spawn_agent)"))
-    if not args.for_worker:  # a delegation was checked by delegate, which says it its own way
-        agent.room(f"spawn {name}")
-    agent.preflight(model)  # a Cursor model it doesn't take is refused here, not run as another
+    if remote_host is None:
+        agent.require(f"spawn --agent {chosen or 'claude'}" + ("" if args.agent or not chosen else " (config spawn_agent)"))
+        if not args.for_worker:  # a delegation was checked by delegate, which says it its own way
+            agent.room(f"spawn {name}")
+        agent.preflight(model)  # a Cursor model it doesn't take is refused here, not run as another
 
     if args.discuss:
         initial = tr(f"用户想跟你讨论，秘书转来的原话：\n\n{task}\n\n"
@@ -5235,28 +5331,56 @@ def cmd_spawn(args):
                                                      "A task from the secretary (the user's own words):\n\n")
         initial += f"{task}\n"
     memory = getattr(args, "memory", None)
-    d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
-                       mode="discuss" if args.discuss else "task",
-                       delegated=bool(args.for_worker) or not claude_model(model))
-    (d / "task.md").write_text(task + "\n")
     effort = getattr(args, "effort", None)
     if effort and agent.external:
         sys.exit(f"--effort: only for Claude Code workers, not {agent.label}")
-    set_effort(d, effort)
-    host = session_host(cfg)
-    wt_fn = getattr(host, "window_target", None)
-    target = wt_fn(cfg["tmux_session"]) if callable(wt_fn) else None
-    cmd = agent.spawn_command(name, model, d, cfg)
-    window = host.spawn(name, project, cmd, target=target).id
-    if target:
-        keep_fn = getattr(host, "keep_secretary_first", None)
-        if callable(keep_fn):
-            keep_fn(cfg["tmux_session"])
+
+    remote_ctx = None
+    if remote_host is not None:
+        bridge_token = ensure_bridge_token(HOME, name, rotate=True)
+        rpaths = deploy_remote_worker_files(
+            remote_host, name, initial, bridge_token,
+            install_agy_hooks=(agent.protocol == "agy"),
+        )
+        start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
+        remote_ctx = {
+            "initial_md": rpaths["initial_md"],
+            "claudesec_bin": rpaths["claudesec_bin"],
+            "bridge_sock": rpaths["bridge_sock"],
+            "bridge_token": bridge_token,
+        }
+        d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
+                           mode="discuss" if args.discuss else "task",
+                           delegated=bool(args.for_worker) or not claude_model(model),
+                           claudesec_cmd=shlex.quote(rpaths["claudesec_bin"]), remote=True)
+        (d / "task.md").write_text(task + "\n")
+        set_effort(d, effort)
+        host = remote_host
+        target = None
+        cmd = agent.spawn_command(name, model, d, cfg, remote=remote_ctx)
+        window = host.spawn(name, project, cmd).id
+    else:
+        d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
+                           mode="discuss" if args.discuss else "task",
+                           delegated=bool(args.for_worker) or not claude_model(model))
+        (d / "task.md").write_text(task + "\n")
+        set_effort(d, effort)
+        host = session_host(cfg)
+        wt_fn = getattr(host, "window_target", None)
+        target = wt_fn(cfg["tmux_session"]) if callable(wt_fn) else None
+        cmd = agent.spawn_command(name, model, d, cfg)
+        window = host.spawn(name, project, cmd, target=target).id
+        if target:
+            keep_fn = getattr(host, "keep_secretary_first", None)
+            if callable(keep_fn):
+                keep_fn(cfg["tmux_session"])
 
     with registry() as reg:
         reg["workers"][name] = {
             "window": window, "dir": project, "model": model, "task": task, "agent": agent.name,
             **({"runtime": agent.runtime_name} if agent.runtime_name else {}),
+            **({"host": remote_target, "remote_session": remote_sess} if remote_target else {}),
+            **({"host_alias": raw_host} if raw_host and raw_host != remote_target else {}),
             "delegated_by": args.for_worker, "memory": memory,
             "mode": "discuss" if args.discuss else "task",
             "status": "STARTING", "started_at": now(), "last_report_at": None,
@@ -5271,17 +5395,19 @@ def cmd_spawn(args):
             reg["focus"] = name
     append_log(name, "task", task)
     set_worker_budget_marker(name, budget_usd)
-    arrange_worker_sidebar(window, name)
-    if args.discuss:
-        # The user talks to a discussion worker directly, so take them there now.
-        tmux("select-window", "-t", window, check=False)
-        tmux("select-pane", "-t", resolve_worker_pane(window), check=False)
-    if not stuck_on_dialog(name, window, agent, wait=agent.start_wait):
+    if remote_host is None:
+        arrange_worker_sidebar(window, name)
+        if args.discuss:
+            # The user talks to a discussion worker directly, so take them there now.
+            tmux("select-window", "-t", window, check=False)
+            tmux("select-pane", "-t", resolve_worker_pane(window), check=False)
+    if not stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host):
         verb = "discussion window opened and switched to" if args.discuss else "spawned"
-        print(f"{verb} {name} ({model}) in window {window}, dir {project}")
+        host_tag = f" on [{remote_target}]" if remote_target else ""
+        print(f"{verb} {name} ({model}){host_tag} in window {window}, dir {project}")
 
 
-def agy_worker_addendum(name):
+def agy_worker_addendum(name, claudesec_cmd=None):
     """The rules an agy worker needs and the other agents don't: its messages arrive as events its
     own background `claudesec watch` prints, not pasted into its window."""
     return (
@@ -5293,10 +5419,11 @@ def agy_worker_addendum(name):
         "处理完这一轮该做的之后**再挂一次**，否则下一条消息没人送。已读的不会重复给你：一轮正常结束后自动记成已读；"
         "那一轮因 API 错误中断的，会重新算未读、稍后再给一次。\n"
         "消息开头写着来源（秘书转来的 / claudesec 系统消息 / 委托你的 worker），都**不是用户在你窗口里打的字**。\n"
-    ).replace("{{CLAUDESEC}}", hook_cmd())
+    ).replace("{{CLAUDESEC}}", claudesec_cmd or hook_cmd())
 
 
-def prepare_worker(name, cfg, initial, cwd, fresh_log=True, agent=None, memory=None, mode="task", delegated=False):
+def prepare_worker(name, cfg, initial, cwd, fresh_log=True, agent=None, memory=None, mode="task", delegated=False,
+                   claudesec_cmd=None, remote=False):
     """Fresh log, rules prompt, first message and hook settings for a worker; returns its dir.
     agent: the adapter it runs on, Claude Code if None; an external one's hooks are global (Agent.install).
     memory: another auto memory dir than cwd's (the review worker tidies the secretary's).
@@ -5320,11 +5447,12 @@ def prepare_worker(name, cfg, initial, cwd, fresh_log=True, agent=None, memory=N
         # What the previous process of this worker was handed but never got to read (it died
         # mid-turn or was killed) goes back unread, at once: nothing is lost across a restart.
         requeue_delivered_events(hold=0, who=name, all_convs=True)
+    cs_cmd = claudesec_cmd or hook_cmd()
     prompt = render_prompt((PROMPTS / ("worker-external.md" if agent.external or delegated or not secretary_is_claude_code(cfg) else "worker.md")).read_text())
     prompt = (prompt.replace("{{NAME}}", name).replace("{{SECRETARY}}", cfg["secretary_name"])
-              .replace("{{CLAUDESEC}}", hook_cmd()).replace("{{AGENT}}", agent.describe))
+              .replace("{{CLAUDESEC}}", cs_cmd).replace("{{AGENT}}", agent.describe))
     if agent.protocol == "agy":
-        prompt += agy_worker_addendum(name)
+        prompt += agy_worker_addendum(name, claudesec_cmd=cs_cmd)
     (d / "mode").write_text(mode)
     if not agent.external:
         prompt += plugin_prompt(cfg, worker_who(name, agent.name, d))
@@ -5333,7 +5461,8 @@ def prepare_worker(name, cfg, initial, cwd, fresh_log=True, agent=None, memory=N
     (d / "waiting-permission").unlink(missing_ok=True)
     (d / "busy").unlink(missing_ok=True)
     if agent.external:
-        agent.install()
+        if not remote:
+            agent.install()
         return d
     cmd = hook_cmd()
     q = shlex.quote(name)
@@ -5564,7 +5693,8 @@ class Agent:
 
     def interrupt(self, name, w):
         """Stop its turn; returns the key sent."""
-        tmux("send-keys", "-t", worker_pane(w), self.interrupt_key)
+        h = host_for(w)
+        h.send_key(h.worker_pane(w), self.interrupt_key)
         return self.interrupt_key
 
     # --- its conversations
@@ -5699,7 +5829,8 @@ class ClaudeCode(Agent):
         return confirm_resume(name, pane, d, sid)
 
     def interrupt(self, name, w):
-        tmux("send-keys", "-t", worker_pane(w), "Escape")
+        h = host_for(w)
+        h.send_key(h.worker_pane(w), "Escape")
         return "Escape"
 
     def conversation_exists(self, sid):
@@ -5825,6 +5956,17 @@ def conversation_exists(w):
 
 def agent_running(w):
     """An external worker's agent is up in its window."""
+    if isinstance(w, dict) and w.get("host"):
+        win = w.get("window")
+        if not win:
+            return False
+        h = host_for(w)
+        if not h.is_alive(win):
+            return False
+        pane = h.worker_pane(w)
+        if pane and pane.startswith("%"):
+            return h.is_alive(pane)
+        return True
     if w.get("window") not in alive_windows():
         return False  # no -t "" below: that would ask about the caller's own pane
     return tmux("display", "-p", "-t", worker_pane(w), "#{pane_dead}", check=False).strip() == "0"
@@ -6051,18 +6193,31 @@ def worker_busy(name, w):
     return bool(holder) and session_status(holder)[0] in WORKING
 
 
-def stuck_on_dialog(name, target, agent, wait=8):
+def stuck_on_dialog(name, target, agent, wait=8, host=None):
     """Catch dialogs that would stall a window nobody is looking at."""
     for _ in range(wait):
         time.sleep(1)
-        pane_target = resolve_worker_pane(target)
-        pane = pane_text(pane_target, suggestion="drop")
-        if not pane and target not in alive_windows():
+        if host is not None:
+            pane_target = host.resolve_worker_pane(target)
+            pane = host.capture_screen(pane_target, lines=0, suggestion="drop")
+            alive = bool(pane) or host.is_alive(target)
+        else:
+            pane_target = resolve_worker_pane(target)
+            pane = pane_text(pane_target, suggestion="drop")
+            alive = bool(pane) or (target in alive_windows())
+        if not alive:
             w = read_registry()[1].get(name)
             if w is None or w["status"] in TERMINAL:  # a quick job: done already, archived and closed
                 return False
             sys.exit(f"worker {name}: {target} exited right away")
-        if agent.answer_dialog(name, pane_target, pane):
+        if host is not None:
+            try:
+                answered = agent.answer_dialog(name, pane_target, pane, host=host)
+            except TypeError:
+                answered = agent.answer_dialog(name, pane_target, pane)
+        else:
+            answered = agent.answer_dialog(name, pane_target, pane)
+        if answered:
             continue
         hint = agent.dialog_hint(pane)
         if hint or re.search(r"trust this folder|Do you trust|Enter to confirm|Do you want to", pane):
@@ -7431,7 +7586,8 @@ def cmd_shelve(args):
         if w["status"] == "SHELVED":
             sys.exit(f"{name} is already shelved")
         sid, cwd, label = w.get("session"), w["dir"], name
-        if not conversation_exists(w):
+        is_remote = bool(w.get("host"))
+        if not (sid if is_remote else conversation_exists(w)):
             sys.exit(f"{name}: no conversation recorded for it, so it could not be woken later. Not shelved.")
         # Put away mid-task, the work it said it was doing is left hanging (tier-switch, 10-28). Not
         # for the secretary's exit (wake-all brings it back) or a model switch (woken at once).
@@ -7443,19 +7599,24 @@ def cmd_shelve(args):
                      f"should stop anyway. Not shelved.")
         if is_external(w) and worker_busy(name, w) and not args.force:
             sys.exit(f"{name} is busy; shelving would cut it off mid-task. Wait for it, or pass --force")
-        holder = None if is_external(w) else live_holder(sid)
+        holder = None if (is_external(w) or is_remote) else live_holder(sid)
         if holder and not args.force:
             refuse_if_working(name, holder)
-        if not args.force and getattr(args, "by", "user") not in ("exit", "model"):
+        if not is_remote and not args.force and getattr(args, "by", "user") not in ("exit", "model"):
             refuse_if_leftovers(name, w)
         # Where its window sits, for wake to put the next one there; before stop_foreground, which
         # can close the window. A window already gone keeps the place recorded last time.
-        place = getattr(args, "place", None) or (
-            w.get("window") and window_place(config()["tmux_session"], w["window"]))
+        place = None if is_remote else (getattr(args, "place", None) or (
+            w.get("window") and window_place(config()["tmux_session"], w["window"])))
         if holder:
             stop_foreground(holder)
         if w.get("window"):
-            tmux("kill-window", "-t", w["window"], check=False)
+            if is_remote:
+                host_for(w).kill(w["window"])
+            else:
+                tmux("kill-window", "-t", w["window"], check=False)
+        if is_remote:
+            stop_remote_bridge(HOME, name)
         entry = dict(w)
         if place:
             entry["window_place"] = place
@@ -7506,6 +7667,8 @@ def cmd_wake(args):
     if w["status"] != "SHELVED":
         sys.exit(f"{name} is not shelved (status {w['status']})")
     sid, cwd = w["session"], w["dir"]
+    is_remote = bool(w.get("host"))
+    remote_host = host_for(w, cfg) if is_remote else None
     agent, selected_model = model_destination(w, args.model)
     brief = getattr(args, "brief", None)
     fresh_text, sid_before = None, sid
@@ -7519,11 +7682,17 @@ def cmd_wake(args):
             sys.exit(f"--brief: only for Claude Code workers; {name} runs {agent.label}, whose continuation "
                      "claudesec can't reseed from a file. `claudesec wake {name}` resumes it instead.")
         fresh_text = path.read_text().strip() or sys.exit(f"--brief: {path} is empty")
-    if fresh_text is None and not conversation_exists(w):
+    if fresh_text is None and not (sid if is_remote else conversation_exists(w)):
         sys.exit(f"{name}: conversation {sid} is gone; it can't be resumed (`claudesec wake {name} --brief` "
                  "starts fresh from a brief instead)")
     left = w.get("moved_from")  # set by redir: the directory it was in before the move
-    if getattr(args, "dir", None):
+    if is_remote:
+        new = str(args.dir) if getattr(args, "dir", None) else cwd
+        if not remote_host.remote_dir_exists(new):
+            sys.exit(f"{name}: its directory {new} does not exist on {w['host']}")
+        moved = f"{cwd} → {new} (--dir)" if new != cwd else None
+        left, cwd = (cwd if moved else left), new
+    elif getattr(args, "dir", None):
         new = str(Path(args.dir).expanduser().resolve())
         if not Path(new).is_dir():
             sys.exit(f"--dir {new}: no such directory")
@@ -7536,12 +7705,13 @@ def cmd_wake(args):
                      f"(a renamed repo): `claudesec redir {shlex.quote(cwd)} NEW_DIR` points every worker "
                      f"recorded there at the new place; `claudesec wake {name} --dir NEW_DIR` moves just this one.")
         left, cwd = (cwd if new != cwd else left), new
-    holder = None if (agent.external or fresh_text is not None) else live_holder(sid)
-    agent.require(f"wake {name}")
-    if not getattr(args, "quiet", False):  # a quiet wake only reopens the conversation; no turn runs
-        agent.room(f"wake {name}", but=name, prefix="NOT DELEGATED: " if getattr(args, "intro", None) and
-                   w.get("delegated_by") else "")
-    agent.preflight(selected_model or w.get("model") or agent.default_model(cfg))
+    holder = None if (agent.external or is_remote or fresh_text is not None) else live_holder(sid)
+    if not is_remote:
+        agent.require(f"wake {name}")
+        if not getattr(args, "quiet", False):  # a quiet wake only reopens the conversation; no turn runs
+            agent.room(f"wake {name}", but=name, prefix="NOT DELEGATED: " if getattr(args, "intro", None) and
+                       w.get("delegated_by") else "")
+        agent.preflight(selected_model or w.get("model") or agent.default_model(cfg))
     if holder:
         sys.exit(f"{name}: session {sid} is already running as pid {holder['pid']} ({holder.get('name')}); "
                  f"someone resumed it outside claudesec")
@@ -7581,12 +7751,55 @@ def cmd_wake(args):
                       "[claudesec] A notice from claudesec itself (not the user typing in your window):\n")
                    + initial.replace("用 SendMessage ", "用规则里的 report 命令")
                    .replace("with SendMessage", "with the report command in your rules"))
-    followed = None if fresh_text is not None else follow_conversation(w, cwd, old=left)
+    followed = None if (is_remote or fresh_text is not None) else follow_conversation(w, cwd, old=left)
     if moved or followed or left:
         with registry() as reg:
             reg["workers"][name]["dir"] = cwd
             reg["workers"][name].pop("moved_from", None)
         append_log(name, "task", "; ".join(filter(None, [moved, followed])) or f"now in {cwd}")
+    if is_remote:
+        bridge_token = ensure_bridge_token(HOME, name, rotate=True)
+        rpaths = deploy_remote_worker_files(
+            remote_host, name, initial, bridge_token,
+            install_agy_hooks=(agent.protocol == "agy"),
+        )
+        start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
+        remote_ctx = {
+            "initial_md": rpaths["initial_md"],
+            "claudesec_bin": rpaths["claudesec_bin"],
+            "bridge_sock": rpaths["bridge_sock"],
+            "bridge_token": bridge_token,
+        }
+        d = prepare_worker(name, cfg, initial, cwd, fresh_log=False, agent=agent, memory=w.get("memory"),
+                           mode=w.get("mode") or "task", delegated=by_cmd,
+                           claudesec_cmd=shlex.quote(rpaths["claudesec_bin"]), remote=True)
+        (d / "exit").unlink(missing_ok=True)
+        set_effort(d, effort or w.get("effort"))
+        cmd = agent.command(name, model, d, cfg, resume=None if fresh_text is not None else sid,
+                            prompt=not quiet, remote=remote_ctx)
+        window = remote_host.spawn(name, cwd, cmd).id
+        with registry() as reg:
+            reg["workers"][name].update(window=window, model=model, status="STARTING",
+                                        session=sid if agent.external else None)
+            if args.model:
+                reg["workers"][name]["agent"] = agent.name
+                reg["workers"][name].pop("runtime", None)
+                if agent.runtime_name:
+                    reg["workers"][name]["runtime"] = agent.runtime_name
+            reg["workers"][name].pop("shelved_by", None)
+            if quiet:
+                reg["workers"][name]["status"] = settled(reg["workers"][name].get("status_before"))
+            elif not reg["workers"][name].get("delegated_by"):
+                reg["focus"] = name
+        if instruction:
+            append_log(name, f"{w.get('delegated_by') or 'secretary'}→worker", instruction)
+        append_log(name, "task", f"woken{' quietly' if quiet else ''} on [{w['host']}] (session {sid}, {cwd})")
+        if not stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host):
+            print(f"woke {name} ({model}) on [{w['host']}] in window {window}; "
+                  + ("idle, history loaded" if quiet else
+                     "it will report on the new instruction" if instruction else "it will report what it was doing")
+                  + (f". Directory: {moved}" if moved else ""))
+        return
     d = prepare_worker(name, cfg, initial, cwd, fresh_log=False, agent=agent, memory=w.get("memory"),
                        mode=w.get("mode") or "task", delegated=by_cmd)
     (d / "exit").unlink(missing_ok=True)
@@ -8056,6 +8269,7 @@ def cmd_status(args, *, shelved_limit=None, include_notices=True):
 
 def print_workers(focus, workers):
     alive = alive_windows()
+    remote_alive_cache = {}
     rows = [("", "worker", *tr(("模型", "状态", "距今", "token", "$今天", "最近", "等你？"),
                                ("model", "status", "ago", "tokens", "$ today", "latest", "you?")))]
     usage = worker_usage(workers)
@@ -8068,7 +8282,8 @@ def print_workers(focus, workers):
             status = tr(LABELS[status], tr(*STATUS_LOOK[status][2]))
         elif w.get("mode") == "discuss" and status not in ("DONE", "FAILED"):
             status = tr("讨论中", "discussing")
-        if w.get("window") not in alive and status not in ("DONE", "FAILED"):
+        is_alive = _worker_alive(w, local_alive=alive, remote_cache=remote_alive_cache)
+        if not is_alive and status not in ("DONE", "FAILED"):
             status += tr("(窗口已关)", " (window closed)")
         if name in wrapping:
             status += tr(" [收尾]", " [wrap up]")
@@ -8082,7 +8297,7 @@ def print_workers(focus, workers):
             summary = tr(f"[为 {w['delegated_by']}] ", f"[for {w['delegated_by']}] ") + summary
         model = w["model"].replace("claude-", "")
         agent = agent_of(w)
-        shown = agent.running_model(w) if w.get("window") in alive else None
+        shown = agent.running_model(w) if (is_alive and not w.get("host")) else None
         if shown and agent.model_matches(w["model"], shown):
             model = shown  # what it really runs, as its window says (Cursor: the context size too)
         elif shown:
@@ -8091,7 +8306,8 @@ def print_workers(focus, workers):
                             f"`claudesec model {name} <模型>` 换过去。",
                             f"⚠ {name} was asked to run {w['model']}; its window shows {shown}. "
                             f"`claudesec model {name} <model>` switches it."))
-        rows.append(("*" if name == focus else "", name, model,
+        host_tag = f" [{w.get('host_alias') or w['host']}]" if w.get("host") else ""
+        rows.append(("*" if name == focus else "", f"{name}{host_tag}", model,
                      status, age, usage_word(usage[name]), moneys[name],
                      summary[:48], tr("← 是", "← yes") if w["status"] in WAITING else ""))
     print_rows(rows)
@@ -8116,15 +8332,17 @@ def cmd_interrupt(args):
 def cmd_peek(args):
     """The last lines of a worker's window, and whether its Claude is busy: look before you close."""
     w = read_registry()[1].get(args.name) or sys.exit(f"no worker {args.name}")
-    if w.get("window") not in alive_windows():
+    h = host_for(w)
+    if not _worker_alive(w):
         sys.exit(f"{args.name} has no window (status {w['status']})")
     if is_external(w):
         state = ("busy" if worker_busy(args.name, w) else "idle") if agent_running(w) else "no live agent"
     else:
         holder = live_holder(w.get("session"))
         state = status_label(holder) if holder else "no live claude"
-    print(f"{args.name}: {state}")
-    lines = [l for l in session_host().capture_screen(w["window"], lines=0).splitlines() if l.strip()]
+    host_tag = f" [{w['host']}]" if w.get("host") else ""
+    print(f"{args.name}{host_tag}: {state}")
+    lines = [l for l in h.capture_screen(w["window"], lines=0).splitlines() if l.strip()]
     print("\n".join(lines[-args.n:]))
 
 
@@ -8134,7 +8352,8 @@ def cmd_close(args):
     when the user or the secretary asked for that), --force closes and leaves them."""
     kill, force = getattr(args, "kill_leftovers", False), getattr(args, "force", False)
     w = read_registry()[1].get(args.name) or sys.exit(f"no worker {args.name}")
-    before = worker_leftovers(args.name, w)
+    is_remote = bool(w.get("host"))
+    before = [] if is_remote else worker_leftovers(args.name, w)
     if any(f["sure"] for f in before) and not (kill or force):
         sys.exit(tr(f"{args.name} 留下的进程 / 容器还在跑：\n{show_leftovers(before)}\n没有关。叫 {args.name} 自己清掉、"
                     f"汇报里写清了什么（搁置了就先 wake），再 close；用户或你明确要杀，用 --kill-leftovers；要留着它们只关窗口，用 --force。",
@@ -8145,9 +8364,11 @@ def cmd_close(args):
         w = reg["workers"].pop(args.name, None) or sys.exit(f"no worker {args.name}")
         if reg["focus"] == args.name:
             reg["focus"] = None
-    holder = None if is_external(w) else live_holder(w.get("session"))
+    holder = None if (is_external(w) or is_remote) else live_holder(w.get("session"))
     if w.get("window"):
-        session_host().kill(w["window"])
+        host_for(w).kill(w["window"])
+    if is_remote:
+        stop_remote_bridge(HOME, args.name)
     for _ in range(20):  # its own children outlive the window by a moment, or for good (nohup)
         try:
             os.kill(holder["pid"], 0) if holder and holder.get("pid") else None
@@ -8157,7 +8378,7 @@ def cmd_close(args):
             break
         time.sleep(0.1)
     settle_rename(args.name)
-    after = worker_leftovers(args.name, w) if w.get("window") else before
+    after = [] if is_remote else (worker_leftovers(args.name, w) if w.get("window") else before)
     if kill:
         done = kill_leftovers(after)
         if done:
@@ -8233,6 +8454,7 @@ def cmd_archive(args):
                         session=w.get("session"), status=status, files=files, tags=tags,
                         **({"delegated_by": w["delegated_by"]} if w.get("delegated_by") else {}),
                         **({"renamed_from": former_names(w)} if w.get("renamed_from") else {}),
+                        **({"host": w["host"]} if w.get("host") else {}),
                         **agent_fields(w)) +
             tr(f"## 任务\n{w['task']}\n\n"
                f"## 用户决策\n{chr(10).join(user_decisions) or '无'}\n\n"
@@ -9796,8 +10018,9 @@ def send_text(name, w, text, by="secretary", force_paste=False):
             if ok_uds:
                 append_log(name, f"{by}→worker", text)
                 return "uds"
-    target = worker_pane(w)
-    session_host().send_input(target, f"{head}\n{text}", bracketed_paste=True, submit=True, submit_delay=0.5)
+    h = host_for(w)
+    target = h.worker_pane(w)
+    h.send_input(target, f"{head}\n{text}", bracketed_paste=True, submit=True, submit_delay=0.5)
     append_log(name, f"{by}→worker", text)
     return "pasted"
 
@@ -12139,6 +12362,59 @@ def _normalize_claude_arg_flags(tokens):
     return out
 
 
+def cmd_host_check(args):
+    """Diagnose a remote SSH host's readiness for `claudesec spawn --host`."""
+    cfg = config()
+    target, remote_sess = resolve_host_target(args.host, cfg)
+    h = RemoteSessionHost(ssh_target=target, remote_session=remote_sess, control_dir=HOME / "ssh", cs=_SELF_VIEW)
+    res = remote_host_check(h, remote_dir=getattr(args, "dir", None))
+    if not res.get("ok") and res.get("error"):
+        print(f"host-check {target}: FAILED — {res['error']}")
+        sys.exit(1)
+    alias_note = f" (alias {args.host})" if args.host != target else ""
+    print(f"host-check {target}{alias_note}:")
+    print(f"  user: {res.get('user') or '?'}  home: {res.get('home') or '?'} "
+          f"({'writable' if res.get('home_writable') else 'NOT writable'})")
+    tools = res.get("tools") or {}
+    for t in ("tmux", "python3", "git", "agy"):
+        info = tools.get(t) or {}
+        if info.get("found"):
+            ver = f" ({info['version']})" if info.get("version") else ""
+            print(f"  [ok]      {t}: {info.get('path')}{ver}")
+        else:
+            print(f"  [missing] {t}")
+    dinfo = res.get("dir")
+    if dinfo:
+        mark = "ok" if (dinfo.get("exists") and dinfo.get("writable")) else "error"
+        detail = ("exists, writable" if mark == "ok"
+                  else "exists, NOT writable" if dinfo.get("exists") else "does not exist")
+        print(f"  [{mark:7s}] dir {dinfo.get('path')}: {detail}")
+    if not res.get("ok"):
+        missing = res.get("missing") or []
+        why = f"missing {', '.join(missing)}" if missing else "directory/permission check failed"
+        print(f"NOT READY: {why}")
+        sys.exit(1)
+    print("READY")
+
+
+def cmd_remote_bridge(args):
+    """Run the per-worker local UDS RPC bridge server (launched in background by spawn/wake)."""
+    name = args.name
+    tok_path = bridge_token_path(HOME, name)
+    if not tok_path.is_file():
+        sys.exit(f"remote-bridge: missing token file {tok_path}")
+    token = tok_path.read_text(encoding="utf-8").strip()
+    sock = bridge_socket_path(HOME, name)
+    srv = RemoteBridgeServer(name, sock, token, home=HOME, claudesec_bin=SELF)
+
+    def _stop(*_):
+        threading.Thread(target=srv.stop, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    srv.start(background=False)
+
+
 def main():
     p = argparse.ArgumentParser(prog="claudesec", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -12187,12 +12463,19 @@ def main():
     s_run.add_argument("--secretary-agent", dest="secretary_agent", choices=list(SECRETARY_AGENTS))
     s_run.add_argument("--wait-pid", action="append", help=argparse.SUPPRESS); s_run.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn"); s.add_argument("name"); s.add_argument("--dir")
+    s.add_argument("--host", help="remote SSH target or alias from config.json `hosts`")
     s.add_argument("--model"); s.add_argument("--discuss", action="store_true")
     s.add_argument("--agent", choices=list(AGENTS))  # named: delegate_model if listed in delegate_agent
     s.add_argument("--profile", choices=list(ROUTING_PROFILES),
                    help="semantic routing tier (interactive|autonomous|deep_reason|fast_cheap)")
     s.add_argument("--for", dest="for_worker", metavar="WORKER"); s.add_argument("--budget", type=float, metavar="USD")
     s.add_argument("--effort", choices=EFFORTS); s.set_defaults(fn=cmd_spawn)
+    s = sub.add_parser("host-check", help="check remote SSH host readiness (tmux, python3, git, agy, dir)")
+    s.add_argument("host", help="SSH target or alias from config.json `hosts`")
+    s.add_argument("--dir", help="optional remote working directory to verify")
+    s.set_defaults(fn=cmd_host_check)
+    s = sub.add_parser("remote-bridge", help=argparse.SUPPRESS)
+    s.add_argument("name"); s.set_defaults(fn=cmd_remote_bridge)
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("budget"); s.add_argument("--until"); s.add_argument("--from", dest="start")
     s.add_argument("--usd", type=float); s.add_argument("--add", type=float); s.add_argument("--off", action="store_true")

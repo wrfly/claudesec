@@ -148,6 +148,16 @@ from core.router import (  # noqa: E402
     profile_candidates,
     route_task,
 )
+from core.umb_store import UmbSqliteStore  # noqa: E402
+from core.pty_host import PtyDaemonHost  # noqa: E402
+from core.direct_secretary import DirectApiSecretaryRuntime  # noqa: E402
+from core.daemon import (  # noqa: E402
+    ClaudeSecDaemon,
+    DEFAULT_DAEMON_HOST,
+    DEFAULT_DAEMON_PORT,
+    daemon_status,
+    stop_daemon,
+)
 
 
 class _SelfView:
@@ -294,8 +304,16 @@ def pretrust_delegation(boss, w, project, agent):
     return False
 
 DEFAULT_CONFIG = {
+    "host": "tmux",                   # "tmux" (default) or "daemon" (Phase 1 PtyDaemonHost + Web Cockpit)
+    "daemon_host": "127.0.0.1",       # loopback only
+    "daemon_port": 17830,             # default HTTP/WS port for `claudesec daemon`
+    "direct_secretary": {             # Path B direct-API secretary config (used when secretary_agent == "direct")
+        "provider": "gemini",         # "gemini" | "anthropic" | "openai"
+        "model": "gemini-2.5-pro",
+        "context_cache": True,
+    },
     "secretary_name": "secretary",
-    "secretary_agent": "claude",      # "claude" (default), "agy" (Antigravity CLI) or "ttadk" (`ttadk claude`)
+    "secretary_agent": "claude",      # "claude" (default), "agy" (Antigravity CLI), "ttadk" (`ttadk claude`), or "direct" (Path B API)
     "secretary_model": None,          # None = whatever claude/agy/ttadk defaults to
     "agy_secretary_model": None,      # overrides secretary_model when secretary_agent is "agy"
     "ttadk_secretary_model": None,    # when secretary_agent is "ttadk": this, else secretary_model, else gemini-4-neon
@@ -628,11 +646,11 @@ def claude_extra_args(cfg):
     return [str(a) for a in raw]
 
 
-SECRETARY_AGENTS = ("claude", "agy", "ttadk")
+SECRETARY_AGENTS = ("claude", "agy", "ttadk", "direct")
 
 
 def secretary_agent(cfg=None, override=None):
-    """Which CLI runs the secretary itself: 'claude' (default), 'agy', or 'ttadk' (`ttadk claude`)."""
+    """Which engine runs the secretary: 'claude' (default), 'agy', 'ttadk', or 'direct' (Path B API)."""
     raw = override or os.environ.get("CLAUDESEC_SECRETARY_AGENT") or (cfg or config()).get("secretary_agent") or "claude"
     val = str(raw).strip().lower()
     if val not in SECRETARY_AGENTS:
@@ -641,9 +659,9 @@ def secretary_agent(cfg=None, override=None):
 
 
 def secretary_is_claude_code(cfg=None, override=None):
-    """Whether the secretary runs Claude Code: plainly, or through `ttadk claude`. Only agy doesn't.
+    """Whether the secretary runs Claude Code: plainly, or through `ttadk claude`.
     Everything Claude Code brings (prompts, SendMessage, hooks, transcripts) applies to both."""
-    return secretary_agent(cfg, override=override) != "agy"
+    return secretary_agent(cfg, override=override) in ("claude", "ttadk")
 
 
 def ttadk_secretary_model(cfg=None):
@@ -669,12 +687,110 @@ def secretary_run_cmd(new=False, wait_pids=(), extra_args=(), agent=None, replac
     return " ".join(parts)
 
 
+def _build_direct_secretary_for_daemon(cfg, umb_store):
+    dcfg = cfg.get("direct_secretary") if isinstance(cfg.get("direct_secretary"), dict) else {}
+    return DirectApiSecretaryRuntime(
+        cs=_SELF_VIEW,
+        home=HOME,
+        provider_name=str(dcfg.get("provider") or "gemini"),
+        model=dcfg.get("model") or cfg.get("secretary_model"),
+        api_key=dcfg.get("api_key"),
+        base_url=dcfg.get("base_url"),
+        context_cache=bool(dcfg.get("context_cache", True)),
+        umb_store=umb_store,
+        claudesec_bin=SELF,
+    )
+
+
+def cmd_daemon(args):
+    """Manage the local persistent Phase 1 Daemon (`claudesec daemon start|stop|status`)."""
+    action = args.action
+    cfg = config()
+    if action == "status":
+        st = daemon_status(HOME)
+        if not st.get("running"):
+            print("daemon: stopped")
+            return
+        print(f"daemon: running (pid {st['pid']}, healthy={st.get('healthy')})")
+        print(f"url: {st['url']}")
+        print(f"cockpit: {st['cockpit_url']}")
+        return
+
+    if action == "stop":
+        stopped = stop_daemon(HOME)
+        print("daemon: stopped" if stopped else "daemon: not running")
+        return
+
+    if action == "start":
+        host = getattr(args, "host", None) or str(cfg.get("daemon_host") or DEFAULT_DAEMON_HOST)
+        port = getattr(args, "port", None)
+        if port is None:
+            port = int(cfg.get("daemon_port") or DEFAULT_DAEMON_PORT)
+        use_direct = bool(getattr(args, "direct", False)) or secretary_agent(cfg) == "direct"
+        if getattr(args, "foreground", False):
+            umb = UmbSqliteStore(HOME)
+            sec = _build_direct_secretary_for_daemon(cfg, umb) if use_direct else None
+            d = ClaudeSecDaemon(HOME, host=host, port=int(port), umb_store=umb, secretary=sec, claudesec_bin=SELF)
+
+            stop_once = threading.Event()
+
+            def _handle_sig(_signum, _frame):
+                # Never call httpd.shutdown() on the serve_forever() thread (deadlocks).
+                if not stop_once.is_set():
+                    stop_once.set()
+                    threading.Thread(target=d.stop, name="daemon-sig-stop", daemon=True).start()
+
+            with contextlib.suppress(ValueError):
+                signal.signal(signal.SIGTERM, _handle_sig)
+                signal.signal(signal.SIGINT, _handle_sig)
+            d.start(background=False)
+            return
+
+        st = daemon_status(HOME)
+        if st.get("running") and st.get("healthy"):
+            print(f"daemon: already running (pid {st['pid']})")
+            print(f"cockpit: {st['cockpit_url']}")
+            return
+
+        HOME.mkdir(parents=True, exist_ok=True)
+        log_path = HOME / "daemon.log"
+        cmd = [sys.executable, str(SELF), "daemon", "start", "--foreground", "--host", host, "--port", str(port)]
+        if use_direct:
+            cmd.append("--direct")
+        env = os.environ.copy()
+        env["CLAUDESEC_HOME"] = str(HOME)
+        with open(log_path, "ab") as log_f:
+            subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log_f, stderr=log_f, start_new_session=True)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st = daemon_status(HOME)
+            if st.get("running") and st.get("healthy"):
+                print(f"daemon: started (pid {st['pid']})")
+                print(f"cockpit: {st['cockpit_url']}")
+                return
+            time.sleep(0.1)
+        sys.exit(f"claudesec daemon: failed to start within 5s (check {log_path})")
+
+
 def cmd_start(args):
-    """Put the secretary in its own tmux session, then switch or attach to it."""
-    sess = config()["tmux_session"]
+    """Put the secretary in its own tmux session (or Phase 1 Daemon when --host daemon)."""
+    cfg = config()
     sec_agent = getattr(args, "secretary_agent", None)
     if sec_agent:
         secretary_agent(override=sec_agent)  # validate early
+    host_mode = str(getattr(args, "host", None) or cfg.get("host") or "tmux").strip().lower()
+    if host_mode == "daemon" or (sec_agent == "direct" and getattr(args, "host", None) != "tmux"):
+        daemon_args = argparse.Namespace(
+            action="start",
+            host=cfg.get("daemon_host") or DEFAULT_DAEMON_HOST,
+            port=cfg.get("daemon_port") or DEFAULT_DAEMON_PORT,
+            foreground=False,
+            direct=(sec_agent == "direct" or secretary_agent(cfg) == "direct"),
+        )
+        cmd_daemon(daemon_args)
+        return
+    sess = cfg["tmux_session"]
     remember_claude_dir()
     extra = list(getattr(args, "claude_extra", None) or [])
     run = secretary_run_cmd(new=args.new, extra_args=extra, agent=sec_agent, replace=bool(args.restart))
@@ -12050,12 +12166,21 @@ def main():
     s_start.add_argument("--restart", action="store_true", help="reload prompt and hooks, keeping the conversation")
     s_start.add_argument("-d", "--detach", action="store_true", help="don't switch or attach to tmux")
     s_start.add_argument("--secretary-agent", dest="secretary_agent", choices=list(SECRETARY_AGENTS),
-                         help="override config secretary_agent (claude, agy or ttadk)")
+                         help="override config secretary_agent (claude, agy, ttadk or direct)")
+    s_start.add_argument("--host", dest="host", choices=["tmux", "daemon"], default=None,
+                         help="override config host backend (tmux or daemon)")
     s_start.add_argument(
         "--claude-arg", dest="claude_arg", action="append", default=[], metavar="ARG",
         help="extra argument passed through to claude (repeatable)",
     )
     s_start.set_defaults(fn=cmd_start)
+    s_daemon = sub.add_parser("daemon", help="manage the Phase 1 local persistent Daemon & Web Cockpit")
+    s_daemon.add_argument("action", choices=["start", "stop", "status"])
+    s_daemon.add_argument("--host", default=None, help="bind host (loopback only, default 127.0.0.1)")
+    s_daemon.add_argument("--port", type=int, default=None, help="bind port (default 17830)")
+    s_daemon.add_argument("--foreground", action="store_true", help="run daemon in foreground")
+    s_daemon.add_argument("--direct", action="store_true", help="enable Path B direct API secretary inside daemon")
+    s_daemon.set_defaults(fn=cmd_daemon)
     s_run = sub.add_parser("run"); s_run.add_argument("--new", action="store_true")
     s_run.add_argument("--replace", action="store_true",
                        help="this run replaces any older one for the same state directory")

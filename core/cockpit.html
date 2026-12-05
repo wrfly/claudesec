@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Secretary — Web Cockpit MVP</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --bg-panel: #131922;
+    --bg-elev: #1a2230;
+    --bg-hover: #212c3d;
+    --border: #263244;
+    --text: #e6edf3;
+    --text-dim: #8b98a9;
+    --accent: #58a6ff;
+    --accent-soft: rgba(88, 166, 255, 0.14);
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px;
+  }
+  .app {
+    display: grid;
+    grid-template-columns: 260px 1fr 340px;
+    grid-template-rows: 44px 1fr;
+    height: 100vh;
+  }
+  /* Topbar */
+  .topbar {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--text-dim); }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(63,185,80,0.6); }
+  .dot.warn { background: var(--amber); }
+  .dot.err { background: var(--red); }
+  .top-actions { display: flex; align-items: center; gap: 8px; }
+  .badge {
+    font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    background: var(--bg-elev); border: 1px solid var(--border); color: var(--text-dim);
+  }
+  .badge.accent { color: var(--accent); border-color: rgba(88,166,255,0.4); background: var(--accent-soft); }
+  .badge.green { color: var(--green); border-color: rgba(63,185,80,0.35); }
+  .badge.amber { color: var(--amber); border-color: rgba(210,153,34,0.35); }
+  button, input, select, textarea {
+    font-family: inherit; font-size: 12px; color: var(--text);
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
+  }
+  button { cursor: pointer; padding: 5px 10px; transition: background 0.12s; }
+  button:hover { background: var(--bg-hover); }
+  button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  button.primary:hover { background: #2c7bf0; }
+  button.danger { border-color: rgba(248,81,73,0.45); color: var(--red); }
+  input, select, textarea { padding: 6px 8px; outline: none; }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+
+  /* Columns */
+  .col { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); }
+  .col:last-child { border-right: none; }
+  .col-header {
+    padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+  }
+  .col-body { flex: 1; overflow-y: auto; padding: 10px; min-height: 0; }
+
+  /* Left Sidebar Tree */
+  .tree-search { width: 100%; margin-bottom: 10px; }
+  .tree-group-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--text-dim); margin: 12px 4px 6px; display: flex; justify-content: space-between;
+  }
+  .tree-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 7px; cursor: pointer; margin-bottom: 4px;
+    border: 1px solid transparent;
+  }
+  .tree-item:hover { background: var(--bg-elev); }
+  .tree-item.active { background: var(--accent-soft); border-color: rgba(88,166,255,0.45); }
+  .tree-item-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .tree-item-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tree-item-sub { font-size: 11px; color: var(--text-dim); }
+
+  /* Center: Secretary Chat */
+  .chat-stream { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .msg {
+    max-width: 88%; padding: 10px 12px; border-radius: 10px;
+    background: var(--bg-panel); border: 1px solid var(--border); line-height: 1.5; white-space: pre-wrap;
+  }
+  .msg.user { align-self: flex-end; background: #172a45; border-color: rgba(88,166,255,0.35); }
+  .msg.assistant { align-self: flex-start; }
+  .msg.tool { align-self: flex-start; font-family: var(--mono); font-size: 11px; color: var(--text-dim); background: #0f141c; }
+  .msg-meta { font-size: 11px; color: var(--text-dim); margin-bottom: 4px; display: flex; gap: 8px; }
+  .composer {
+    display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--border); background: var(--bg-panel);
+  }
+  .composer textarea { flex: 1; resize: none; min-height: 38px; max-height: 120px; }
+
+  /* Center: Terminal View */
+  .term-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; background: #090c10; }
+  .term-screen {
+    flex: 1; overflow-y: auto; padding: 12px; font-family: var(--mono); font-size: 12.5px;
+    line-height: 1.45; white-space: pre-wrap; word-break: break-word; outline: none;
+    color: #d8dee9;
+  }
+  .term-screen:focus { box-shadow: inset 0 0 0 1px rgba(88,166,255,0.45); }
+  .term-bar {
+    display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--bg-panel);
+  }
+  .term-bar input { flex: 1; font-family: var(--mono); }
+
+  /* Right Panel */
+  .tabs { display: flex; gap: 4px; padding: 8px 10px 0; border-bottom: 1px solid var(--border); background: var(--bg-panel); }
+  .tab {
+    padding: 6px 10px; font-size: 12px; cursor: pointer; color: var(--text-dim);
+    border-bottom: 2px solid transparent;
+  }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 500; }
+  .card {
+    background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; margin-bottom: 10px;
+  }
+  .card-title { font-weight: 600; margin-bottom: 6px; display: flex; justify-content: space-between; gap: 6px; }
+  .opt-list { display: flex; flex-direction: column; gap: 5px; margin: 8px 0; }
+  .opt-btn {
+    text-align: left; padding: 7px 9px; border-radius: 6px; background: var(--bg-elev);
+    border: 1px solid var(--border); display: flex; justify-content: space-between; gap: 8px;
+  }
+  .opt-btn.rec { border-color: rgba(63,185,80,0.5); }
+  .step-row { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; border-bottom: 1px dashed var(--border); }
+  .step-row:last-child { border-bottom: none; }
+  .empty { color: var(--text-dim); text-align: center; padding: 24px 12px; font-size: 12px; }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.65);
+    display: none; align-items: center; justify-content: center; z-index: 100;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 400px; max-width: 92vw; background: var(--bg-panel);
+    border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+  }
+  .modal h3 { margin: 0 0 10px; font-size: 15px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .field label { font-size: 11px; color: var(--text-dim); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span id="connDot" class="dot"></span>
+      <span>Agent Secretary</span>
+      <span class="badge accent">Phase 1 Cockpit</span>
+    </div>
+    <div class="top-actions">
+      <span id="usageBadge" class="badge">tokens: 0</span>
+      <button id="btnSpawn" title="Spawn PTY session">+ PTY</button>
+      <button id="btnRefresh">Refresh</button>
+    </div>
+  </header>
+
+  <!-- Left Column: Project & Worker Tree -->
+  <aside class="col">
+    <div class="col-header">
+      <strong>Sessions</strong>
+      <span id="workerCount" class="badge">0</span>
+    </div>
+    <div class="col-body">
+      <input id="treeSearch" class="tree-search" placeholder="Filter workers or projects..." />
+      <div id="sessionTree"></div>
+    </div>
+  </aside>
+
+  <!-- Center Column: Secretary Chat OR Interactive Worker Terminal -->
+  <main class="col">
+    <div class="col-header" id="centerHeader">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <strong id="centerTitle">Secretary</strong>
+        <span id="centerSub" class="badge">direct</span>
+      </div>
+      <div id="centerActions" style="display:flex;align-items:center;gap:6px;"></div>
+    </div>
+
+    <!-- Secretary Chat View -->
+    <div id="secretaryView" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+      <div id="chatStream" class="chat-stream"></div>
+      <div class="composer">
+        <textarea id="chatInput" rows="1" placeholder="Message the Secretary (Enter to send, Shift+Enter for newline)..."></textarea>
+        <button id="btnChatSend" class="primary">Send</button>
+      </div>
+    </div>
+
+    <!-- Worker Terminal View -->
+    <div id="workerView" class="term-wrap" style="display:none;">
+      <div id="termScreen" class="term-screen" tabindex="0" title="Click and type to send keystrokes directly to PTY"></div>
+      <div class="term-bar">
+        <input id="termInput" placeholder="Send line to worker (Enter)..." />
+        <button id="btnTermSend" class="primary">Send</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- Right Column: Decisions / Steps / Todos / Reminders -->
+  <aside class="col">
+    <div class="tabs">
+      <div class="tab active" data-tab="decisions">Decisions <span id="cntDec" class="badge">0</span></div>
+      <div class="tab" data-tab="steps">Steps</div>
+      <div class="tab" data-tab="todos">To-dos <span id="cntTodo" class="badge">0</span></div>
+      <div class="tab" data-tab="reminders">Reminders</div>
+    </div>
+    <div id="rightBody" class="col-body"></div>
+  </aside>
+</div>
+
+<!-- Auth Token Modal -->
+<div id="authModal" class="modal-backdrop">
+  <div class="modal">
+    <h3>Daemon Auth Token</h3>
+    <p style="color:var(--text-dim);margin-top:0;">Enter the token from <code>~/.claudesec/daemon.token</code> or open the URL with <code>?token=...</code>.</p>
+    <div class="field">
+      <label>Bearer Token</label>
+      <input id="tokenInput" type="password" placeholder="Paste daemon token..." />
+    </div>
+    <button id="btnSaveToken" class="primary" style="width:100%;">Connect</button>
+  </div>
+</div>
+
+<!-- Spawn PTY Modal -->
+<div id="spawnModal" class="modal-backdrop">
+  <div class="modal">
+    <h3>Spawn PTY Session</h3>
+    <div class="field"><label>Name</label><input id="spName" placeholder="e.g. demo-shell" /></div>
+    <div class="field"><label>Command</label><input id="spCmd" value="/bin/sh" /></div>
+    <div class="field"><label>Working Directory (optional)</label><input id="spCwd" placeholder="Defaults to CLAUDESEC_HOME" /></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button id="btnSpawnCancel">Cancel</button>
+      <button id="btnSpawnSubmit" class="primary">Spawn</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  let token = qs.get("token") || sessionStorage.getItem("claudesec_token") || "";
+  if (qs.get("token")) {
+    sessionStorage.setItem("claudesec_token", token);
+    try { history.replaceState(null, "", location.pathname); } catch (_) {}
+  }
+
+  let state = { workers: [], decisions: [], todos: [], reminders: [], secretary: { messages: [] } };
+  let selected = "secretary"; // "secretary" or worker name
+  let activeTab = "decisions";
+  let selectedSteps = null;
+  let eventsWs = null;
+  let ptyWs = null;
+  let termBuffer = "";
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+
+  function stripAnsi(s) {
+    return String(s ?? "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  }
+
+  async function api(method, path, body) {
+    const headers = { "Authorization": "Bearer " + token };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const resp = await fetch(path, {
+      method, headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (resp.status === 401) {
+      $("authModal").classList.add("open");
+      throw new Error("unauthorized");
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    return data;
+  }
+
+  function connectEventsWs() {
+    if (!token) return;
+    if (eventsWs) { try { eventsWs.close(); } catch (_) {} }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    eventsWs = new WebSocket(`${proto}//${location.host}/ws/events?token=${encodeURIComponent(token)}`);
+    eventsWs.onopen = () => { $("connDot").className = "dot ok"; };
+    eventsWs.onclose = () => {
+      $("connDot").className = "dot warn";
+      setTimeout(connectEventsWs, 2500);
+    };
+    eventsWs.onmessage = () => { refreshState(); };
+  }
+
+  function connectPtyWs(workerName) {
+    if (ptyWs) { try { ptyWs.close(); } catch (_) {} ptyWs = null; }
+    termBuffer = "";
+    $("termScreen").textContent = "Connecting to PTY...";
+    const w = (state.workers || []).find((x) => x.name === workerName);
+    if (!w || !w.has_pty) {
+      $("termScreen").textContent = `[No live PTY session for ${workerName}. Click Wake or spawn via Daemon.]`;
+      return;
+    }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const target = encodeURIComponent(w.session_id || w.name);
+    ptyWs = new WebSocket(`${proto}//${location.host}/ws/pty/${target}?token=${encodeURIComponent(token)}`);
+    ptyWs.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "snapshot") {
+          termBuffer = stripAnsi(msg.data || "");
+          renderTerm();
+        } else if (msg.type === "output") {
+          termBuffer += stripAnsi(msg.data || "");
+          if (termBuffer.length > 200000) termBuffer = termBuffer.slice(-160000);
+          renderTerm();
+        }
+      } catch (_) {}
+    };
+    ptyWs.onclose = () => {
+      if (selected === workerName) {
+        termBuffer += "\n[PTY disconnected]";
+        renderTerm();
+      }
+    };
+  }
+
+  function renderTerm() {
+    const el = $("termScreen");
+    el.textContent = termBuffer || "(empty terminal)";
+    el.scrollTop = el.scrollHeight;
+  }
+
+  async function refreshState() {
+    if (!token) { $("authModal").classList.add("open"); return; }
+    try {
+      state = await api("GET", "/api/state");
+      renderTree();
+      renderCenterHeader();
+      if (selected === "secretary") renderSecretaryChat();
+      renderRightPanel();
+      const u = (state.secretary && state.secretary.usage_totals) || {};
+      const total = (u.input_tokens || 0) + (u.output_tokens || 0);
+      $("usageBadge").textContent = `tokens: ${total}` + (u.cached_tokens ? ` (cached ${u.cached_tokens})` : "");
+      if (selected !== "secretary") {
+        api("GET", `/api/workers/${encodeURIComponent(selected)}/steps`).then((d) => {
+          selectedSteps = d;
+          if (activeTab === "steps") renderRightPanel();
+        }).catch(() => {});
+      }
+    } catch (err) {
+      if (String(err.message) !== "unauthorized") console.error(err);
+    }
+  }
+
+  function renderTree() {
+    const q = ($("treeSearch").value || "").trim().toLowerCase();
+    const workers = state.workers || [];
+    $("workerCount").textContent = String(workers.length);
+
+    let html = `
+      <div class="tree-item ${selected === "secretary" ? "active" : ""}" data-select="secretary">
+        <div class="tree-item-main">
+          <span class="dot ${state.secretary && state.secretary.busy ? "warn" : "ok"}"></span>
+          <div>
+            <div class="tree-item-name">Secretary</div>
+            <div class="tree-item-sub">${escapeHtml((state.secretary && state.secretary.model) || "external")}</div>
+          </div>
+        </div>
+        <span class="badge accent">${escapeHtml((state.secretary && state.secretary.provider) || "hub")}</span>
+      </div>
+    `;
+
+    const groups = new Map();
+    for (const w of workers) {
+      if (q && !w.name.toLowerCase().includes(q) && !(w.dir || "").toLowerCase().includes(q)) continue;
+      const proj = (w.dir || "general").split("/").filter(Boolean).pop() || "general";
+      if (!groups.has(proj)) groups.set(proj, []);
+      groups.get(proj).push(w);
+    }
+
+    for (const [proj, list] of groups.entries()) {
+      html += `<div class="tree-group-title"><span>${escapeHtml(proj)}</span><span>${list.length}</span></div>`;
+      for (const w of list) {
+        const dotCls = w.alive ? "ok" : (w.state === "shelved" ? "" : "warn");
+        html += `
+          <div class="tree-item ${selected === w.name ? "active" : ""}" data-select="${escapeHtml(w.name)}">
+            <div class="tree-item-main">
+              <span class="dot ${dotCls}"></span>
+              <div style="min-width:0;">
+                <div class="tree-item-name">${escapeHtml(w.name)}</div>
+                <div class="tree-item-sub">${escapeHtml(w.agent || "pty")}${w.model ? " · " + escapeHtml(w.model) : ""}</div>
+              </div>
+            </div>
+            <span class="badge ${w.alive ? "green" : ""}">${escapeHtml(w.state || (w.alive ? "live" : "off"))}</span>
+          </div>
+        `;
+      }
+    }
+    $("sessionTree").innerHTML = html;
+    $("sessionTree").querySelectorAll(".tree-item").forEach((el) => {
+      el.onclick = () => selectNode(el.dataset.select);
+    });
+  }
+
+  function selectNode(name) {
+    selected = name;
+    renderTree();
+    renderCenterHeader();
+    if (name === "secretary") {
+      if (ptyWs) { try { ptyWs.close(); } catch (_) {} ptyWs = null; }
+      $("secretaryView").style.display = "flex";
+      $("workerView").style.display = "none";
+      renderSecretaryChat();
+    } else {
+      $("secretaryView").style.display = "none";
+      $("workerView").style.display = "flex";
+      connectPtyWs(name);
+      api("GET", `/api/workers/${encodeURIComponent(name)}/steps`).then((d) => {
+        selectedSteps = d;
+        if (activeTab === "steps") renderRightPanel();
+      }).catch(() => {});
+    }
+  }
+
+  function renderCenterHeader() {
+    if (selected === "secretary") {
+      const sec = state.secretary || {};
+      $("centerTitle").textContent = "Secretary";
+      $("centerSub").textContent = sec.provider ? `${sec.provider} / ${sec.model}` : (sec.runtime || "external");
+      $("centerActions").innerHTML = sec.runtime === "direct" ? `
+        <select id="swProvider">
+          <option value="gemini" ${sec.provider === "gemini" ? "selected" : ""}>gemini</option>
+          <option value="anthropic" ${sec.provider === "anthropic" ? "selected" : ""}>anthropic</option>
+          <option value="openai" ${sec.provider === "openai" ? "selected" : ""}>openai</option>
+        </select>
+        <input id="swModel" value="${escapeHtml(sec.model || "")}" style="width:150px;" placeholder="model id" />
+        <button id="btnSwitchModel">Switch</button>
+      ` : "";
+      if ($("btnSwitchModel")) {
+        $("btnSwitchModel").onclick = async () => {
+          await api("POST", "/api/secretary/model", {
+            provider: $("swProvider").value,
+            model: $("swModel").value.trim() || undefined,
+          });
+          refreshState();
+        };
+      }
+    } else {
+      const w = (state.workers || []).find((x) => x.name === selected) || { name: selected };
+      $("centerTitle").textContent = w.name;
+      $("centerSub").textContent = `${w.agent || "pty"} · ${w.state || ""}`;
+      $("centerActions").innerHTML = `
+        <button id="btnInt">Interrupt</button>
+        <button id="btnShelve">Shelve</button>
+        <button id="btnWake">Wake</button>
+        <button id="btnKill" class="danger">Kill</button>
+      `;
+      $("btnInt").onclick = () => api("POST", `/api/workers/${encodeURIComponent(w.name)}/interrupt`, { key: "Escape" });
+      $("btnShelve").onclick = () => api("POST", `/api/workers/${encodeURIComponent(w.name)}/shelve`, {}).then(refreshState);
+      $("btnWake").onclick = () => api("POST", `/api/workers/${encodeURIComponent(w.name)}/wake`, {}).then(refreshState);
+      $("btnKill").onclick = () => api("POST", `/api/workers/${encodeURIComponent(w.name)}/kill`, {}).then(refreshState);
+    }
+  }
+
+  function renderSecretaryChat() {
+    const msgs = (state.secretary && state.secretary.messages) || [];
+    const pendingDecs = (state.decisions || []).filter((d) => d.status === "pending");
+    let html = "";
+    if (!msgs.length && !pendingDecs.length) {
+      html = `<div class="empty">No secretary messages yet. Send a message below to start, or wait for 0ms UMB worker events.</div>`;
+    }
+    for (const m of msgs) {
+      const role = m.role || "assistant";
+      html += `
+        <div class="msg ${escapeHtml(role)}">
+          <div class="msg-meta"><strong>${escapeHtml(role)}</strong><span>${escapeHtml(m.model || m.name || "")}</span><span>${escapeHtml(m.at || "")}</span></div>
+          <div>${escapeHtml(m.content || (m.tool_calls ? "[tool_calls: " + m.tool_calls.map((t) => t.name).join(", ") + "]" : ""))}</div>
+        </div>
+      `;
+    }
+    for (const d of pendingDecs) {
+      html += renderDecisionCardHtml(d);
+    }
+    const stream = $("chatStream");
+    stream.innerHTML = html;
+    bindDecisionButtons(stream);
+    stream.scrollTop = stream.scrollHeight;
+  }
+
+  function renderDecisionCardHtml(d) {
+    const opts = (d.options || []).map((o) => `
+      <button class="opt-btn ${o.recommended ? "rec" : ""}" data-dec-id="${escapeHtml(d.id)}" data-answer="${escapeHtml(o.label + (o.description ? ": " + o.description : ""))}">
+        <span><strong>${escapeHtml(o.label)}</strong> ${escapeHtml(o.description || "")}</span>
+        ${o.recommended ? '<span class="badge green">rec</span>' : ""}
+      </button>
+    `).join("");
+    return `
+      <div class="card">
+        <div class="card-title">
+          <span>${escapeHtml(d.id)} ${d.worker ? "[" + escapeHtml(d.worker) + "]" : ""}</span>
+          <span class="badge amber">pending</span>
+        </div>
+        <div style="margin-bottom:6px;line-height:1.45;">${escapeHtml(d.question)}</div>
+        ${opts ? `<div class="opt-list">${opts}</div>` : ""}
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          <input class="dec-custom" data-dec-id="${escapeHtml(d.id)}" placeholder="Custom decision reply..." style="flex:1;" />
+          <button class="primary dec-submit" data-dec-id="${escapeHtml(d.id)}">Reply</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindDecisionButtons(container) {
+    container.querySelectorAll(".opt-btn").forEach((btn) => {
+      btn.onclick = async () => {
+        await api("POST", `/api/decisions/${encodeURIComponent(btn.dataset.decId)}/answer`, { answer: btn.dataset.answer });
+        refreshState();
+      };
+    });
+    container.querySelectorAll(".dec-submit").forEach((btn) => {
+      btn.onclick = async () => {
+        const inp = container.querySelector(`.dec-custom[data-dec-id="${CSS.escape(btn.dataset.decId)}"]`);
+        const val = (inp && inp.value || "").trim();
+        if (!val) return;
+        await api("POST", `/api/decisions/${encodeURIComponent(btn.dataset.decId)}/answer`, { answer: val });
+        refreshState();
+      };
+    });
+  }
+
+  function renderRightPanel() {
+    const decs = state.decisions || [];
+    const todos = state.todos || [];
+    const rems = state.reminders || [];
+    $("cntDec").textContent = String(decs.length);
+    $("cntTodo").textContent = String(todos.length);
+    const body = $("rightBody");
+
+    if (activeTab === "decisions") {
+      body.innerHTML = decs.length ? decs.map(renderDecisionCardHtml).join("") : `<div class="empty">No pending decisions.</div>`;
+      bindDecisionButtons(body);
+    } else if (activeTab === "steps") {
+      if (selected === "secretary") {
+        body.innerHTML = `<div class="empty">Select a worker on the left to inspect its live step plan & report timeline.</div>`;
+      } else if (!selectedSteps || !(selectedSteps.steps || []).length) {
+        body.innerHTML = `<div class="empty">No step telemetry recorded yet for ${escapeHtml(selected)}.</div>`;
+      } else {
+        body.innerHTML = `<div class="card"><div class="card-title"><span>${escapeHtml(selected)}</span><span class="badge">${selectedSteps.steps.length} steps</span></div>` +
+          selectedSteps.steps.map((s) => `
+            <div class="step-row">
+              <span class="dot ${s.status === "done" ? "ok" : (s.status === "failed" ? "err" : "warn")}" style="margin-top:4px;flex-shrink:0;"></span>
+              <div>
+                <div>${escapeHtml(s.title || s.name || "")}</div>
+                <div class="tree-item-sub">${escapeHtml(s.status || "")}${s.kind ? " · " + escapeHtml(s.kind) : ""}</div>
+              </div>
+            </div>
+          `).join("") + `</div>`;
+      }
+    } else if (activeTab === "todos") {
+      body.innerHTML = todos.length ? todos.map((t) => `
+        <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div><strong>#${escapeHtml(t.number)}</strong> ${escapeHtml(t.text)}</div>
+          <button class="todo-done" data-num="${escapeHtml(t.number)}">Done</button>
+        </div>
+      `).join("") : `<div class="empty">No open to-dos.</div>`;
+      body.querySelectorAll(".todo-done").forEach((b) => {
+        b.onclick = () => api("POST", `/api/todos/${encodeURIComponent(b.dataset.num)}/done`, {}).then(refreshState);
+      });
+    } else if (activeTab === "reminders") {
+      body.innerHTML = rems.length ? rems.map((r) => `
+        <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div>
+            <div>${escapeHtml(r.text || r.message || r.what || "(reminder)")}</div>
+            <div class="tree-item-sub">${escapeHtml(r.at || r.due || r.every || "")}</div>
+          </div>
+          ${r.id !== undefined ? `<button class="rem-cancel" data-id="${escapeHtml(r.id)}">Cancel</button>` : ""}
+        </div>
+      `).join("") : `<div class="empty">No active reminders.</div>`;
+      body.querySelectorAll(".rem-cancel").forEach((b) => {
+        b.onclick = () => api("POST", `/api/reminders/${encodeURIComponent(b.dataset.id)}/cancel`, {}).then(refreshState);
+      });
+    }
+  }
+
+  // Event bindings
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.onclick = () => {
+      document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
+      t.classList.add("active");
+      activeTab = t.dataset.tab;
+      renderRightPanel();
+    };
+  });
+
+  $("treeSearch").oninput = renderTree;
+  $("btnRefresh").onclick = refreshState;
+
+  async function sendChat() {
+    const text = $("chatInput").value.trim();
+    if (!text) return;
+    $("chatInput").value = "";
+    await api("POST", "/api/secretary/chat", { text });
+    refreshState();
+  }
+  $("btnChatSend").onclick = sendChat;
+  $("chatInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+  });
+
+  async function sendTermLine() {
+    const text = $("termInput").value;
+    if (!text && text !== "") return;
+    $("termInput").value = "";
+    if (ptyWs && ptyWs.readyState === WebSocket.OPEN) {
+      ptyWs.send(JSON.stringify({ type: "input", data: text + "\r" }));
+    } else if (selected !== "secretary") {
+      await api("POST", `/api/workers/${encodeURIComponent(selected)}/send`, { text });
+    }
+  }
+  $("btnTermSend").onclick = sendTermLine;
+  $("termInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); sendTermLine(); }
+  });
+  $("termScreen").addEventListener("keydown", (e) => {
+    if (!ptyWs || ptyWs.readyState !== WebSocket.OPEN) return;
+    if (e.ctrlKey && e.key.toLowerCase() === "c") {
+      ptyWs.send(JSON.stringify({ type: "key", key: "C-c" })); e.preventDefault(); return;
+    }
+    if (e.key === "Enter") { ptyWs.send(JSON.stringify({ type: "key", key: "Enter" })); e.preventDefault(); }
+    else if (e.key === "Backspace") { ptyWs.send(JSON.stringify({ type: "key", key: "BSpace" })); e.preventDefault(); }
+    else if (e.key === "Escape") { ptyWs.send(JSON.stringify({ type: "key", key: "Escape" })); e.preventDefault(); }
+    else if (e.key === "Tab") { ptyWs.send(JSON.stringify({ type: "key", key: "Tab" })); e.preventDefault(); }
+    else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      ptyWs.send(JSON.stringify({ type: "input", data: e.key })); e.preventDefault();
+    }
+  });
+
+  // Modals
+  $("btnSaveToken").onclick = () => {
+    token = $("tokenInput").value.trim();
+    if (!token) return;
+    sessionStorage.setItem("claudesec_token", token);
+    $("authModal").classList.remove("open");
+    connectEventsWs();
+    refreshState();
+  };
+  $("btnSpawn").onclick = () => { $("spawnModal").classList.add("open"); };
+  $("btnSpawnCancel").onclick = () => { $("spawnModal").classList.remove("open"); };
+  $("btnSpawnSubmit").onclick = async () => {
+    const name = $("spName").value.trim();
+    const cmd = $("spCmd").value.trim();
+    const cwd = $("spCwd").value.trim();
+    if (!name || !cmd) return;
+    await api("POST", "/api/workers", { name, cmd, cwd: cwd || undefined });
+    $("spawnModal").classList.remove("open");
+    $("spName").value = "";
+    await refreshState();
+    selectNode(name);
+  };
+
+  if (token) {
+    connectEventsWs();
+    refreshState();
+  } else {
+    $("authModal").classList.add("open");
+  }
+})();
+</script>
+</body>
+</html>

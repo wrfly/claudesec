@@ -122,12 +122,14 @@ from core.remote_bridge import (  # noqa: E402
     RemoteBridgeServer,
     bridge_socket_path,
     bridge_token_path,
+    cleanup_remote_worker_files,
     deploy_remote_worker_files,
     ensure_bridge_token,
     remote_host_check,
     remote_worker_paths,
     start_remote_bridge,
     stop_remote_bridge,
+    validate_worker_name,
 )
 from core.secretary_runtime import (  # noqa: E402
     AgySecretaryRuntime,
@@ -190,38 +192,65 @@ def session_host(cfg=None):
     return get_session_host(cfg if cfg is not None else config(), cs=_SELF_VIEW)
 
 
-def resolve_host_target(host_spec, cfg=None):
+def resolve_host_config(host_spec, cfg=None):
     """Resolve a `--host` argument or registry host entry against config.json `hosts` aliases.
-    Returns `(ssh_target, remote_tmux_session)`.
-    Supports `{"hosts": {"syd": "ubuntu@51.161.160.169"}}` or
-    `{"hosts": {"syd": {"target": "ubuntu@51.161.160.169", "tmux_session": "claudesec-remote"}}}`."""
+    Returns a dict with `target`, `tmux_session`, `identity_file`, `port`, `ssh_options`.
+    Supports:
+      {"hosts": {"syd": "ubuntu@51.161.160.169"}}
+      {"hosts": {"syd": {"target": "ubuntu@51.161.160.169", "identity_file": "~/.ssh/id_rsa_4096",
+                         "port": 22, "tmux_session": "claudesec-remote", "ssh_options": []}}}
+    """
     raw = str(host_spec or "").strip()
+    base = {
+        "target": raw,
+        "tmux_session": DEFAULT_REMOTE_TMUX_SESSION,
+        "identity_file": None,
+        "port": None,
+        "ssh_options": (),
+    }
     if not raw:
-        return "", DEFAULT_REMOTE_TMUX_SESSION
+        return base
     c = cfg if cfg is not None else config()
     hosts_map = c.get("hosts") if isinstance(c, dict) else None
     if isinstance(hosts_map, dict) and raw in hosts_map:
         entry = hosts_map[raw]
         if isinstance(entry, dict):
-            target = str(entry.get("target") or entry.get("host") or raw).strip()
-            sess = str(entry.get("tmux_session") or DEFAULT_REMOTE_TMUX_SESSION).strip()
-            return target, sess
-        if isinstance(entry, str) and entry.strip():
-            return entry.strip(), DEFAULT_REMOTE_TMUX_SESSION
-    return raw, DEFAULT_REMOTE_TMUX_SESSION
+            base["target"] = str(entry.get("target") or entry.get("host") or raw).strip()
+            base["tmux_session"] = str(entry.get("tmux_session") or DEFAULT_REMOTE_TMUX_SESSION).strip()
+            base["identity_file"] = entry.get("identity_file") or entry.get("key") or None
+            base["port"] = entry.get("port")
+            raw_opts = entry.get("ssh_options") or ()
+            base["ssh_options"] = tuple(raw_opts) if isinstance(raw_opts, (list, tuple)) else (str(raw_opts),)
+        elif isinstance(entry, str) and entry.strip():
+            base["target"] = entry.strip()
+    return base
+
+
+def resolve_host_target(host_spec, cfg=None):
+    """Resolve a `--host` argument or registry host entry; returns `(ssh_target, remote_tmux_session)`."""
+    hcfg = resolve_host_config(host_spec, cfg=cfg)
+    return hcfg["target"], hcfg["tmux_session"]
 
 
 def host_for(w, cfg=None):
     """Return the SessionHost managing worker `w`: RemoteSessionHost when `w['host']` is set,
     otherwise the local `session_host(cfg)` (TmuxSessionHost by default)."""
     if isinstance(w, dict) and w.get("host"):
-        target, default_sess = resolve_host_target(w["host"], cfg=cfg)
-        remote_sess = str(w.get("remote_session") or default_sess or DEFAULT_REMOTE_TMUX_SESSION)
+        lookup = w.get("host_alias") or w["host"]
+        hcfg = resolve_host_config(lookup, cfg=cfg)
+        target = hcfg["target"] or str(w["host"]).strip()
+        # If registry already recorded an explicit resolved target different from lookup alias, honor it.
+        if w.get("host_alias") and w.get("host") != w.get("host_alias"):
+            target = str(w["host"]).strip()
+        remote_sess = str(w.get("remote_session") or hcfg["tmux_session"] or DEFAULT_REMOTE_TMUX_SESSION)
         return RemoteSessionHost(
             ssh_target=target,
             remote_session=remote_sess,
             control_dir=HOME / "ssh",
             cs=_SELF_VIEW,
+            identity_file=w.get("identity_file") or hcfg["identity_file"],
+            port=w.get("ssh_port") if w.get("ssh_port") is not None else hcfg["port"],
+            ssh_options=hcfg["ssh_options"],
         )
     return session_host(cfg)
 
@@ -5246,11 +5275,22 @@ def cmd_spawn(args):
     if not task:
         sys.exit("empty task: pass the user's words on stdin")
     raw_host = getattr(args, "host", None)
-    remote_target, remote_sess = resolve_host_target(raw_host, cfg) if raw_host else ("", DEFAULT_REMOTE_TMUX_SESSION)
-    remote_host = (
-        host_for({"host": remote_target, "remote_session": remote_sess}, cfg)
-        if remote_target else None
-    )
+    hcfg = resolve_host_config(raw_host, cfg) if raw_host else None
+    remote_target = hcfg["target"] if hcfg else ""
+    remote_sess = hcfg["tmux_session"] if hcfg else DEFAULT_REMOTE_TMUX_SESSION
+    if remote_target:
+        try:
+            remote_host = host_for({
+                "host": remote_target,
+                "remote_session": remote_sess,
+                **({"host_alias": raw_host} if raw_host != remote_target else {}),
+                **({"identity_file": hcfg["identity_file"]} if hcfg.get("identity_file") else {}),
+                **({"ssh_port": hcfg["port"]} if hcfg.get("port") is not None else {}),
+            }, cfg)
+        except ValueError as exc:
+            sys.exit(f"--host {raw_host!r}: {exc}")
+    else:
+        remote_host = None
     if remote_host is not None:
         if args.dir:
             project = str(args.dir)
@@ -5343,22 +5383,26 @@ def cmd_spawn(args):
             install_agy_hooks=(agent.protocol == "agy"),
         )
         start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
-        remote_ctx = {
-            "initial_md": rpaths["initial_md"],
-            "claudesec_bin": rpaths["claudesec_bin"],
-            "bridge_sock": rpaths["bridge_sock"],
-            "bridge_token": bridge_token,
-        }
-        d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
-                           mode="discuss" if args.discuss else "task",
-                           delegated=bool(args.for_worker) or not claude_model(model),
-                           claudesec_cmd=shlex.quote(rpaths["claudesec_bin"]), remote=True)
-        (d / "task.md").write_text(task + "\n")
-        set_effort(d, effort)
-        host = remote_host
-        target = None
-        cmd = agent.spawn_command(name, model, d, cfg, remote=remote_ctx)
-        window = host.spawn(name, project, cmd).id
+        try:
+            remote_ctx = {
+                "initial_md": rpaths["initial_md"],
+                "claudesec_bin": rpaths["claudesec_bin"],
+                "bridge_sock": rpaths["bridge_sock"],
+            }
+            d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
+                               mode="discuss" if args.discuss else "task",
+                               delegated=bool(args.for_worker) or not claude_model(model),
+                               claudesec_cmd=shlex.quote(rpaths["claudesec_bin"]), remote=True)
+            (d / "task.md").write_text(task + "\n")
+            set_effort(d, effort)
+            host = remote_host
+            target = None
+            cmd = agent.spawn_command(name, model, d, cfg, remote=remote_ctx)
+            window = host.spawn(name, project, cmd).id
+        except BaseException:
+            stop_remote_bridge(HOME, name)
+            cleanup_remote_worker_files(remote_host, name)
+            raise
     else:
         d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
                            mode="discuss" if args.discuss else "task",
@@ -7617,6 +7661,7 @@ def cmd_shelve(args):
                 tmux("kill-window", "-t", w["window"], check=False)
         if is_remote:
             stop_remote_bridge(HOME, name)
+            cleanup_remote_worker_files(host_for(w), name)
         entry = dict(w)
         if place:
             entry["window_place"] = place
@@ -7764,20 +7809,24 @@ def cmd_wake(args):
             install_agy_hooks=(agent.protocol == "agy"),
         )
         start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
-        remote_ctx = {
-            "initial_md": rpaths["initial_md"],
-            "claudesec_bin": rpaths["claudesec_bin"],
-            "bridge_sock": rpaths["bridge_sock"],
-            "bridge_token": bridge_token,
-        }
-        d = prepare_worker(name, cfg, initial, cwd, fresh_log=False, agent=agent, memory=w.get("memory"),
-                           mode=w.get("mode") or "task", delegated=by_cmd,
-                           claudesec_cmd=shlex.quote(rpaths["claudesec_bin"]), remote=True)
-        (d / "exit").unlink(missing_ok=True)
-        set_effort(d, effort or w.get("effort"))
-        cmd = agent.command(name, model, d, cfg, resume=None if fresh_text is not None else sid,
-                            prompt=not quiet, remote=remote_ctx)
-        window = remote_host.spawn(name, cwd, cmd).id
+        try:
+            remote_ctx = {
+                "initial_md": rpaths["initial_md"],
+                "claudesec_bin": rpaths["claudesec_bin"],
+                "bridge_sock": rpaths["bridge_sock"],
+            }
+            d = prepare_worker(name, cfg, initial, cwd, fresh_log=False, agent=agent, memory=w.get("memory"),
+                               mode=w.get("mode") or "task", delegated=by_cmd,
+                               claudesec_cmd=shlex.quote(rpaths["claudesec_bin"]), remote=True)
+            (d / "exit").unlink(missing_ok=True)
+            set_effort(d, effort or w.get("effort"))
+            cmd = agent.command(name, model, d, cfg, resume=None if fresh_text is not None else sid,
+                                prompt=not quiet, remote=remote_ctx)
+            window = remote_host.spawn(name, cwd, cmd).id
+        except BaseException:
+            stop_remote_bridge(HOME, name)
+            cleanup_remote_worker_files(remote_host, name)
+            raise
         with registry() as reg:
             reg["workers"][name].update(window=window, model=model, status="STARTING",
                                         session=sid if agent.external else None)
@@ -8031,6 +8080,9 @@ def cmd_rename(args):
     if old not in workers:
         now_as = resolve(old)
         sys.exit(f"no worker {old}" + (f" (it is called {now_as} now)" if now_as != old else "; see `claudesec status`"))
+    if workers[old].get("host"):
+        sys.exit(f"{old} is a remote worker on {workers[old]['host']}: renaming remote workers is not supported "
+                 "(its remote bridge socket and token are bound to its worker name)")
     if new == old:
         sys.exit(f"{old} is called that already")
     if not NAME_RE.match(new):
@@ -8369,6 +8421,7 @@ def cmd_close(args):
         host_for(w).kill(w["window"])
     if is_remote:
         stop_remote_bridge(HOME, args.name)
+        cleanup_remote_worker_files(host_for(w), args.name)
     for _ in range(20):  # its own children outlive the window by a moment, or for good (nohup)
         try:
             os.kill(holder["pid"], 0) if holder and holder.get("pid") else None
@@ -12365,8 +12418,20 @@ def _normalize_claude_arg_flags(tokens):
 def cmd_host_check(args):
     """Diagnose a remote SSH host's readiness for `claudesec spawn --host`."""
     cfg = config()
-    target, remote_sess = resolve_host_target(args.host, cfg)
-    h = RemoteSessionHost(ssh_target=target, remote_session=remote_sess, control_dir=HOME / "ssh", cs=_SELF_VIEW)
+    hcfg = resolve_host_config(args.host, cfg)
+    target = hcfg["target"]
+    try:
+        h = RemoteSessionHost(
+            ssh_target=target,
+            remote_session=hcfg["tmux_session"],
+            control_dir=HOME / "ssh",
+            cs=_SELF_VIEW,
+            identity_file=hcfg["identity_file"],
+            port=hcfg["port"],
+            ssh_options=hcfg["ssh_options"],
+        )
+    except ValueError as exc:
+        sys.exit(f"host-check {args.host!r}: {exc}")
     res = remote_host_check(h, remote_dir=getattr(args, "dir", None))
     if not res.get("ok") and res.get("error"):
         print(f"host-check {target}: FAILED — {res['error']}")
@@ -12399,7 +12464,10 @@ def cmd_host_check(args):
 
 def cmd_remote_bridge(args):
     """Run the per-worker local UDS RPC bridge server (launched in background by spawn/wake)."""
-    name = args.name
+    try:
+        name = validate_worker_name(args.name)
+    except ValueError as exc:
+        sys.exit(f"remote-bridge: {exc}")
     tok_path = bridge_token_path(HOME, name)
     if not tok_path.is_file():
         sys.exit(f"remote-bridge: missing token file {tok_path}")

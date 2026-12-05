@@ -10,10 +10,15 @@ from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
+import re
+import secrets
 import shlex
 import subprocess
 import time
 from typing import Any, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SSH_TARGET_BAD_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 
 @dataclass
@@ -117,7 +122,13 @@ class TmuxSessionHost:
             base = " ".join(shlex.quote(str(part)) for part in cmd)
         if not env:
             return base
-        prefix = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())
+        parts = []
+        for k, v in env.items():
+            ks = str(k)
+            if not _ENV_KEY_RE.match(ks):
+                raise ValueError(f"invalid environment variable name: {ks!r}")
+            parts.append(f"{ks}={shlex.quote(str(v))}")
+        prefix = " ".join(parts)
         return f"{prefix} {base}".strip()
 
     def spawn(
@@ -289,14 +300,27 @@ class TmuxSessionHost:
 DEFAULT_REMOTE_TMUX_SESSION = "claudesec-remote"
 
 
+def _validate_ssh_target(target: str) -> str:
+    """Validate an SSH target string to prevent option injection (leading '-') or control/whitespace chars."""
+    s = str(target or "").strip()
+    if not s:
+        raise ValueError("ssh_target must not be empty")
+    if s.startswith("-"):
+        raise ValueError(f"invalid ssh_target (must not start with '-'): {s!r}")
+    if _SSH_TARGET_BAD_RE.search(s):
+        raise ValueError(f"invalid ssh_target (contains whitespace or control characters): {s!r}")
+    return s
+
+
 class RemoteSessionHost:
     """SSH ControlMaster + remote tmux implementation of SessionHost.
 
     Runs all tmux operations on a remote SSH host over a multiplexed
     ControlMaster socket stored under `~/.claudesec/ssh/` (mode 0700).
-    All remote shell arguments are strictly escaped via `shlex.quote`, and
-    `send_input` pipes text over stdin to `tmux load-buffer -` to prevent
-    shell escaping corruption or command injection.
+    All remote shell arguments are strictly escaped via `shlex.quote`,
+    `ssh_target` is validated and separated with `--`, and `send_input`
+    pipes text over stdin to a per-call random tmux buffer to prevent
+    shell escaping corruption, command injection, or concurrent buffer races.
     """
 
     backend = "ssh-tmux"
@@ -313,10 +337,11 @@ class RemoteSessionHost:
         connect_timeout: int = 10,
         server_alive_interval: int = 15,
         server_alive_count_max: int = 3,
+        identity_file: Optional[Union[str, Path]] = None,
+        port: Optional[int] = None,
+        ssh_options: Sequence[str] = (),
     ):
-        self.ssh_target = str(ssh_target).strip()
-        if not self.ssh_target:
-            raise ValueError("ssh_target must not be empty")
+        self.ssh_target = _validate_ssh_target(ssh_target)
         self.remote_session = str(remote_session or DEFAULT_REMOTE_TMUX_SESSION).strip()
         self._cs = cs
         self.ssh_bin = ssh_bin
@@ -324,6 +349,19 @@ class RemoteSessionHost:
         self.connect_timeout = int(connect_timeout)
         self.server_alive_interval = int(server_alive_interval)
         self.server_alive_count_max = int(server_alive_count_max)
+        self.identity_file: Optional[str] = None
+        if identity_file:
+            id_path = str(Path(str(identity_file)).expanduser())
+            if id_path.startswith("-") or _SSH_TARGET_BAD_RE.search(id_path):
+                raise ValueError(f"invalid identity_file: {identity_file!r}")
+            self.identity_file = id_path
+        self.port: Optional[int] = None
+        if port is not None:
+            p = int(port)
+            if not (1 <= p <= 65535):
+                raise ValueError(f"invalid ssh port: {port!r}")
+            self.port = p
+        self.ssh_options = tuple(str(o) for o in (ssh_options or ()) if str(o).strip())
         if control_dir is not None:
             self.control_dir = Path(control_dir)
         elif cs is not None and hasattr(cs, "HOME"):
@@ -335,7 +373,8 @@ class RemoteSessionHost:
     @property
     def control_path(self) -> Path:
         """Short, deterministic Unix socket path under `control_dir` (stays well under 104-byte sun_path limit)."""
-        digest = hashlib.sha256(self.ssh_target.encode("utf-8")).hexdigest()[:16]
+        key = f"{self.ssh_target}|{self.port or ''}|{self.identity_file or ''}"
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
         return self.control_dir / f"cm-{digest}.sock"
 
     def ensure_control_dir(self) -> Path:
@@ -346,17 +385,36 @@ class RemoteSessionHost:
             pass
         return self.control_dir
 
-    def ssh_base_args(self, *, extra_opts: Sequence[str] = ()) -> list[str]:
-        self.ensure_control_dir()
-        args = [
-            self.ssh_bin,
-            "-o", "ControlMaster=auto",
-            "-o", f"ControlPath={self.control_path}",
-            "-o", f"ControlPersist={self.control_persist}",
+    def _ssh_conn_opts(self) -> list[str]:
+        opts: list[str] = []
+        if self.identity_file:
+            opts += ["-i", self.identity_file]
+        if self.port is not None:
+            opts += ["-p", str(self.port)]
+        for opt in self.ssh_options:
+            opts += ["-o", opt]
+        return opts
+
+    def ssh_base_args(self, *, extra_opts: Sequence[str] = (), control_master: bool = True) -> list[str]:
+        args = [self.ssh_bin]
+        if control_master:
+            self.ensure_control_dir()
+            args += [
+                "-o", "ControlMaster=auto",
+                "-o", f"ControlPath={self.control_path}",
+                "-o", f"ControlPersist={self.control_persist}",
+            ]
+        else:
+            args += [
+                "-o", "ControlMaster=no",
+                "-o", "ControlPath=none",
+            ]
+        args += [
             "-o", "BatchMode=yes",
             "-o", f"ConnectTimeout={self.connect_timeout}",
             "-o", f"ServerAliveInterval={self.server_alive_interval}",
             "-o", f"ServerAliveCountMax={self.server_alive_count_max}",
+            *self._ssh_conn_opts(),
         ]
         if extra_opts:
             args.extend(extra_opts)
@@ -371,7 +429,7 @@ class RemoteSessionHost:
         timeout: Optional[float] = None,
         extra_opts: Sequence[str] = (),
     ) -> subprocess.CompletedProcess[str]:
-        argv = [*self.ssh_base_args(extra_opts=extra_opts), self.ssh_target, remote_cmd]
+        argv = [*self.ssh_base_args(extra_opts=extra_opts), "--", self.ssh_target, remote_cmd]
         run_kw: dict[str, Any] = {
             "capture_output": True,
             "text": True,
@@ -396,7 +454,8 @@ class RemoteSessionHost:
         if not self.control_path.exists():
             return False
         res = subprocess.run(
-            [self.ssh_bin, "-o", f"ControlPath={self.control_path}", "-O", "check", self.ssh_target],
+            [self.ssh_bin, *self._ssh_conn_opts(), "-o", f"ControlPath={self.control_path}",
+             "-O", "check", "--", self.ssh_target],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
         )
         return res.returncode == 0
@@ -405,7 +464,8 @@ class RemoteSessionHost:
         """Gracefully close the SSH ControlMaster connection and remove any stale socket."""
         if self.control_path.exists():
             subprocess.run(
-                [self.ssh_bin, "-o", f"ControlPath={self.control_path}", "-O", "exit", self.ssh_target],
+                [self.ssh_bin, *self._ssh_conn_opts(), "-o", f"ControlPath={self.control_path}",
+                 "-O", "exit", "--", self.ssh_target],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
             )
             try:
@@ -437,21 +497,21 @@ class RemoteSessionHost:
 
     def ensure_remote_dir(self, path: str, mode: Optional[str] = None) -> None:
         q = shlex.quote(str(path))
-        cmd = f"mkdir -p {q}"
+        cmd = f"umask 077 && mkdir -p {q}"
         if mode:
             cmd += f" && chmod {shlex.quote(mode)} {q}"
         self.run_remote(cmd, check=True, timeout=self.connect_timeout + 5)
 
     def upload_text(self, remote_path: str, content: str, *, mode: str = "0600", dir_mode: str = "0700") -> None:
-        """Write UTF-8 text to `remote_path` via stdin pipe (no shell escaping of content)."""
+        """Atomically write UTF-8 text to `remote_path` via stdin pipe with umask 077 and a unique temp file."""
         rp = str(remote_path)
         parent = os.path.dirname(rp)
-        parts = []
+        parts = ["umask 077"]
         if parent:
             parts.append(f"mkdir -p {shlex.quote(parent)}")
             if dir_mode:
                 parts.append(f"chmod {shlex.quote(dir_mode)} {shlex.quote(parent)}")
-        tmp = f"{rp}.claudesec-tmp"
+        tmp = f"{rp}.claudesec-{secrets.token_hex(8)}.tmp"
         parts.append(
             f"cat > {shlex.quote(tmp)} && chmod {shlex.quote(mode)} {shlex.quote(tmp)} "
             f"&& mv -f {shlex.quote(tmp)} {shlex.quote(rp)}"
@@ -474,12 +534,14 @@ class RemoteSessionHost:
         target: Optional[Sequence[str]] = None,
     ) -> SessionHandle:
         cmd_str = self._format_cmd(cmd, env)
+        # Ensure ~/.local/bin is in PATH inside non-login remote tmux shells (e.g. for `agy`).
+        wrapped_cmd = f'export PATH="$HOME/.local/bin:$PATH"; {cmd_str}'
         q_sess = shlex.quote(self.remote_session)
         q_sess_eq = shlex.quote(f"={self.remote_session}")
         q_sess_target = shlex.quote(f"={self.remote_session}:")
         q_name = shlex.quote(str(name))
         q_cwd = shlex.quote(str(cwd))
-        q_cmd = shlex.quote(cmd_str)
+        q_cmd = shlex.quote(wrapped_cmd)
         remote_script = (
             f"if tmux has-session -t {q_sess_eq} 2>/dev/null; then "
             f"tmux new-window -d -t {q_sess_target} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}; "
@@ -505,20 +567,16 @@ class RemoteSessionHost:
     ) -> None:
         target = self.resolve_worker_pane(_target_id(handle))
         q_target = shlex.quote(target)
-        if bracketed_paste:
-            # Pipe arbitrary text over stdin to `tmux load-buffer -` so Chinese, newlines,
-            # quotes, and shell metacharacters are never interpreted by the remote shell.
-            remote_cmd = (
-                f"tmux load-buffer -b claudesec-send - && "
-                f"tmux paste-buffer -p -d -b claudesec-send -t {q_target}"
-            )
-            self.run_remote(remote_cmd, stdin_text=text, check=True)
-        else:
-            remote_cmd = (
-                f"tmux load-buffer -b claudesec-send - && "
-                f"tmux paste-buffer -d -b claudesec-send -t {q_target}"
-            )
-            self.run_remote(remote_cmd, stdin_text=text, check=True)
+        buf_name = f"claudesec-{secrets.token_hex(6)}"
+        q_buf = shlex.quote(buf_name)
+        paste_flags = "-p -d" if bracketed_paste else "-d"
+        # Pipe arbitrary text over stdin to a per-call unique tmux buffer so Chinese, newlines,
+        # quotes, and shell metacharacters are never interpreted and concurrent sends never collide.
+        remote_cmd = (
+            f"tmux load-buffer -b {q_buf} - && "
+            f"tmux paste-buffer {paste_flags} -b {q_buf} -t {q_target}"
+        )
+        self.run_remote(remote_cmd, stdin_text=text, check=True)
         if submit:
             if submit_delay > 0:
                 time.sleep(submit_delay)
@@ -593,9 +651,13 @@ class RemoteSessionHost:
         return self.resolve_worker_pane(win) if win else None
 
 
+def _ssh_tmux_factory(cs: Any = None) -> SessionHost:
+    raise ValueError("host 'ssh-tmux' requires a per-worker SSH target; use `claudesec spawn --host <target>`")
+
+
 _HOST_FACTORIES: dict[str, Any] = {
     "tmux": TmuxSessionHost,
-    "ssh-tmux": RemoteSessionHost,
+    "ssh-tmux": _ssh_tmux_factory,
 }
 
 

@@ -20,6 +20,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import shlex
@@ -35,6 +36,34 @@ from typing import Any, Callable, Mapping, Optional
 ALLOWED_METHODS = frozenset({"report", "hook", "watch_wait"})
 ALLOWED_HOOK_EVENTS = frozenset({"agent-start", "agent-prompt", "agent-stop", "agent-exit"})
 MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap per RPC request
+WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+DEFAULT_MAX_CONNECTIONS = 32
+DEFAULT_READ_TIMEOUT = 10.0
+
+
+def validate_worker_name(worker: str) -> str:
+    """Ensure `worker` is a safe single path component (no traversal, slashes, or special chars)."""
+    s = str(worker or "")
+    if not WORKER_NAME_RE.match(s):
+        raise ValueError(f"invalid worker name {worker!r}: must match {WORKER_NAME_RE.pattern}")
+    return s
+
+
+def _write_secret_file(path: Path, content: str, mode: int = 0o600) -> None:
+    """Atomically write a secret file with `mode` from creation (no umask race window)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def bridge_dir(home: Path) -> Path:
@@ -46,35 +75,30 @@ def bridge_dir(home: Path) -> Path:
 
 
 def bridge_socket_path(home: Path, worker: str) -> Path:
-    return bridge_dir(home) / f"{worker}.sock"
+    return bridge_dir(home) / f"{validate_worker_name(worker)}.sock"
 
 
 def bridge_token_path(home: Path, worker: str) -> Path:
-    return bridge_dir(home) / f"{worker}.token"
+    return bridge_dir(home) / f"{validate_worker_name(worker)}.token"
 
 
 def bridge_pid_path(home: Path, worker: str) -> Path:
-    return bridge_dir(home) / f"{worker}.pid"
+    return bridge_dir(home) / f"{validate_worker_name(worker)}.pid"
 
 
 def bridge_tunnel_pid_path(home: Path, worker: str) -> Path:
-    return bridge_dir(home) / f"{worker}.tunnel.pid"
+    return bridge_dir(home) / f"{validate_worker_name(worker)}.tunnel.pid"
 
 
 def ensure_bridge_token(home: Path, worker: str, *, rotate: bool = False) -> str:
+    validate_worker_name(worker)
     p = bridge_token_path(home, worker)
     if not rotate and p.exists():
         existing = p.read_text(encoding="utf-8").strip()
         if existing:
             return existing
     token = secrets.token_urlsafe(32)
-    tmp = p.with_suffix(".token.tmp")
-    tmp.write_text(token + "\n", encoding="utf-8")
-    with contextlib.suppress(OSError):
-        os.chmod(tmp, 0o600)
-    tmp.replace(p)
-    with contextlib.suppress(OSError):
-        os.chmod(p, 0o600)
+    _write_secret_file(p, token + "\n", mode=0o600)
     return token
 
 
@@ -85,6 +109,7 @@ def _subprocess_dispatch(
     method: str,
     params: Mapping[str, Any],
     conn: Optional[socket.socket] = None,
+    proc_tracker: Optional[tuple[set[subprocess.Popen[Any]], threading.Lock, threading.Event]] = None,
 ) -> dict[str, Any]:
     """Execute a whitelisted RPC against the local `claudesec` CLI."""
     env = dict(os.environ)
@@ -142,7 +167,7 @@ def _subprocess_dispatch(
         return {"ok": False, "error": f"method not allowed: {method!r}"}
 
     if method == "watch_wait" and conn is not None:
-        return _run_watch_interruptible(argv, env, conn, timeout=timeout)
+        return _run_watch_interruptible(argv, env, conn, timeout=timeout, proc_tracker=proc_tracker)
 
     try:
         proc = subprocess.run(
@@ -166,14 +191,31 @@ def _subprocess_dispatch(
         return {"ok": False, "error": f"local execution failed: {exc}", "returncode": 1}
 
 
+def _terminate_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=3)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=2)
+
+
 def _run_watch_interruptible(
     argv: list[str],
     env: dict[str, str],
     conn: socket.socket,
     *,
     timeout: Optional[float] = None,
+    proc_tracker: Optional[tuple[set[subprocess.Popen[Any]], threading.Lock, threading.Event]] = None,
 ) -> dict[str, Any]:
-    """Run local `claudesec watch` and terminate it promptly if the remote peer disconnects."""
+    """Run local `claudesec watch` and terminate it promptly if the remote peer disconnects or server stops."""
+    if proc_tracker is not None and proc_tracker[2].is_set():
+        return {"ok": False, "error": "bridge stopping", "returncode": 1}
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -182,32 +224,29 @@ def _run_watch_interruptible(
         text=True,
         env=env,
     )
+    if proc_tracker is not None:
+        with proc_tracker[1]:
+            proc_tracker[0].add(proc)
     deadline = (time.monotonic() + timeout) if timeout is not None else None
     try:
         while proc.poll() is None:
+            if proc_tracker is not None and proc_tracker[2].is_set():
+                _terminate_proc(proc)
+                return {"ok": False, "error": "bridge stopping", "returncode": 1}
             if deadline is not None and time.monotonic() >= deadline:
-                proc.terminate()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=3)
-                if proc.poll() is None:
-                    proc.kill()
+                _terminate_proc(proc)
                 return {"ok": False, "error": "watch timed out", "returncode": 124}
-            # Detect client disconnect (EOF on socket) without consuming data.
+            # Detect client disconnect (EOF on socket); consume any unexpected trailing bytes
+            # so a noisy client cannot trigger a 100% CPU MSG_PEEK spin loop.
             try:
                 rlist, _, _ = select.select([conn], [], [], 0.25)
                 if rlist:
-                    peek = conn.recv(1, socket.MSG_PEEK)
-                    if peek == b"":
-                        proc.terminate()
-                        with contextlib.suppress(subprocess.TimeoutExpired):
-                            proc.wait(timeout=3)
-                        if proc.poll() is None:
-                            proc.kill()
+                    chunk = conn.recv(64)
+                    if chunk == b"":
+                        _terminate_proc(proc)
                         return {"ok": False, "error": "client disconnected", "returncode": 1}
             except OSError:
-                proc.terminate()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=3)
+                _terminate_proc(proc)
                 return {"ok": False, "error": "client disconnected", "returncode": 1}
         out, err = proc.communicate(timeout=5)
         return {
@@ -217,11 +256,10 @@ def _run_watch_interruptible(
             "stderr": err,
         }
     finally:
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=2)
+        _terminate_proc(proc)
+        if proc_tracker is not None:
+            with proc_tracker[1]:
+                proc_tracker[0].discard(proc)
 
 
 class _ThreadingUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -241,13 +279,21 @@ class RemoteBridgeServer:
         home: Optional[Path] = None,
         claudesec_bin: Optional[Path] = None,
         dispatch: Optional[Callable[[str, str, Mapping[str, Any]], dict[str, Any]]] = None,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        read_timeout: float = DEFAULT_READ_TIMEOUT,
     ):
-        self.worker = str(worker)
+        self.worker = validate_worker_name(worker)
         self.socket_path = Path(socket_path)
         self.token = str(token)
         self.home = Path(home) if home is not None else self.socket_path.parent.parent
         self.claudesec_bin = Path(claudesec_bin) if claudesec_bin is not None else None
         self._custom_dispatch = dispatch
+        self.max_connections = max(1, int(max_connections))
+        self.read_timeout = float(read_timeout)
+        self._conn_sem = threading.BoundedSemaphore(self.max_connections)
+        self._active_procs: set[subprocess.Popen[Any]] = set()
+        self._procs_lock = threading.Lock()
+        self._stopping = threading.Event()
         self._server: Optional[_ThreadingUnixStreamServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -282,43 +328,67 @@ class RemoteBridgeServer:
             return self._custom_dispatch(self.worker, method, params)
         if self.claudesec_bin is None:
             return {"ok": False, "error": "claudesec_bin not configured"}
-        return _subprocess_dispatch(self.home, self.claudesec_bin, self.worker, method, params, conn=conn)
+        tracker = (self._active_procs, self._procs_lock, self._stopping)
+        return _subprocess_dispatch(
+            self.home, self.claudesec_bin, self.worker, method, params, conn=conn, proc_tracker=tracker
+        )
 
     def _make_handler(self):
         bridge = self
 
         class _Handler(socketserver.StreamRequestHandler):
             def handle(self) -> None:
-                raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
-                if not raw:
+                if not bridge._conn_sem.acquire(blocking=False):
+                    resp = {"ok": False, "error": "too many concurrent connections"}
+                    with contextlib.suppress(OSError):
+                        self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                        self.wfile.flush()
                     return
-                if len(raw) > MAX_REQUEST_BYTES:
-                    resp = {"ok": False, "error": "request too large"}
-                else:
+                try:
+                    self.connection.settimeout(bridge.read_timeout)
                     try:
-                        req = json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError):
-                        resp = {"ok": False, "error": "malformed json"}
+                        raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
+                    except socket.timeout:
+                        resp = {"ok": False, "error": "request read timeout"}
                     else:
-                        try:
-                            resp = bridge.handle_rpc(req, conn=self.connection)
-                        except Exception as exc:
-                            resp = {"ok": False, "error": f"internal error: {exc}"}
-                payload = (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
-                with contextlib.suppress(OSError):
-                    self.wfile.write(payload)
-                    self.wfile.flush()
+                        if not raw:
+                            return
+                        if len(raw) > MAX_REQUEST_BYTES:
+                            resp = {"ok": False, "error": "request too large"}
+                        else:
+                            try:
+                                req = json.loads(raw.decode("utf-8"))
+                            except (UnicodeDecodeError, ValueError):
+                                resp = {"ok": False, "error": "malformed json"}
+                            else:
+                                # Clear read timeout before potentially long-blocking `watch_wait`.
+                                self.connection.settimeout(None)
+                                try:
+                                    resp = bridge.handle_rpc(req, conn=self.connection)
+                                except Exception as exc:
+                                    resp = {"ok": False, "error": f"internal error: {exc}"}
+                    payload = (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
+                    with contextlib.suppress(OSError):
+                        self.wfile.write(payload)
+                        self.wfile.flush()
+                finally:
+                    bridge._conn_sem.release()
 
         return _Handler
 
     def start(self, *, background: bool = True) -> None:
+        self._stopping.clear()
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
             os.chmod(self.socket_path.parent, 0o700)
         if self.socket_path.exists():
             with contextlib.suppress(OSError):
                 self.socket_path.unlink()
-        self._server = _ThreadingUnixStreamServer(str(self.socket_path), self._make_handler())
+        old_umask = os.umask(0o077)
+        try:
+            self._server = _ThreadingUnixStreamServer(str(self.socket_path), self._make_handler())
+        finally:
+            os.umask(old_umask)
         with contextlib.suppress(OSError):
             os.chmod(self.socket_path, 0o600)
         if background:
@@ -331,6 +401,11 @@ class RemoteBridgeServer:
                 self.stop()
 
     def stop(self) -> None:
+        self._stopping.set()
+        with self._procs_lock:
+            procs = list(self._active_procs)
+        for p in procs:
+            _terminate_proc(p)
         if self._server is not None:
             with contextlib.suppress(Exception):
                 self._server.shutdown()
@@ -523,33 +598,50 @@ if __name__ == "__main__":
 # ---------- Remote deployment & tunnel lifecycle ----------
 
 _REMOTE_HOOKS_INSTALLER = r'''
-import json, os, shlex, sys, time
+import fcntl, json, os, shlex, sys, tempfile, time
 from pathlib import Path
 
 shim = shlex.quote(sys.argv[1])
 cfg_dir = Path(os.environ.get("AGY_CONFIG_DIR") or (Path.home() / ".gemini" / "config"))
+cfg_dir.mkdir(parents=True, exist_ok=True)
+lock_path = cfg_dir / ".hooks.json.claudesec.lock"
 path = cfg_dir / "hooks.json"
-old = path.read_text(encoding="utf-8") if path.exists() else ""
-conf = json.loads(old) if old.strip() else {}
-if not isinstance(conf, dict):
-    conf = {}
-spec = {}
-for event, kind in (("SessionStart", "start"), ("PreInvocation", "prompt"), ("Stop", "stop")):
-    cmd = f'[ -z "${{CLAUDESEC_WORKER:-}}" ] || {shim} hook agent-{kind} agy'
-    spec[event] = [{"type": "command", "command": cmd}]
-conf["claudesec-worker"] = spec
-new = json.dumps(conf, indent=2, ensure_ascii=False) + "\n"
-if new != old:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if old:
-        (path.parent / f"{path.name}.bak-claudesec-{int(time.time())}").write_text(old, encoding="utf-8")
-    tmp = path.with_suffix(".claudesec-tmp")
-    tmp.write_text(new, encoding="utf-8")
-    tmp.replace(path)
+
+with open(lock_path, "a+", encoding="utf-8") as lock_f:
+    fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+    try:
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
+        conf = json.loads(old) if old.strip() else {}
+        if not isinstance(conf, dict):
+            conf = {}
+        spec = {}
+        for event, kind in (("SessionStart", "start"), ("PreInvocation", "prompt"), ("Stop", "stop")):
+            cmd = f'[ -z "${{CLAUDESEC_WORKER:-}}" ] || {shim} hook agent-{kind} agy'
+            spec[event] = [{"type": "command", "command": cmd}]
+        conf["claudesec-worker"] = spec
+        new = json.dumps(conf, indent=2, ensure_ascii=False) + "\n"
+        if new != old:
+            if old:
+                bak = path.parent / f"{path.name}.bak-claudesec-{int(time.time())}-{os.getpid()}"
+                bak.write_text(old, encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".hooks.claudesec-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+                    tmp_f.write(new)
+                os.replace(tmp_name, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+    finally:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 '''
 
 
 def remote_worker_paths(remote_home: str, worker: str) -> dict[str, str]:
+    worker = validate_worker_name(worker)
     base = f"{remote_home.rstrip('/')}/.claudesec-remote"
     wdir = f"{base}/{worker}"
     return {
@@ -562,6 +654,20 @@ def remote_worker_paths(remote_home: str, worker: str) -> dict[str, str]:
         "initial_md": f"{wdir}/initial.md",
         "work_dir": f"{base}/work/{worker}",
     }
+
+
+def cleanup_remote_worker_files(host: Any, worker: str) -> None:
+    """Best-effort removal of remote per-worker bridge socket, token, and initial.md."""
+    worker = validate_worker_name(worker)
+    try:
+        rhome = host.remote_home()
+        paths = remote_worker_paths(rhome, worker)
+        targets = " ".join(
+            shlex.quote(paths[k]) for k in ("bridge_sock", "token_file", "initial_md")
+        )
+        host.run_remote(f"rm -f {targets}", check=False, timeout=min(host.connect_timeout + 5, 10))
+    except Exception:
+        pass
 
 
 def deploy_remote_worker_files(
@@ -633,13 +739,12 @@ def start_remote_bridge(
     remote_sock: str,
     token: str,
 ) -> Path:
-    """Start detached local UDS bridge server + SSH -R reverse UDS tunnel for `worker`."""
+    """Start detached local UDS bridge server + dedicated SSH -R reverse UDS tunnel for `worker`."""
+    worker = validate_worker_name(worker)
     stop_remote_bridge(home, worker)
-    # Re-write the token after stop_remote_bridge cleared any stale one.
+    # Re-write the token atomically with 0600 permissions (no umask race).
     tok_path = bridge_token_path(home, worker)
-    tok_path.write_text(token + "\n", encoding="utf-8")
-    with contextlib.suppress(OSError):
-        os.chmod(tok_path, 0o600)
+    _write_secret_file(tok_path, token + "\n", mode=0o600)
 
     local_sock = bridge_socket_path(home, worker)
     env = dict(os.environ)
@@ -667,18 +772,21 @@ def start_remote_bridge(
         stop_remote_bridge(home, worker)
         raise RuntimeError(f"local remote-bridge socket {local_sock} did not appear in time")
 
-    # Remove any stale remote socket and launch SSH -R reverse UDS tunnel.
+    # Remove any stale remote socket and launch a dedicated SSH -R reverse UDS tunnel.
+    # Explicitly disable ControlMaster/ControlPath so killing tunnel_proc immediately tears down the forward.
     host.run_remote(f"rm -f {shlex.quote(remote_sock)}", check=False, timeout=host.connect_timeout + 5)
     tunnel_argv = [
         *host.ssh_base_args(
+            control_master=False,
             extra_opts=(
                 "-N",
                 "-T",
                 "-o", "ExitOnForwardFailure=yes",
                 "-o", "StreamLocalBindUnlink=yes",
                 "-R", f"{remote_sock}:{local_sock}",
-            )
+            ),
         ),
+        "--",
         host.ssh_target,
     ]
     tunnel_proc = subprocess.Popen(
@@ -705,6 +813,12 @@ _HOST_CHECK_SCRIPT = r'''
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 
+home = Path.home()
+local_bin = str(home / ".local" / "bin")
+cur_path = os.environ.get("PATH") or ""
+if local_bin not in cur_path.split(os.pathsep):
+    os.environ["PATH"] = f"{local_bin}{os.pathsep}{cur_path}" if cur_path else local_bin
+
 def tool_ver(cmd):
     p = shutil.which(cmd)
     if not p:
@@ -721,7 +835,6 @@ def tool_ver(cmd):
             pass
     return {"found": True, "path": p, "version": ver}
 
-home = Path.home()
 res = {
     "user": os.environ.get("USER") or "",
     "home": str(home),

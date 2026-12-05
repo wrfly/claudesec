@@ -632,8 +632,6 @@ class Agy(Agent):
             env_parts = [f"CLAUDESEC_WORKER={shlex.quote(name)}"]
             if remote.get("bridge_sock"):
                 env_parts.append(f"CLAUDESEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
-            if remote.get("bridge_token"):
-                env_parts.append(f"CLAUDESEC_BRIDGE_TOKEN={shlex.quote(str(remote['bridge_token']))}")
             env_prefix = " ".join(env_parts) + " "
         else:
             env_prefix = self.env(name)
@@ -648,8 +646,6 @@ class Agy(Agent):
             ]
             if remote.get("bridge_sock"):
                 env_parts.append(f"CLAUDESEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
-            if remote.get("bridge_token"):
-                env_parts.append(f"CLAUDESEC_BRIDGE_TOKEN={shlex.quote(str(remote['bridge_token']))}")
             return (
                 self.command(name, model, d, cfg, remote=remote)
                 + f"; {' '.join(env_parts)} {shim} hook agent-exit {shlex.quote(name)}"

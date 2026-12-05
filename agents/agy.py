@@ -197,12 +197,37 @@ def _agy_tool_detail(name, args):
     return ""
 
 
+_AGY_PLAN_CACHE = {}
+
+
+def _agy_stat_sig(path, with_wal=False):
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not with_wal:
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    wal = path.with_name(path.name + "-wal")
+    try:
+        wst = wal.stat()
+        wsig = (wst.st_ino, wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wsig = (0, 0, 0)
+    return (st.st_ino, st.st_mtime_ns, st.st_size, wsig)
+
+
 def agy_live_plan(sid):
     """Extract live steps (update_steps), latest thinking, and recent tool actions from an agy
-    conversation's transcript.jsonl (with lightweight SQLite fallback)."""
+    conversation's transcript.jsonl (with lightweight SQLite fallback, stat-cached)."""
     result = {"steps": [], "source": "", "thinking": "", "actions": [], "model": "", "step_count": 0}
     path = agy_transcript(sid)
     if path is not None:
+        sig = _agy_stat_sig(path)
+        if sig is not None:
+            cached = _AGY_PLAN_CACHE.get(str(path))
+            if cached and cached[0] == sig:
+                r = cached[1]
+                return {**r, "steps": list(r["steps"]), "actions": list(r["actions"])}
         try:
             text = path.read_text(errors="replace")
         except OSError:
@@ -253,10 +278,20 @@ def agy_live_plan(sid):
             elif etype == "GENERIC" and entry.get("status") == "RUNNING" and actions:
                 actions[-1]["status"] = "RUNNING"
         result["actions"] = actions[-6:]
-        return result
+        if sig is not None:
+            if len(_AGY_PLAN_CACHE) > 64:
+                _AGY_PLAN_CACHE.clear()
+            _AGY_PLAN_CACHE[str(path)] = (sig, result)
+        return {**result, "steps": list(result["steps"]), "actions": list(result["actions"])}
 
     db = agy_conversation_db(sid)
     if db is not None:
+        sig = _agy_stat_sig(db, with_wal=True)
+        if sig is not None:
+            cached = _AGY_PLAN_CACHE.get(str(db))
+            if cached and cached[0] == sig:
+                r = cached[1]
+                return {**r, "steps": list(r["steps"]), "actions": list(r["actions"])}
         conn = None
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
@@ -269,7 +304,11 @@ def agy_live_plan(sid):
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
-    return result
+        if sig is not None:
+            if len(_AGY_PLAN_CACHE) > 64:
+                _AGY_PLAN_CACHE.clear()
+            _AGY_PLAN_CACHE[str(db)] = (sig, result)
+    return {**result, "steps": list(result["steps"]), "actions": list(result["actions"])}
 
 
 def agy_conversation_exists(sid):

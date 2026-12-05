@@ -1057,12 +1057,13 @@ def cmd_start(args):
 DASH_MIN = 110    # window columns below which the secretary keeps the whole window
 DASH_SHARE = 36   # percent of the window the dashboard column takes
 DASH_REFRESH = 3
+DASH_SPEND_REFRESH = 30  # seconds between full spend_today_line() recomputations in dashboard status
 DASH_PANES = ("notices", "queue", "status", "reminders")  # top to bottom (the user, 2026-10-27)
 DASH_SIDE = "right"  # of the secretary; config.json "dashboard_side": "left" puts the column there
 
 WORKER_SIDEBAR_MIN = 110     # window columns below which a worker keeps the whole window
 WORKER_SIDEBAR_SHARE = 32    # percent of the worker window the sidebar takes
-WORKER_SIDEBAR_REFRESH = 2   # seconds between redraws
+WORKER_SIDEBAR_REFRESH = 3   # seconds between redraws
 WORKER_SIDEBAR_ROLE = "worker-sidebar"
 WORKER_MAIN_ROLE = "worker"
 
@@ -1891,26 +1892,72 @@ def still_running(name):
     return False
 
 
+_QUEUE_ASKED_CACHE = {}
+
+
+def _queue_asked_tags():
+    """Tags currently in queue.md's todo/doing sections, cached by queue.md stat signature."""
+    path = HOME / "queue.md"
+    key = str(path)
+    sig = _file_sig(path)
+    if sig is None:
+        _QUEUE_ASKED_CACHE.pop(key, None)
+        return set()
+    cached = _QUEUE_ASKED_CACHE.get(key)
+    if cached and cached[0] == sig:
+        return cached[1]
+    asked = {tag.split()[0] for section, _, tag, _, _ in queue_items(path.read_text())
+             if tag and section in ("todo", "doing")}
+    _QUEUE_ASKED_CACHE[key] = (sig, asked)
+    return asked
+
+
 def to_wrap_up(workers, now=None):
     """Workers done over an hour ago with nothing of theirs in the queue's 待问 / 待答 and nothing
     left running in the background (still_running): for the
     secretary to close or shelve (review-1111, 2026-11-11: windows left open long after their DONE).
     A delegated one is archived by claudesec itself."""
+    candidates = [
+        (name, w) for name, w in workers.items()
+        if w["status"] == "DONE" and not w.get("delegated_by") and w.get("last_report_at")
+    ]
+    if not candidates:
+        return set()
     now = now or dt.datetime.now().astimezone()
-    asked = {tag.split()[0] for section, _, tag, _, _ in queue_items(queue_text())
-             if tag and section in ("todo", "doing")}
+    asked = _queue_asked_tags()
     out = set()
-    for name, w in workers.items():
-        if w["status"] != "DONE" or w.get("delegated_by") or name in asked or not w.get("last_report_at"):
-            continue
-        if still_running(name):
+    for name, w in candidates:
+        if name in asked or still_running(name):
             continue
         if (now - dt.datetime.fromisoformat(w["last_report_at"])).total_seconds() >= WRAP_UP_SECS:
             out.add(name)
     return out
 
 
-def status_blocks(cols, now=None):
+def _cached_spend_today_line(cache, ttl=None):
+    """Throttle spend_today_line() in long-lived dashboard loops; refreshes on TTL or date rollover."""
+    if ttl is None:
+        ttl = DASH_SPEND_REFRESH
+    today_key = dt.date.today().isoformat()
+    now_m = time.monotonic()
+    if cache.get("day") == today_key and (now_m - cache.get("at", -1e9)) < ttl:
+        return cache.get("line", "")
+    line = spend_today_line()
+    cache["day"] = today_key
+    cache["at"] = now_m
+    cache["line"] = line
+    return line
+
+
+def _call_with_buckets(fn, workers, buckets):
+    """Pass pre-fetched session_buckets when supported; falls back cleanly for 1-arg test stubs."""
+    try:
+        return fn(workers, buckets=buckets)
+    except TypeError:
+        return fn(workers)
+
+
+def status_blocks(cols, now=None, *, spend_cache=None):
     """The progress pane: (title bar, blocks, footer). A worker folds to its status line; unfolded
     it adds its last report (the question, for those waiting on the user). Today's spend is the
     footer, on the pane's last row (the user, 2026-10-27)."""
@@ -1918,7 +1965,9 @@ def status_blocks(cols, now=None):
     alive = alive_windows()
     active = {n: w for n, w in workers.items() if w["status"] != "SHELVED"}
     shelved = [n for n, w in workers.items() if w["status"] == "SHELVED"]
-    usage = worker_usage(active)
+    active_sids = {w.get("session") for w in active.values() if w.get("session") and session_countable(w)}
+    buckets = session_buckets(active_sids) if active_sids else {}
+    usage = _call_with_buckets(worker_usage, active, buckets)
     wrapping = to_wrap_up(active)
     rows = []
     for name, w in active.items():
@@ -1951,7 +2000,7 @@ def status_blocks(cols, now=None):
     word_w = max((width(r[4]) for r in rows), default=0)
     tok_w = max((len(usage_word(r[8])) for r in rows), default=0)
     model_w = max((width(r[9]) for r in rows), default=0)
-    moneys = worker_moneys(active)
+    moneys = _call_with_buckets(worker_moneys, active, buckets)
     money_w = max((width(m) for m in moneys.values()), default=0)
     for i, (group, _, name, mark, word, color, summary, age, use, model) in enumerate(rows):
         if i and group != rows[i - 1][0]:
@@ -1973,7 +2022,7 @@ def status_blocks(cols, now=None):
         lines = wrap(segs, cols, cols - 2)
         blocks += [fixed([]), foldable(("shelved",), [lines[0]] + [[("", "  ")] + l for l in lines[1:]],
                                        fit(segs, cols))]
-    spend = spend_today_line()
+    spend = _cached_spend_today_line(spend_cache) if spend_cache is not None else spend_today_line()
     return title, blocks, [[(DIM, cut(spend, cols))]] if spend else []
 
 
@@ -2099,6 +2148,27 @@ def dash_input(data, page):
     return scroll, clicks, everything
 
 
+def _file_sig(path):
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _dash_pane_sig(what):
+    """Lightweight state signature for file-backed dashboard panes so unchanged ticks skip
+    re-parsing and re-rendering. Returns None for panes that always refresh (status)."""
+    if what == "queue":
+        return (_file_sig(HOME / "queue.md"), _file_sig(HOME / "queue-meta.json"),
+                _file_sig(HOME / "config.json"), int(time.time() // 60))
+    if what == "notices":
+        return (_file_sig(HOME / "notices.md"), _file_sig(HOME / "config.json"))
+    if what == "reminders":
+        return (_file_sig(HOME / "reminders.json"), _file_sig(HOME / "config.json"))
+    return None
+
+
 def show_dashboard(what):
     """The loop in a dashboard pane: redraw when the content or the pane size changes, scroll
     on the wheel and keys, fold and unfold on clicks, go to a worker's window when its unfolded
@@ -2117,6 +2187,8 @@ def show_dashboard(what):
     # own screen (nothing piles up in tmux's history), no cursor, clicks and the wheel as SGR reports
     sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
     top, opened, shown, content, due, sec = 0, set(), None, None, 0, None
+    spend_cache, last_sig, dirty = {}, None, True
+    body, keys, lines, rowmap = [], [], [], []
     code, reload, relaid = code_stamp(), False, False
     try:
         while True:
@@ -2134,30 +2206,44 @@ def show_dashboard(what):
                     stamp = tmux("show-options", "-pqv", "-t", me, "@claudesec-layout", check=False).strip()
                     if stamp and stamp != dash_layout(config()):
                         tmux("run-shell", "-b", f"{hook_cmd()} dashboard layout", check=False)
-                try:
-                    content = (size, *{"queue": queue_blocks, "notices": notices_blocks,
-                                        "reminders": reminders_blocks}.get(what, status_blocks)(size.columns - 1))
-                except Exception as e:  # a half-written file, a bad entry: show it, try again
-                    content = (size, [(REV, tr(f" 读状态出错，{DASH_REFRESH} 秒后重试 ",
-                                                f" Can't read the state; again in {DASH_REFRESH}s "))],
-                               [fixed([("", repr(e))])])
+                sig = _dash_pane_sig(what)
+                if content is None or content[0] != size or sig is None or sig != last_sig:
+                    try:
+                        if what in ("queue", "notices", "reminders"):
+                            builder = {"queue": queue_blocks, "notices": notices_blocks,
+                                       "reminders": reminders_blocks}[what]
+                            content = (size, *builder(size.columns - 1))
+                        else:
+                            content = (size, *status_blocks(size.columns - 1, spend_cache=spend_cache))
+                        last_sig = sig
+                    except Exception as e:  # a half-written file, a bad entry: show it, try again
+                        content = (size, [(REV, tr(f" 读状态出错，{DASH_REFRESH} 秒后重试 ",
+                                                    f" Can't read the state; again in {DASH_REFRESH}s "))],
+                                   [fixed([("", repr(e))])])
+                        last_sig = None
+                    dirty = True
                 due = time.monotonic() + DASH_REFRESH
-            body, keys = unfold(content[2], opened)
-            lines, top, rowmap = dash_view(content[1], body, size.lines, top, content[3] if len(content) > 3 else ())
-            frame = "\x1b[K\r\n".join(paint(fit(line, size.columns - 1)) for line in lines)
-            if frame != shown:
-                sys.stdout.write("\x1b[H" + frame + "\x1b[K\x1b[J")
-                sys.stdout.flush()
-                shown = frame
+            if dirty:
+                body, keys = unfold(content[2], opened)
+                lines, top, rowmap = dash_view(content[1], body, size.lines, top, content[3] if len(content) > 3 else ())
+                frame = "\x1b[K\r\n".join(paint(fit(line, size.columns - 1)) for line in lines)
+                if frame != shown:
+                    sys.stdout.write("\x1b[H" + frame + "\x1b[K\x1b[J")
+                    sys.stdout.flush()
+                    shown = frame
+                dirty = False
             ready, _, _ = select.select([fd, wake] if saved else [wake], [], [], max(0.0, due - time.monotonic()))
             if wake in ready:
                 os.read(wake, 512)
+                dirty = True
             if fd not in ready:
                 continue
             data = os.read(fd, 4096)
             if not data:
                 return
             scroll, clicks, everything = dash_input(data, max(1, size.lines - 3))
+            if scroll or clicks or everything:
+                dirty = True
             top += scroll
             every = {key for key, _, _ in content[2] if key}
             for row in clicks:
@@ -2335,15 +2421,24 @@ def _claude_tool_detail(name, inp):
     return ""
 
 
+_CLAUDE_PLAN_CACHE = {}
+
+
 def claude_live_plan(sid):
     """Extract live steps (TodoWrite / TaskCreate / TaskUpdate) and recent tool actions from a
-    Claude Code session transcript JSONL."""
+    Claude Code session transcript JSONL (cached by transcript stat signature)."""
     result = {"steps": [], "source": "", "thinking": "", "actions": []}
     if not sid:
         return result
     path = transcript(sid)
     if path is None:
         return result
+    sig = _file_sig(path)
+    if sig is not None:
+        cached = _CLAUDE_PLAN_CACHE.get(str(path))
+        if cached and cached[0] == sig:
+            r = cached[1]
+            return {**r, "steps": list(r["steps"]), "actions": list(r["actions"])}
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -2431,7 +2526,11 @@ def claude_live_plan(sid):
         result["steps"] = [tasks[tid] for tid in task_order if tid in tasks]
         result["source"] = "TaskCreate"
     result["actions"] = actions[-6:]
-    return result
+    if sig is not None:
+        if len(_CLAUDE_PLAN_CACHE) > 64:
+            _CLAUDE_PLAN_CACHE.clear()
+        _CLAUDE_PLAN_CACHE[str(path)] = (sig, result)
+    return {**result, "steps": list(result["steps"]), "actions": list(result["actions"])}
 
 
 def log_and_task_plan(name):
@@ -2564,8 +2663,10 @@ def worker_sidebar_blocks(name, cols, git_cache=None):
     if raw_model == "default" and plan.get("model"):
         raw_model = str(plan["model"])
     elapsed = ago(w.get("started_at")) if w.get("started_at") else ""
-    use = worker_usage({name: w}).get(name)
-    money_str = worker_moneys({name: w}).get(name) or ""
+    sid = w.get("session")
+    buckets = session_buckets({sid}) if (sid and session_countable(w)) else {}
+    use = _call_with_buckets(worker_usage, {name: w}, buckets).get(name)
+    money_str = _call_with_buckets(worker_moneys, {name: w}, buckets).get(name) or ""
     tok_parts = []
     if use:
         u_word = usage_word(use)
@@ -6325,7 +6426,7 @@ def follow_conversation(w, cwd, old=None):
 def worker_busy(name, w):
     """Mid-turn, or (Claude Code) waiting on background tasks: not to be stopped."""
     if is_external(w):
-        return agent_running(w) and (HOME / "workers" / name / "busy").exists()
+        return (HOME / "workers" / name / "busy").exists() and agent_running(w)
     holder = live_holder(w.get("session"))
     return bool(holder) and session_status(holder)[0] in WORKING
 
@@ -6667,34 +6768,113 @@ def record_countable(meta):
     return bool(agent and agent.has_usage)
 
 
+_PROJECT_JSONL_CACHE = {}   # project_subdir_str -> (mtime_ns, {sid: Path})
+_TRANSCRIPT_MAP_CACHE = {}    # projects_dir_str -> (dir_sig_tuple, {sid: Path})
+_USAGE_JSON_CACHE = {}        # usage_json_str -> ((ino, mtime_ns, size), dict)
+_HISTORY_FILE_CACHE = {}      # history_md_str -> ((ino, mtime_ns, size), (sid, worker) | None)
+
+
+def _transcript_map(cdir):
+    """Map {session_id: Path} across `cdir/projects/*/*.jsonl` in a single pass, caching each
+    project subdir by its mtime_ns so unchanged directories are never re-scanned."""
+    projects = cdir / "projects"
+    key = str(projects)
+    dir_sigs = []
+    per_dir = []
+    try:
+        with os.scandir(projects) as it:
+            subdirs = sorted((e for e in it if e.is_dir()), key=lambda e: e.name)
+    except OSError:
+        return {}
+    for d in subdirs:
+        try:
+            mtime_ns = d.stat().st_mtime_ns
+        except OSError:
+            continue
+        dir_sigs.append((d.path, mtime_ns))
+        cached = _PROJECT_JSONL_CACHE.get(d.path)
+        if cached and cached[0] == mtime_ns:
+            per_dir.append(cached[1])
+            continue
+        found = {}
+        try:
+            with os.scandir(d.path) as fit:
+                for f in fit:
+                    if f.name.endswith(".jsonl"):
+                        found[f.name[:-6]] = Path(f.path)
+        except OSError:
+            pass
+        _PROJECT_JSONL_CACHE[d.path] = (mtime_ns, found)
+        per_dir.append(found)
+    sig_tuple = tuple(dir_sigs)
+    prev = _TRANSCRIPT_MAP_CACHE.get(key)
+    if prev and prev[0] == sig_tuple:
+        return prev[1]
+    merged = {}
+    for dmap in per_dir:
+        merged.update(dmap)
+    _TRANSCRIPT_MAP_CACHE[key] = (sig_tuple, merged)
+    return merged
+
+
+def _load_usage_cache(path):
+    """Read usage.json with an in-memory stat cache so repeated calls avoid re-parsing JSON."""
+    key = str(path)
+    sig = _file_sig(path)
+    if sig is None:
+        _USAGE_JSON_CACHE.pop(key, None)
+        return {}
+    cached = _USAGE_JSON_CACHE.get(key)
+    if cached and cached[0] == sig:
+        return cached[1]
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    _USAGE_JSON_CACHE[key] = (sig, data)
+    return data
+
+
 def session_buckets(sids):
     """{session id: {hour|model|speed: [USAGE_PARTS]}} over each session's transcript (Claude Code
     jsonl + subagents, or agy SQLite DB); None for one with no transcript. Cached in usage.json."""
+    if not sids:
+        return {}
     path = HOME / "usage.json"
-    try:
-        cache = json.loads(path.read_text())
-    except (OSError, ValueError):
-        cache = {}
+    cache = _load_usage_cache(path)
+    cdir = claude_dir()
+    tmap = _transcript_map(cdir)
+    has_agy_db = "agy_conversation_db" in globals()
     out, changed = {}, False
     for sid in sids:
-        main = transcript(sid)
+        main = tmap.get(sid)
         if main:
             merged = {}
-            for f in [main, *sorted((main.parent / sid / "subagents").glob("*.jsonl"))]:
+            sub_dir = main.parent / sid / "subagents"
+            files = [main, *sorted(sub_dir.glob("*.jsonl"))] if sub_dir.is_dir() else [main]
+            for f in files:
                 with contextlib.suppress(OSError):
-                    seen = file_usage(f, cache.get(str(f)))
-                    changed |= seen != cache.get(str(f))
-                    cache[str(f)] = seen
+                    fkey = str(f)
+                    prev = cache.get(fkey)
+                    seen = file_usage(f, prev)
+                    if seen != prev:
+                        changed = True
+                        cache[fkey] = seen
                     for key, v in seen["buckets"].items():
                         merged[key] = [t + u for t, u in zip(merged.get(key, [0] * USAGE_PARTS), v)]
             out[sid] = merged
             continue
-        db = agy_conversation_db(sid) if "agy_conversation_db" in globals() else None
+        db = agy_conversation_db(sid) if has_agy_db else None
         if db:
             with contextlib.suppress(OSError):
-                seen = agy_db_buckets(db, cache.get(str(db)))
-                changed |= seen != cache.get(str(db))
-                cache[str(db)] = seen
+                dkey = str(db)
+                prev = cache.get(dkey)
+                seen = agy_db_buckets(db, prev)
+                if seen != prev:
+                    changed = True
+                    cache[dkey] = seen
                 out[sid] = {k: list(v) for k, v in (seen.get("buckets") or {}).items()}
                 continue
         out[sid] = None
@@ -6703,6 +6883,9 @@ def session_buckets(sids):
         with contextlib.suppress(OSError):
             tmp.write_text(json.dumps(cache))
             os.replace(tmp, path)
+            sig = _file_sig(path)
+            if sig is not None:
+                _USAGE_JSON_CACHE[str(path)] = (sig, cache)
     return out
 
 
@@ -6738,19 +6921,41 @@ def managed_sessions():
     their history files). A subagent's transcript sits under its session and counts with it.
     Cursor workers have no transcript here and aren't counted."""
     out = {}
-    with contextlib.suppress(OSError, ValueError):
-        for path in (HOME / "history").glob("*/*.md"):
-            text = path.read_text()
-            if not text.startswith("---\n"):
-                continue
-            meta = {}
-            for line in text.split("\n---\n", 1)[0].splitlines()[1:]:
-                key, _, value = line.partition(": ")
-                with contextlib.suppress(ValueError):
-                    meta[key] = json.loads(value)
-            if meta.get("session") and meta.get("worker") not in (None, "subagent") \
-                    and record_countable(meta):
-                out[meta["session"]] = meta["worker"]
+    hist_root = HOME / "history"
+    with contextlib.suppress(OSError):
+        with os.scandir(hist_root) as day_it:
+            for day_entry in day_it:
+                if not day_entry.is_dir():
+                    continue
+                with contextlib.suppress(OSError):
+                    with os.scandir(day_entry.path) as file_it:
+                        for f in file_it:
+                            if not f.name.endswith(".md"):
+                                continue
+                            try:
+                                st = f.stat()
+                                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                            except OSError:
+                                continue
+                            cached = _HISTORY_FILE_CACHE.get(f.path)
+                            if cached and cached[0] == sig:
+                                pair = cached[1]
+                            else:
+                                pair = None
+                                with contextlib.suppress(OSError, ValueError):
+                                    text = Path(f.path).read_text()
+                                    if text.startswith("---\n"):
+                                        meta = {}
+                                        for line in text.split("\n---\n", 1)[0].splitlines()[1:]:
+                                            key, _, value = line.partition(": ")
+                                            with contextlib.suppress(ValueError):
+                                                meta[key] = json.loads(value)
+                                        if meta.get("session") and meta.get("worker") not in (None, "subagent") \
+                                                and record_countable(meta):
+                                            pair = (meta["session"], meta["worker"])
+                                _HISTORY_FILE_CACHE[f.path] = (sig, pair)
+                            if pair:
+                                out[pair[0]] = pair[1]
     for name, w in read_registry()[1].items():
         if w.get("session") and session_countable(w):
             out[w["session"]] = name
@@ -6795,9 +7000,9 @@ PRICES = {
 }
 
 
-def price_of(model, speed="standard"):
+def price_of(model, speed="standard", *, prices=None):
     """The price row for a model and speed, or None when it isn't priced."""
-    table = {**PRICES, **(config().get("prices") or {})}
+    table = prices if prices is not None else {**PRICES, **(config().get("prices") or {})}
     hits = [k for k in table if not k.endswith(" fast") and (model == k or model.startswith(k + "-"))]
     if not hits:
         return None
@@ -6805,9 +7010,9 @@ def price_of(model, speed="standard"):
     return table.get(f"{best} fast") if speed == "fast" else table[best]
 
 
-def cost_of(parts, model, speed="standard"):
+def cost_of(parts, model, speed="standard", *, prices=None):
     """USD for USAGE_PARTS token counts, or None when the model isn't priced."""
-    price = price_of(model, speed)
+    price = price_of(model, speed, prices=prices)
     return None if price is None else sum(n * p for n, p in zip(parts, price)) / 1e6
 
 
@@ -6825,11 +7030,23 @@ def usage_by_owner(since=None, until=None):
     return out
 
 
-def worker_usage(workers):
+def worker_usage(workers, *, buckets=None):
     """{worker name: usage or None}: None for agents without readable transcripts (Cursor, Codex)
     and one whose session isn't known yet."""
     sids = {n: w.get("session") for n, w in workers.items() if w.get("session") and session_countable(w)}
-    usage = session_usage(set(sids.values()))
+    if buckets is None:
+        usage = session_usage(set(sids.values()))
+    else:
+        usage = {}
+        for sid in set(sids.values()):
+            b = buckets.get(sid)
+            if b is None:
+                usage[sid] = None
+            else:
+                total = [0] * USAGE_PARTS
+                for v in b.values():
+                    total = [t + u for t, u in zip(total, v)]
+                usage[sid] = [total[0], total[1] + total[2], total[3], total[4]]
     return {n: usage.get(sids.get(n)) for n in workers}
 
 
@@ -6842,11 +7059,13 @@ def short_count(n):
     return str(n)
 
 
-def worker_cost(workers, since=None, until=None):
+def worker_cost(workers, since=None, until=None, *, buckets=None):
     """{worker name: USD spent, or None}: None for agents without readable transcripts, one with no
     session yet, or one whose tokens are all on unpriced models."""
     sids = {n: w.get("session") for n, w in workers.items() if w.get("session") and session_countable(w)}
-    buckets = session_buckets(set(sids.values()))
+    if buckets is None:
+        buckets = session_buckets(set(sids.values()))
+    prices = {**PRICES, **(config().get("prices") or {})}
     out = {}
     for name in workers:
         total = None
@@ -6854,7 +7073,7 @@ def worker_cost(workers, since=None, until=None):
             if not in_period(key, since, until):
                 continue
             _, model, speed = key.split("|")
-            usd = cost_of(v, model, speed)
+            usd = cost_of(v, model, speed, prices=prices)
             if usd is not None:
                 total = (total or 0) + usd
         out[name] = total
@@ -6897,8 +7116,9 @@ def spend_today_line(blocking_quota=False):
     today = dt.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
     per_owner = {}
     tot_inp = tot_w = tot_read = tot_out = 0
+    prices = {**PRICES, **(config().get("prices") or {})}
     for owner, per in usage_by_owner(since=today).items():
-        costs = [cost_of(v, *k.split("|")) for k, v in per.items()]
+        costs = [cost_of(v, *k.split("|"), prices=prices) for k, v in per.items()]
         per_owner[owner] = sum(c for c in costs if c is not None)
         for v in per.values():
             tot_inp += v[0]
@@ -6925,14 +7145,17 @@ def spend_today_line(blocking_quota=False):
     return " · ".join(parts)
 
 
-def worker_moneys(workers):
+def worker_moneys(workers, *, buckets=None):
     """{name: $ column}: today's spend (the user, 2026-10-26: a worker's lifetime total read as
     today's), or, for one with a budget, its spend against the budget, which counts it all.
     `claudesec cost` has the totals."""
     today = dt.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
-    spent_today = worker_cost(workers, since=today)
+    if buckets is None:
+        sids = {w.get("session") for w in workers.values() if w.get("session") and session_countable(w)}
+        buckets = session_buckets(sids) if sids else {}
+    spent_today = worker_cost(workers, since=today, buckets=buckets)
     budgeted = {n: w for n, w in workers.items() if w.get("budget_usd")}
-    spent_all = worker_cost(budgeted) if budgeted else {}
+    spent_all = worker_cost(budgeted, buckets=buckets) if budgeted else {}
     return {n: money_word(spent_all.get(n), w["budget_usd"]) if n in budgeted else money_word(spent_today.get(n))
             for n, w in workers.items()}
 
@@ -8437,8 +8660,10 @@ def print_workers(focus, workers):
     remote_alive_cache = {}
     rows = [("", "worker", *tr(("模型", "状态", "距今", "token", "$今天", "最近", "等你？"),
                                ("model", "status", "ago", "tokens", "$ today", "latest", "you?")))]
-    usage = worker_usage(workers)
-    moneys = worker_moneys(workers)
+    sids = {w.get("session") for w in workers.values() if w.get("session") and session_countable(w)}
+    buckets = session_buckets(sids) if sids else {}
+    usage = _call_with_buckets(worker_usage, workers, buckets)
+    moneys = _call_with_buckets(worker_moneys, workers, buckets)
     wrapping = to_wrap_up(workers)
     wrong = []
     for name, w in workers.items():

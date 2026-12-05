@@ -6,6 +6,7 @@ behind a single symmetrical interface instead of scattering `if secretary_agent(
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 
@@ -87,7 +88,7 @@ class ClaudeCodeSecretaryRuntime:
 
     def build_env(self, cfg: Mapping[str, Any]) -> dict[str, str]:
         if self._cs is not None:
-            return dict(self._cs.secretary_env(cfg))
+            return dict(self._cs.secretary_env())
         return {"CLAUDESEC_SECRETARY": "1"}
 
     def run_loop(
@@ -99,9 +100,14 @@ class ClaudeCodeSecretaryRuntime:
     ) -> Any:
         if self._cs is None:
             raise RuntimeError("ClaudeCodeSecretaryRuntime requires bound claudesec module to run_loop")
-        return self._cs._run_claude_secretary_impl(
-            new=new, extra_args=extra_args, wait_pids=wait_pids, replace=replace
+        args = SimpleNamespace(
+            new=new,
+            replace=replace,
+            secretary_agent=self.name,
+            wait_pid=list(wait_pids),
+            extra_args=list(extra_args),
         )
+        return self._cs.run_secretary(args)
 
     def deliver_event(
         self,
@@ -118,7 +124,7 @@ class ClaudeCodeSecretaryRuntime:
         if wake_policy == "silent_batch":
             # PROGRESS goes to progress-inbox.jsonl (picked up on UserPromptSubmit)
             return None
-        return self._cs.raise_alert_file(text)
+        return self._cs.raise_alert_file(text, key=key)
 
     def inject_turn_context(self, items: Sequence[str]) -> dict[str, Any]:
         parts = [str(x) for x in items if x]
@@ -170,7 +176,8 @@ class AgySecretaryRuntime:
         extra_args: Sequence[str] = (),
     ) -> list[str]:
         if self._cs is not None:
-            return list(self._cs.agy_secretary_argv(cfg, resume=resume, extra_args=extra_args))
+            _exe, argv = self._cs.agy_secretary_argv(cfg, sid=resume, extra_args=extra_args)
+            return list(argv)
         cmd = ["agy"]
         if resume:
             cmd += ["--resume", resume]
@@ -179,7 +186,7 @@ class AgySecretaryRuntime:
 
     def build_env(self, cfg: Mapping[str, Any]) -> dict[str, str]:
         if self._cs is not None:
-            return dict(self._cs.agy_secretary_env(cfg))
+            return dict(self._cs.agy_secretary_env())
         return {"CLAUDESEC_SECRETARY": "1"}
 
     def run_loop(
@@ -191,9 +198,14 @@ class AgySecretaryRuntime:
     ) -> Any:
         if self._cs is None:
             raise RuntimeError("AgySecretaryRuntime requires bound claudesec module to run_loop")
-        return self._cs.run_agy_secretary(
-            new=new, extra_args=extra_args, wait_pids=wait_pids, replace=replace
+        args = SimpleNamespace(
+            new=new,
+            replace=replace,
+            secretary_agent=self.name,
+            wait_pid=list(wait_pids),
+            extra_args=list(extra_args),
         )
+        return self._cs.run_agy_secretary(args, self._cs.config())
 
     def deliver_event(
         self,
@@ -217,8 +229,8 @@ class AgySecretaryRuntime:
         if not parts:
             return {}
         if self._cs is not None and hasattr(self._cs, "agy_inject_steps"):
-            return {"injectSteps": self._cs.agy_inject_steps("\n\n".join(parts))}
-        return {"injectSteps": [{"type": "text", "text": p} for p in parts]}
+            return self._cs.agy_inject_steps(*parts)
+        return {"injectSteps": [{"systemMessage": {"systemMessage": p}} for p in parts]}
 
     def idle_since(self) -> Optional[float]:
         if self._cs is None:

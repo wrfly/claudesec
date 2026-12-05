@@ -180,11 +180,13 @@ def check_acl(
 
 def doorbell_path(event_home: Path) -> Path:
     """Unix datagram socket path for `event_home`, staying safely under the 108-byte AF_UNIX limit."""
-    candidate = Path(event_home) / ".umb.doorbell.sock"
+    resolved = Path(event_home).resolve()
+    candidate = resolved / ".umb.doorbell.sock"
     if len(str(candidate).encode("utf-8")) < 100:
         return candidate
-    digest = hashlib.sha256(str(Path(event_home).resolve()).encode("utf-8")).hexdigest()[:20]
-    return Path(tempfile.gettempdir()) / f"claudesec-db-{digest}.sock"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:20]
+    return Path(tempfile.gettempdir()) / f"claudesec-db-{uid}-{digest}.sock"
 
 
 def ring_doorbell(event_home: Path) -> bool:
@@ -218,15 +220,21 @@ class DoorbellListener:
     def __enter__(self) -> "DoorbellListener":
         if not hasattr(socket, "AF_UNIX"):
             return self
+        s: Optional[socket.socket] = None
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(OSError):
                 self._path.unlink()
             s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             s.bind(str(self._path))
+            with contextlib.suppress(OSError):
+                os.chmod(self._path, 0o600)
             s.setblocking(False)
             self._sock = s
         except OSError:
+            if s is not None:
+                with contextlib.suppress(OSError):
+                    s.close()
             self._sock = None
         return self
 

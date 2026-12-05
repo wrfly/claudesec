@@ -99,12 +99,19 @@ class SecretaryRuntimeTests(unittest.TestCase):
         self.cs.lang.cache_clear()
         self.tmp.cleanup()
 
-    def test_claude_and_agy_runtimes_conform_and_dispatch(self):
+    def test_claude_and_agy_runtimes_real_cs_signatures(self):
+        cfg = self.cs.config()
         rt_claude = self.cs.secretary_runtime("claude")
         self.assertIsInstance(rt_claude, self.cs.SecretaryRuntime)
         self.assertTrue(rt_claude.is_claude_code)
         self.assertFalse(rt_claude.uses_event_queue)
         self.assertEqual(rt_claude.ask_user_gate(), "AskUserQuestion")
+        # Real cs.secretary_env() (0-arg)
+        c_env = rt_claude.build_env(cfg)
+        self.assertEqual(c_env.get("CLAUDE_CODE_DISABLE_AGENT_VIEW"), "1")
+        # Real cs.raise_alert_file(text, key=...)
+        rt_claude.deliver_event("keyed alert", key="k-1")
+        self.assertTrue((self.home / "alerts" / "k-1.txt").exists())
         ctx = rt_claude.inject_turn_context(["hello", "world"])
         self.assertEqual(ctx["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
         self.assertIn("hello\n\nworld", ctx["hookSpecificOutput"]["additionalContext"])
@@ -114,6 +121,30 @@ class SecretaryRuntimeTests(unittest.TestCase):
         self.assertFalse(rt_agy.is_claude_code)
         self.assertTrue(rt_agy.uses_event_queue)
         self.assertEqual(rt_agy.ask_user_gate(), "ask_question")
+        # Real cs.agy_secretary_env() (0-arg)
+        a_env = rt_agy.build_env(cfg)
+        self.assertEqual(a_env.get("CLAUDESEC_SECRETARY_AGENT"), "agy")
+        # Real cs.agy_secretary_argv(cfg, sid=...) returning (exe, argv)
+        orig_which = self.cs.shutil.which
+        self.cs.shutil.which = lambda name: "/usr/bin/agy" if name == "agy" else orig_which(name)
+        try:
+            argv = rt_agy.start_cmd(cfg, resume="sid-99", extra_args=("--foo",))
+        finally:
+            self.cs.shutil.which = orig_which
+        self.assertEqual(argv[0], "/usr/bin/agy")
+        self.assertIn("--resume", argv)
+        self.assertIn("sid-99", argv)
+        self.assertIn("--foo", argv)
+        # Real cs.agy_inject_steps(*parts): must NOT double-nest {"injectSteps": {"injectSteps": ...}}
+        injected = rt_agy.inject_turn_context(["part A", "part B"])
+        self.assertIn("injectSteps", injected)
+        self.assertIsInstance(injected["injectSteps"], list)
+        self.assertIn("systemMessage", injected["injectSteps"][0])
+        self.assertIn("part A", injected["injectSteps"][0]["systemMessage"]["systemMessage"])
+        # Standalone fallback (cs=None) matches agy systemMessage format too
+        standalone_agy = self.cs.AgySecretaryRuntime(cs=None)
+        fb = standalone_agy.inject_turn_context(["hello"])
+        self.assertEqual(fb, {"injectSteps": [{"systemMessage": {"systemMessage": "hello"}}]})
 
     def test_path_b_direct_api_runtime_contract_and_delivery(self):
         received = []
@@ -185,6 +216,22 @@ class UmbAndWatchTests(unittest.TestCase):
         self.assertEqual(blob_path.read_text(encoding="utf-8"), big_text)
         self.assertLess(len(big["text"].encode("utf-8")), 4096)
         self.assertIn(str(blob_path), big["text"])
+
+        # null config value for umb_blob_offload_bytes must not raise TypeError
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "en", "secretary_agent": "agy", "umb_blob_offload_bytes": None
+        }))
+        self.cs.record_event("safe after null config")
+
+        # prune_events cleans up expired acked event AND its offloaded blob file
+        big["status"] = "acked"
+        self.cs.write_event(big)
+        ev_file = self.cs.events_root() / f"{big['id']:06d}.json"
+        old = time.time() - self.cs.EVENT_KEEP_SECS - 120
+        os.utime(ev_file, (old, old))
+        self.cs.prune_events()
+        self.assertFalse(ev_file.exists())
+        self.assertFalse(blob_path.exists())
 
     def test_doorbell_wakes_wait_event_without_1s_polling(self):
         def producer():
@@ -300,6 +347,22 @@ class UmbAndWatchTests(unittest.TestCase):
             "messagingSocketPath": str(sock_path),
         }
 
+        # Default (umb_claude_uds unset / False): must keep tmux paste and NOT touch UDS
+        pasted_default = []
+        self.cs.tmux = lambda *args, check=True, timeout=None: (pasted_default.append(args), "")[1]
+        orig_run = self.cs.subprocess.run
+        self.cs.subprocess.run = lambda *a, **kw: SimpleNamespace(returncode=0, stdout="")
+        try:
+            how_default = self.cs.send_text("ccw", {"window": "@1", "agent": "claude", "session": "sid-cc-1"}, "default paste")
+        finally:
+            self.cs.subprocess.run = orig_run
+        self.assertEqual(how_default, "pasted")
+        self.assertEqual(received_frames, [])
+
+        # Opt-in (umb_claude_uds: True): sends auth + message frames over UDS
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "en", "secretary_agent": "agy", "umb_claude_uds": True
+        }))
         how = self.cs.send_text("ccw", {"window": "@1", "agent": "claude", "session": "sid-cc-1"}, "please run tests")
         t.join(timeout=2.0)
         srv.close()
@@ -311,7 +374,7 @@ class UmbAndWatchTests(unittest.TestCase):
         self.assertEqual(received_frames[1]["from"], "secretary")
         self.assertIn("please run tests", received_frames[1]["text"])
 
-        # Now simulate dead socket -> must fall back to tmux paste cleanly
+        # Opt-in with dead socket -> falls back cleanly to tmux paste
         pasted = []
         self.cs.tmux = lambda *args, check=True, timeout=None: (pasted.append(args), "")[1]
         orig_run = self.cs.subprocess.run
@@ -441,6 +504,79 @@ class RouterAndCircuitBreakerTests(unittest.TestCase):
         )
         self.assertEqual(d_quota.agent, "codex")
         self.assertEqual(len(d_quota.skipped), 2)
+
+    def test_real_router_quota_check_agy_buckets_and_ttadk_pool(self):
+        # Real agy_quota() shape: {"fetched_at": ..., "buckets": [{"window": "5h", "remaining": 0.05}]}
+        self.cs.agy_quota = lambda: {"fetched_at": time.time(), "buckets": [{"window": "5h", "remaining": 0.05}]}
+        ok_low, why_low = self.cs.router_quota_check("agy")
+        self.assertFalse(ok_low)
+        self.assertIn("5%", why_low)
+
+        self.cs.agy_quota = lambda: {"fetched_at": time.time(), "buckets": [{"window": "5h", "remaining": 0.45}]}
+        self.assertTrue(self.cs.router_quota_check("agy")[0])
+
+        # Real ttadk_pool_config() + ttadk_pool_status(port) signature
+        seen_ports = []
+        self.cs.ttadk_pool_config = lambda: ("on", 19999)
+        self.cs.ttadk_pool_status = lambda port: (seen_ports.append(port), {"ready": 0, "total": 2, "accounts": []})[1]
+        ok_pool, why_pool = self.cs.router_quota_check("ttadk")
+        self.assertFalse(ok_pool)
+        self.assertEqual(seen_ports, [19999])
+        self.assertIn("0 ready", why_pool)
+
+        self.cs.ttadk_pool_status = lambda port: {"ready": 2, "total": 2, "accounts": []}
+        self.assertTrue(self.cs.router_quota_check("ttadk")[0])
+
+    def test_circuit_breaker_concurrent_writes_with_flock(self):
+        breaker = self.cs.CircuitBreaker(
+            self.home / "router-health.json",
+            failure_threshold=10, window_secs=600, cooldown_secs=300,
+        )
+        errors = []
+        def worker_fn(i):
+            try:
+                breaker.record_failure("cursor", "m1", f"err-{i}", now_ts=1000.0 + i)
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker_fn, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertTrue(breaker.is_open("cursor", "m1", now_ts=1020.0)[0])
+
+    def test_cmd_spawn_works_with_minimal_session_host_protocol(self):
+        """A Phase 1 PtyDaemonHost implementing only the 7 SessionHost methods must not hit AttributeError."""
+        spawned = []
+        class MinimalHost:
+            backend = "minimal-pty"
+            def __init__(self, cs=None): self.cs = cs
+            def spawn(self, name, cwd, cmd, env=None, *, target=None):
+                spawned.append((name, cwd, target))
+                return self.cs.SessionHandle(id="pty-7", name=name, backend=self.backend)
+            def send_input(self, handle, text, bracketed_paste=True, submit=True, submit_delay=0.5): pass
+            def send_key(self, handle, key): pass
+            def capture_screen(self, handle, lines=80, *, suggestion="mark", timeout=None): return ""
+            def focus(self, handle): pass
+            def is_alive(self, handle): return True
+            def kill(self, handle): pass
+
+        self.cs.register_session_host("minimal-pty", MinimalHost)
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "host": "minimal-pty"}))
+        self.cs.alive_windows = lambda: set()
+        self.cs.prepare_worker = lambda *a, **kw: self.home / "w"
+        (self.home / "w").mkdir(exist_ok=True)
+        self.cs.stuck_on_dialog = lambda *a, **kw: False
+        self.cs.arrange_worker_sidebar = lambda *a, **kw: None
+        self.cs.cmd_spawn(SimpleNamespace(
+            name="p1", dir=str(self.home), model=None, discuss=False, agent="claude",
+            for_worker=None, budget=None, task="hello", profile=None, effort=None,
+        ))
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0][0], "p1")
+        self.assertIsNone(spawned[0][2])
 
 
 if __name__ == "__main__":

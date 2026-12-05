@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, field
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 from pathlib import Path
@@ -118,6 +122,20 @@ class CircuitBreaker:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
 
+    @contextlib.contextmanager
+    def _locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_name(f".{self.path.name}.lock")
+        with open(lock_path, "a", encoding="utf-8") as lock_file:
+            if fcntl is not None:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_file, fcntl.LOCK_UN)
+
     def record_failure(
         self,
         engine: str,
@@ -129,22 +147,23 @@ class CircuitBreaker:
         """Record one failure; returns True if the circuit is now open (tripped)."""
         ts = time.time() if now_ts is None else float(now_ts)
         k = self.key(engine, model)
-        data = self._load()
-        entry = data.get(k) if isinstance(data.get(k), dict) else {}
-        cutoff = ts - self.window_secs
-        failures = [t for t in (entry.get("failures") or []) if isinstance(t, (int, float)) and t >= cutoff]
-        failures.append(ts)
-        tripped_until = float(entry.get("tripped_until") or 0.0)
-        if len(failures) >= self.failure_threshold:
-            tripped_until = max(tripped_until, ts + self.cooldown_secs)
-        data[k] = {
-            "failures": failures[-20:],
-            "tripped_until": tripped_until,
-            "last_reason": str(reason or "")[:200],
-            "updated_at": ts,
-        }
-        self._save(data)
-        return tripped_until > ts
+        with self._locked():
+            data = self._load()
+            entry = data.get(k) if isinstance(data.get(k), dict) else {}
+            cutoff = ts - self.window_secs
+            failures = [t for t in (entry.get("failures") or []) if isinstance(t, (int, float)) and t >= cutoff]
+            failures.append(ts)
+            tripped_until = float(entry.get("tripped_until") or 0.0)
+            if len(failures) >= self.failure_threshold:
+                tripped_until = max(tripped_until, ts + self.cooldown_secs)
+            data[k] = {
+                "failures": failures[-20:],
+                "tripped_until": tripped_until,
+                "last_reason": str(reason or "")[:200],
+                "updated_at": ts,
+            }
+            self._save(data)
+            return tripped_until > ts
 
     def record_success(
         self,
@@ -155,10 +174,11 @@ class CircuitBreaker:
     ) -> None:
         """Clear failure history and close the circuit for `(engine, model)`."""
         k = self.key(engine, model)
-        data = self._load()
-        if k in data:
-            data.pop(k, None)
-            self._save(data)
+        with self._locked():
+            data = self._load()
+            if k in data:
+                data.pop(k, None)
+                self._save(data)
 
     def is_open(
         self,

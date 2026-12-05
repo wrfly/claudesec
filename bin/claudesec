@@ -203,15 +203,20 @@ def router_quota_check(engine, model=None, cfg=None):
         with contextlib.suppress(Exception):
             q = agy_quota()
             if isinstance(q, dict):
-                for k in ("five_hour_left", "seven_day_left", "remaining_5h", "remaining_7d"):
-                    v = q.get(k)
-                    if isinstance(v, (int, float)) and v < min_pct:
-                        return False, f"agy quota {k}={v:.0f}% < {min_pct:.0f}%"
-    if engine == "ttadk" and "ttadk_pool_status" in globals():
+                for b in q.get("buckets") or []:
+                    rem = b.get("remaining") if isinstance(b, dict) else None
+                    if isinstance(rem, (int, float)):
+                        pct = rem * 100.0 if rem <= 1.0 else float(rem)
+                        if pct < min_pct:
+                            label = b.get("window") or b.get("id") or b.get("group") or "bucket"
+                            return False, f"agy quota {label}={pct:.0f}% < {min_pct:.0f}%"
+    if engine == "ttadk" and "ttadk_pool_status" in globals() and "ttadk_pool_config" in globals():
         with contextlib.suppress(Exception):
-            st = ttadk_pool_status()
-            if isinstance(st, dict) and isinstance(st.get("ready"), int) and st["ready"] <= 0:
-                return False, "ttadk pool has 0 ready accounts"
+            mode, port = ttadk_pool_config()
+            if mode != "off":
+                st = ttadk_pool_status(port)
+                if isinstance(st, dict) and isinstance(st.get("ready"), int) and st["ready"] <= 0:
+                    return False, "ttadk pool has 0 ready accounts"
     return True, ""
 
 
@@ -3160,7 +3165,8 @@ def record_event(text, kind=None, key=None, who=None, *, source=None, subtype=""
         # unused gap instead of letting the next event overwrite an existing file.
         save_event_state(next_id, acked, who)
         ev_kind = kind or alert_kind(text)
-        limit = int(config().get("umb_blob_offload_bytes", BLOB_OFFLOAD_BYTES))
+        raw_limit = config().get("umb_blob_offload_bytes", BLOB_OFFLOAD_BYTES)
+        limit = BLOB_OFFLOAD_BYTES if raw_limit is None else int(raw_limit)
         ev = build_envelope(
             next_id,
             at=now(),
@@ -3376,6 +3382,12 @@ def prune_events(now_t=None, who=None):
         with contextlib.suppress(OSError):
             if now_t - path.stat().st_mtime > EVENT_KEEP_SECS:
                 path.unlink(missing_ok=True)
+                ref = ev.get("payload_ref")
+                if ref:
+                    blobs_dir = (event_home(who) / "blobs").resolve()
+                    ref_path = Path(ref).resolve()
+                    if ref_path.parent == blobs_dir:
+                        ref_path.unlink(missing_ok=True)
 
 
 def prepare_turn_events(who=None, conv=None, first_in_turn=True, take_new=True, limit=5):
@@ -3730,7 +3742,7 @@ def wait_event(timeout, sleep=time.sleep, who=None, conv=None, deliver=None, coa
                 sleep(1)
                 continue
             if ev:
-                if coalesce_ms and coalesce_ms > 0 and ev.get("wake_policy") != "urgent" and ev.get("priority") != "urgent":
+                if coalesce_ms and coalesce_ms > 0 and ev.get("wake_policy") != "immediate" and ev.get("priority") != "urgent":
                     win_end = min(deadline, time.monotonic() + coalesce_ms / 1000.0)
                     while time.monotonic() < win_end:
                         rem_win = win_end - time.monotonic()
@@ -5037,11 +5049,14 @@ def cmd_spawn(args):
         sys.exit(f"--effort: only for Claude Code workers, not {agent.label}")
     set_effort(d, effort)
     host = session_host(cfg)
-    target = host.window_target(cfg["tmux_session"])
+    wt_fn = getattr(host, "window_target", None)
+    target = wt_fn(cfg["tmux_session"]) if callable(wt_fn) else None
     cmd = agent.spawn_command(name, model, d, cfg)
     window = host.spawn(name, project, cmd, target=target).id
     if target:
-        host.keep_secretary_first(cfg["tmux_session"])
+        keep_fn = getattr(host, "keep_secretary_first", None)
+        if callable(keep_fn):
+            keep_fn(cfg["tmux_session"])
 
     with registry() as reg:
         reg["workers"][name] = {
@@ -9571,8 +9586,9 @@ def send_text(name, w, text, by="secretary", force_paste=False):
             return "queued"
         lifecycle_note(f"{now()} {name}: its rules predate `claudesec watch`, pasted the message instead")
     # Agy (or Path B) Secretary -> Claude Code Worker direct UDS messaging (design.md §1.2.3):
-    # avoid tmux bracketed paste whenever the Claude Code worker publishes a live messagingSocketPath.
-    if not is_external(w) and not force_paste and w.get("session"):
+    # opt-in via config `umb_claude_uds: true` (default False until peer-message wire format is
+    # verified end-to-end against target Claude Code versions; falls back to tmux paste on error).
+    if not is_external(w) and not force_paste and w.get("session") and config().get("umb_claude_uds", False):
         holder = live_holder(w.get("session"))
         if holder and holder.get("messagingSocketPath"):
             ok_uds, _ = send_via_claude_uds(
@@ -10187,7 +10203,8 @@ def hook_agent_stop(protocol):
     # normally after reporting, is not in discuss mode, has not been nudged yet, and forgot to
     # re-arm `claudesec watch`, ask it to arm the watch in 0s instead of waiting 2 min for rescue.
     if (proto.protocol == "agy" and status == "completed" and w.get("mode") != "discuss"
-            and marker.exists() and nagged == 0 and agy_worker_events() and agy_worker_watch_rules(name)
+            and marker.exists() and not (d / "finish").exists() and nagged == 0
+            and agy_worker_events() and agy_worker_watch_rules(name)
             and config().get("watch_stop_heal", True) and not watcher_armed(name)):
         return reply(proto.stop_reply(
             tr(f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），不用输出多余文字。",

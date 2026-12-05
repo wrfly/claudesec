@@ -53,7 +53,7 @@ _STATE_FILE_LOCK = threading.RLock()
 def _validate_worker_name(name: str) -> str:
     """Validate worker name against path traversal and CLI flag injection."""
     s = str(name or "").strip()
-    if not s or ".." in s or s.startswith("-") or not _WORKER_NAME_RE.fullmatch(s):
+    if not s or s == "." or ".." in s or s.startswith("-") or not _WORKER_NAME_RE.fullmatch(s):
         raise ValueError(f"invalid worker name: {name!r}")
     return s
 

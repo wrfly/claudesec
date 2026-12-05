@@ -1079,7 +1079,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
         parts = rel.parts
         name = target.name
         lower = name.lower()
-        if name in self._SENSITIVE_READ_NAMES:
+        if lower in self._SENSITIVE_READ_NAMES:
             raise PermissionError(f"access denied: reading sensitive file {rel.as_posix()!r} is forbidden")
         if lower == "umb.db" or lower.startswith("umb.db-"):
             raise PermissionError(f"access denied: reading database file {rel.as_posix()!r} is forbidden")

@@ -763,7 +763,7 @@ class TestPhase1ReviewRegressions(unittest.TestCase):
         try:
             base = info["url"]
             tok = daemon.token
-            for bad in ("..%2F..%2Fetc", "--flag", "foo..bar", "bad%2Fname"):
+            for bad in ("..%2F..%2Fetc", "--flag", "foo..bar", "bad%2Fname", "."):
                 code, _ = _http_json(f"{base}/api/workers/{bad}/steps", token=tok)
                 self.assertEqual(code, 400, f"expected 400 for steps {bad}")
                 code, _ = _http_json(f"{base}/api/workers/{bad}/wake", method="POST", token=tok, body={})
@@ -802,7 +802,7 @@ class TestPhase1ReviewRegressions(unittest.TestCase):
         )
         tc = lambda n, a: type("TC", (), {"name": n, "arguments": a})()
 
-        for forbidden in ("daemon.token", "config.json", "daemon.json", "umb.db", "umb.db-wal", "secrets/cred.txt", "tls.key", ".env"):
+        for forbidden in ("daemon.token", "DAEMON.TOKEN", "config.json", "Config.JSON", "daemon.json", "umb.db", "umb.db-wal", "secrets/cred.txt", "tls.key", ".env"):
             res = sec._exec_tool(tc("read_state_file", {"path": forbidden}))
             self.assertFalse(res["ok"], f"read_state_file should block {forbidden}")
 

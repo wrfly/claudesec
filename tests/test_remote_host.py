@@ -663,6 +663,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         }))
         (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {}}))
         self.cs.alive_windows = lambda: set()
+        self.cs.has_session = lambda sess: False
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -995,6 +996,145 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             self.cs.cmd_remote_bridge(SimpleNamespace(name="../../evil"))
         self.assertIn("invalid worker name", str(ctx.exception))
+
+    def test_attach_command_uses_grouped_view_session_and_security_flags(self):
+        h = RemoteSessionHost(
+            "ubuntu@51.161.160.169",
+            remote_session="claudesec-remote",
+            control_dir=self.home / "ssh",
+            identity_file="~/.ssh/id_rsa_4096",
+            port=2222,
+        )
+        argv = h.attach_command("@77")
+        self.assertIn("-t", argv)
+        self.assertIn("ControlMaster=no", argv)
+        self.assertIn("ControlPath=none", argv)
+        self.assertIn("-i", argv)
+        self.assertIn(str(Path("~/.ssh/id_rsa_4096").expanduser()), argv)
+        self.assertIn("-p", argv)
+        self.assertIn("2222", argv)
+        idx = argv.index("ubuntu@51.161.160.169")
+        self.assertEqual(argv[idx - 1], "--")
+        remote_cmd = argv[-1]
+        self.assertIn("tmux new-session -t claudesec-remote", remote_cmd)
+        self.assertIn("set-option destroy-unattached on", remote_cmd)
+        self.assertIn("set-option status off", remote_cmd)
+        self.assertIn("set-window-option aggressive-resize on", remote_cmd)
+        self.assertIn("select-window -t @77", remote_cmd)
+
+    def test_mirror_tab_lifecycle_decoupled_from_remote_worker_and_reconnect(self):
+        tmux_calls = []
+        local_alive = set()
+
+        def fake_tmux(*args, **kw):
+            tmux_calls.append(args)
+            if args and args[0] == "new-window":
+                local_alive.add("@local1")
+                return "@local1\n"
+            if args and args[0] == "kill-window":
+                local_alive.discard(args[-1])
+                return ""
+            return ""
+
+        class FakeRemoteHost(RemoteSessionHost):
+            def remote_home(self):
+                return "/home/ubuntu"
+
+            def remote_dir_exists(self, path):
+                return True
+
+            def alive_windows(self):
+                return {"@77"}
+
+            def is_alive(self, handle):
+                return str(handle) in ("@77", "%77")
+
+            def resolve_worker_pane(self, target):
+                return "%77"
+
+            def spawn(self, name, cwd, cmd, env=None, *, target=None):
+                return SessionHandle(id="@77", name=name, backend="ssh-tmux")
+
+            def kill(self, handle):
+                pass
+
+        fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
+        self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
+        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, install_agy_hooks=True: {
+            "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
+            "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
+        }
+        self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
+        self.cs.stop_remote_bridge = lambda home, name: None
+        self.cs.cleanup_remote_worker_files = lambda h, name: None
+        self.cs.stuck_on_dialog = lambda name, win, agent, wait=8, host=None: False
+        self.cs.tmux = fake_tmux
+        self.cs.alive_windows = lambda: set(local_alive)
+        self.cs.window_target = lambda sess, place=None: []
+        self.cs.keep_secretary_first = lambda sess: None
+
+        # 1. Without local tmux session -> spawn skips mirror tab gracefully
+        self.cs.has_session = lambda sess: False
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_spawn(SimpleNamespace(
+                name="rm1", dir="/srv/app", host="syd", model="gemini-3.1-pro",
+                discuss=False, agent="agy", for_worker=None, budget=None, effort=None,
+                profile=None, task="t",
+            ))
+        reg = json.loads((self.home / "registry.json").read_text())
+        self.assertIsNone(reg["workers"]["rm1"].get("local_window"))
+        self.assertEqual(tmux_calls, [])
+
+        # 2. With local tmux session -> open_remote_view_tab opens background tab named rm1@syd without stealing focus
+        self.cs.has_session = lambda sess: True
+        lw = self.cs.open_remote_view_tab("rm1", reg["workers"]["rm1"], select=False)
+        self.assertEqual(lw, "@local1")
+        self.assertEqual(tmux_calls[0][0], "new-window")
+        self.assertIn("-d", tmux_calls[0])
+        self.assertIn("rm1@syd", tmux_calls[0])
+        self.assertIn("remote-view rm1", tmux_calls[0][-1])
+        self.assertFalse(any(c[0] == "select-window" for c in tmux_calls))
+        # jump_window resolves to local mirror tab
+        self.assertEqual(self.cs.jump_window(("s", "rm1")), "@local1")
+
+        # 3. Closing local mirror tab does NOT affect remote worker liveness
+        local_alive.clear()
+        w_now = json.loads((self.home / "registry.json").read_text())["workers"]["rm1"]
+        self.assertTrue(self.cs._worker_alive(w_now))
+        self.assertTrue(self.cs.agent_running(w_now))
+
+        # 4. `claudesec view rm1` reopens mirror tab and selects it
+        tmux_calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_view(SimpleNamespace(name="rm1"))
+        self.assertTrue(any(c[0] == "new-window" for c in tmux_calls))
+        self.assertTrue(any(c[0] == "select-window" and "@local1" in c for c in tmux_calls))
+
+        # 5. `cmd_remote_view` reconnects once after transient rc=255 then exits cleanly on rc=0
+        run_rcs = [255, 0]
+        seen_argvs = []
+
+        def fake_subproc_run(argv, **kw):
+            seen_argvs.append(argv)
+            return _cp(returncode=run_rcs.pop(0))
+
+        with mock.patch("subprocess.run", side_effect=fake_subproc_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_remote_view(SimpleNamespace(name="rm1", retry_delay=0))
+        self.assertEqual(len(seen_argvs), 2)
+        self.assertIn("-t", seen_argvs[0])
+
+        # 6. `cmd_close` kills local mirror tab `@local1` cleanly
+        tmux_calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_close(SimpleNamespace(name="rm1", kill_leftovers=False, force=False))
+        self.assertTrue(any(c[0] == "kill-window" and "@local1" in c for c in tmux_calls))
+        self.assertNotIn("@local1", local_alive)
+
+        # 7. `cmd_remote_view` rejects invalid worker names
+        with self.assertRaises(SystemExit):
+            self.cs.cmd_remote_view(SimpleNamespace(name="../../evil", retry_delay=0))
 
 
 if __name__ == "__main__":

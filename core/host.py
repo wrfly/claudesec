@@ -607,6 +607,29 @@ class RemoteSessionHost:
         if tid:
             self._remote_tmux("select-window", "-t", tid, check=False)
 
+    def attach_command(self, handle: TargetLike) -> list[str]:
+        """Build an interactive `ssh -t` argv that attaches to `handle` via an ephemeral grouped
+        tmux view session (`destroy-unattached on`, `status off`, `aggressive-resize on`) so each
+        local mirror tab views its own remote worker independently without nested status bars."""
+        tid = _target_id(handle)
+        if not tid:
+            raise ValueError("window handle must not be empty")
+        q_sess = shlex.quote(self.remote_session)
+        q_win = shlex.quote(tid)
+        remote_cmd = (
+            f"tmux new-session -t {q_sess} "
+            f"\\; set-option destroy-unattached on "
+            f"\\; set-option status off "
+            f"\\; set-window-option aggressive-resize on "
+            f"\\; select-window -t {q_win}"
+        )
+        return [
+            *self.ssh_base_args(control_master=False, extra_opts=("-t",)),
+            "--",
+            self.ssh_target,
+            remote_cmd,
+        ]
+
     def is_alive(self, handle: TargetLike) -> bool:
         tid = _target_id(handle)
         if not tid:

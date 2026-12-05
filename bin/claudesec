@@ -255,6 +255,57 @@ def host_for(w, cfg=None):
     return session_host(cfg)
 
 
+def open_remote_view_tab(name, w, cfg=None, *, select=False):
+    """Open (or reuse) a local tmux mirror tab for remote worker `name` without stealing focus
+    (unless `select=True`). Returns the local tmux window id, or None if no local tmux session."""
+    if not isinstance(w, dict) or not w.get("host") or not w.get("window"):
+        return None
+    c = cfg if cfg is not None else config()
+    sess = c.get("tmux_session")
+    if not sess or not has_session(sess):
+        return None
+    existing = w.get("local_window")
+    if existing and existing in alive_windows():
+        if select:
+            tmux("select-window", "-t", existing, check=False)
+        return existing
+    host_label = str(w.get("host_alias") or w.get("host") or "remote")
+    tab_name = f"{name}@{host_label}"
+    if len(tab_name) > 32:
+        tab_name = tab_name[:32]
+    view_cmd = f"{hook_cmd()} remote-view {shlex.quote(name)}"
+    target = window_target(sess)
+    try:
+        local_win = tmux(
+            "new-window", "-d", *target,
+            "-P", "-F", "#{window_id}",
+            "-n", tab_name, view_cmd,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not local_win:
+        return None
+    if target:
+        keep_secretary_first(sess)
+    with registry() as reg:
+        if name in reg["workers"]:
+            reg["workers"][name]["local_window"] = local_win
+    if select:
+        tmux("select-window", "-t", local_win, check=False)
+    return local_win
+
+
+def close_remote_view_tab(w):
+    """Best-effort close of a remote worker's local tmux mirror tab (never affects the remote worker)."""
+    if not isinstance(w, dict):
+        return
+    lw = w.get("local_window")
+    if not lw:
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        tmux("kill-window", "-t", lw, check=False)
+
+
 def _worker_alive(w, local_alive=None, remote_cache=None):
     """Return True if worker `w`'s window is alive on its host (local or remote)."""
     if not isinstance(w, dict) or not w.get("window"):
@@ -1935,10 +1986,12 @@ def block_starts(blocks, opened):
 
 def jump_window(key):
     """The window a click on an unfolded progress item's content goes to: its worker's, while
-    that one is open. None for other panes' items, and for a worker whose window is gone."""
+    that one is open. For remote workers, jumps to its local mirror tab (`local_window`) when open.
+    None for other panes' items, and for a worker whose window is gone."""
     if not (isinstance(key, tuple) and len(key) == 2 and key[0] == "s"):
         return None
-    window = (read_registry()[1].get(key[1]) or {}).get("window")
+    w = read_registry()[1].get(key[1]) or {}
+    window = w.get("local_window") if w.get("host") else w.get("window")
     return window if window in alive_windows() else None
 
 
@@ -5445,6 +5498,8 @@ def cmd_spawn(args):
             # The user talks to a discussion worker directly, so take them there now.
             tmux("select-window", "-t", window, check=False)
             tmux("select-pane", "-t", resolve_worker_pane(window), check=False)
+    else:
+        open_remote_view_tab(name, read_registry()[1].get(name) or {}, cfg, select=bool(args.discuss))
     if not stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host):
         verb = "discussion window opened and switched to" if args.discuss else "spawned"
         host_tag = f" on [{remote_target}]" if remote_target else ""
@@ -7660,9 +7715,12 @@ def cmd_shelve(args):
             else:
                 tmux("kill-window", "-t", w["window"], check=False)
         if is_remote:
+            close_remote_view_tab(w)
             stop_remote_bridge(HOME, name)
             cleanup_remote_worker_files(host_for(w), name)
         entry = dict(w)
+        if is_remote:
+            entry["local_window"] = None
         if place:
             entry["window_place"] = place
     else:
@@ -7843,6 +7901,7 @@ def cmd_wake(args):
         if instruction:
             append_log(name, f"{w.get('delegated_by') or 'secretary'}→worker", instruction)
         append_log(name, "task", f"woken{' quietly' if quiet else ''} on [{w['host']}] (session {sid}, {cwd})")
+        open_remote_view_tab(name, read_registry()[1].get(name) or {}, cfg, select=False)
         if not stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host):
             print(f"woke {name} ({model}) on [{w['host']}] in window {window}; "
                   + ("idle, history loaded" if quiet else
@@ -8420,6 +8479,7 @@ def cmd_close(args):
     if w.get("window"):
         host_for(w).kill(w["window"])
     if is_remote:
+        close_remote_view_tab(w)
         stop_remote_bridge(HOME, args.name)
         cleanup_remote_worker_files(host_for(w), args.name)
     for _ in range(20):  # its own children outlive the window by a moment, or for good (nohup)
@@ -12462,6 +12522,59 @@ def cmd_host_check(args):
     print("READY")
 
 
+def cmd_remote_view(args):
+    """Attach interactively to a remote worker's tmux window via an ephemeral grouped view session.
+    Run inside a local tmux mirror tab; auto-reconnects on transient SSH drops while the remote
+    worker stays alive, and exits cleanly once the worker is closed/shelved or the user detaches."""
+    try:
+        name = validate_worker_name(args.name)
+    except ValueError as exc:
+        sys.exit(f"remote-view: {exc}")
+    retry_delay = float(getattr(args, "retry_delay", 2.0))
+    try:
+        while True:
+            w = read_registry()[1].get(name)
+            if not w or not w.get("host") or w.get("status") == "SHELVED" or not w.get("window"):
+                return
+            h = host_for(w)
+            if not h.is_alive(w["window"]):
+                return
+            argv = h.attach_command(w["window"])
+            res = subprocess.run(argv)
+            if res.returncode == 0:
+                return
+            # Transient SSH drop: reconnect only if the worker is still registered and alive remotely.
+            w_after = read_registry()[1].get(name)
+            if not w_after or not w_after.get("host") or w_after.get("status") == "SHELVED" or not w_after.get("window"):
+                return
+            if not h.is_alive(w_after["window"]):
+                return
+            print(f"[claudesec] connection to {w_after['host']} lost (rc {res.returncode}); "
+                  f"reconnecting in {int(retry_delay)}s...", flush=True)
+            if retry_delay > 0:
+                time.sleep(retry_delay)
+    except KeyboardInterrupt:
+        return
+
+
+def cmd_view(args):
+    """Open or switch to a worker's window (for remote workers, opens/focuses its local tmux mirror tab)."""
+    w = read_registry()[1].get(args.name) or sys.exit(f"no worker {args.name}")
+    if w.get("host"):
+        if not _worker_alive(w):
+            sys.exit(f"{args.name} is not running on {w['host']} (status {w['status']})")
+        lw = open_remote_view_tab(args.name, w, select=True)
+        if lw:
+            print(f"opened mirror tab {lw} for {args.name} on [{w['host']}]")
+            return
+        cmd_remote_view(args)
+        return
+    if w.get("window") not in alive_windows():
+        sys.exit(f"{args.name} has no open window (status {w['status']})")
+    tmux("select-window", "-t", w["window"], check=False)
+    print(f"switched to {args.name} ({w['window']})")
+
+
 def cmd_remote_bridge(args):
     """Run the per-worker local UDS RPC bridge server (launched in background by spawn/wake)."""
     try:
@@ -12544,6 +12657,11 @@ def main():
     s.set_defaults(fn=cmd_host_check)
     s = sub.add_parser("remote-bridge", help=argparse.SUPPRESS)
     s.add_argument("name"); s.set_defaults(fn=cmd_remote_bridge)
+    s = sub.add_parser("remote-view", help=argparse.SUPPRESS)
+    s.add_argument("name"); s.set_defaults(fn=cmd_remote_view)
+    s = sub.add_parser("view", aliases=["attach"],
+                       help="open or focus a worker's window (reopens local mirror tab for remote workers)")
+    s.add_argument("name"); s.set_defaults(fn=cmd_view)
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("budget"); s.add_argument("--until"); s.add_argument("--from", dest="start")
     s.add_argument("--usd", type=float); s.add_argument("--add", type=float); s.add_argument("--off", action="store_true")

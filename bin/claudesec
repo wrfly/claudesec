@@ -106,6 +106,119 @@ SELF = Path(__file__).resolve()
 REPO = SELF.parent.parent
 PROMPTS = REPO / "prompts"
 
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from core.host import (  # noqa: E402
+    SessionHandle,
+    SessionHost,
+    TmuxSessionHost,
+    get_session_host,
+    register_session_host,
+)
+from core.secretary_runtime import (  # noqa: E402
+    AgySecretaryRuntime,
+    ClaudeCodeSecretaryRuntime,
+    DirectApiSecretaryRuntimeBase,
+    SecretaryRuntime,
+    get_secretary_runtime,
+    register_secretary_runtime,
+)
+from core.umb import (  # noqa: E402
+    BLOB_OFFLOAD_BYTES,
+    COALESCE_DEFAULT_MS,
+    COALESCE_MAX_BYTES,
+    DOORBELL_FALLBACK_POLL_SECS,
+    DoorbellListener,
+    ENVELOPE_VERSION,
+    build_envelope,
+    check_acl,
+    doorbell_path,
+    offload_large_payload,
+    ring_doorbell,
+    select_coalesced_batch,
+    send_via_claude_uds,
+)
+from core.router import (  # noqa: E402
+    CircuitBreaker,
+    DEFAULT_PROFILE_CHAINS,
+    ROUTING_PROFILES,
+    RouteDecision,
+    infer_profile,
+    profile_candidates,
+    route_task,
+)
+
+
+class _SelfView:
+    """Dynamic attribute view over this module's globals (works even when not in sys.modules)."""
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+_SELF_VIEW = _SelfView()
+
+
+def session_host(cfg=None):
+    """Active SessionHost implementation (defaults to TmuxSessionHost; Phase 1 adds PtyDaemonHost)."""
+    return get_session_host(cfg if cfg is not None else config(), cs=_SELF_VIEW)
+
+
+def secretary_runtime(agent_name=None, cfg=None):
+    """Active SecretaryRuntime implementation (ClaudeCode / Agy / future Path B direct API)."""
+    return get_secretary_runtime(agent_name=agent_name, cfg=cfg if cfg is not None else config(),
+                                 cs=_SELF_VIEW)
+
+
+def router_breaker(cfg=None):
+    """Per-(engine, model) circuit breaker persisted under HOME/router-health.json."""
+    rcfg = (cfg if cfg is not None else config()).get("routing") or {}
+    if not isinstance(rcfg, dict):
+        rcfg = {}
+    return CircuitBreaker(
+        HOME / "router-health.json",
+        failure_threshold=int(rcfg.get("breaker_threshold", 3)),
+        window_secs=float(rcfg.get("breaker_window_secs", 600.0)),
+        cooldown_secs=float(rcfg.get("breaker_cooldown_secs", 300.0)),
+    )
+
+
+def router_room_check(agent_obj):
+    """Check whether `agent_obj` has concurrency room without exiting."""
+    try:
+        agent_obj.room("route-check")
+        return True, ""
+    except SystemExit as e:
+        return False, str(e) or "concurrency limit reached"
+
+
+def router_quota_check(engine, model=None, cfg=None):
+    """Check real-time quota/pool health for `engine` (fail-open if telemetry is unavailable)."""
+    rcfg = (cfg if cfg is not None else config()).get("routing") or {}
+    min_pct = float(rcfg.get("min_quota_pct", 10.0)) if isinstance(rcfg, dict) else 10.0
+    if engine == "agy" and "agy_quota" in globals():
+        with contextlib.suppress(Exception):
+            q = agy_quota()
+            if isinstance(q, dict):
+                for b in q.get("buckets") or []:
+                    rem = b.get("remaining") if isinstance(b, dict) else None
+                    if isinstance(rem, (int, float)):
+                        pct = rem * 100.0 if rem <= 1.0 else float(rem)
+                        if pct < min_pct:
+                            label = b.get("window") or b.get("id") or b.get("group") or "bucket"
+                            return False, f"agy quota {label}={pct:.0f}% < {min_pct:.0f}%"
+    if engine == "ttadk" and "ttadk_pool_status" in globals() and "ttadk_pool_config" in globals():
+        with contextlib.suppress(Exception):
+            mode, port = ttadk_pool_config()
+            if mode != "off":
+                st = ttadk_pool_status(port)
+                if isinstance(st, dict) and isinstance(st.get("ready"), int) and st["ready"] <= 0:
+                    return False, "ttadk pool has 0 ready accounts"
+    return True, ""
+
 
 def claude_dir():
     """Claude Code's config dir. A launcher may set CLAUDE_CONFIG_DIR only for claude itself, so
@@ -2987,6 +3100,8 @@ def write_event(ev, who=None):
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
+    if ev.get("status") == "new":
+        ring_doorbell(event_home(who))
 
 
 def event_state(who=None):
@@ -3018,14 +3133,15 @@ def _event_disk_max_id(who=None, existing=None):
     return top
 
 
-def record_event(text, kind=None, key=None, who=None):
+def record_event(text, kind=None, key=None, who=None, *, source=None, subtype="", priority="normal", wake_policy=None):
     """Record one event for an agy session to be handed, and return its id ("000012") — or the
     id of the duplicate it matched. Never twice: the same text still unread, or handed over but
     not yet acked (a `watch` that starts after a crash gets it again); and a keyed event (a
     reminder's) that was handed over at all, acked or not, so an outbox retry can't re-fire it.
     Unkeyed text is news again once acked (a worker's identical second report is a second report).
     who: the worker whose queue it is, or None for the secretary's."""
-    event_home(who).mkdir(parents=True, exist_ok=True)
+    home = event_home(who)
+    home.mkdir(parents=True, exist_ok=True)
     fp = key or event_fingerprint(text)
     with events_locked(who):
         existing = all_events(who)
@@ -3048,10 +3164,27 @@ def record_event(text, kind=None, key=None, who=None):
         # Commit the sequence number before writing the event file so a crash in between leaves an
         # unused gap instead of letting the next event overwrite an existing file.
         save_event_state(next_id, acked, who)
-        ev = {"id": next_id, "at": now(), "kind": kind or alert_kind(text), "status": "new",
-              "fp": fp, "text": text}
+        ev_kind = kind or alert_kind(text)
+        raw_limit = config().get("umb_blob_offload_bytes", BLOB_OFFLOAD_BYTES)
+        limit = BLOB_OFFLOAD_BYTES if raw_limit is None else int(raw_limit)
+        ev = build_envelope(
+            next_id,
+            at=now(),
+            kind=ev_kind,
+            fp=fp,
+            text=text,
+            event_home=home,
+            source=source or ("secretary" if who else "system"),
+            target=f"worker:{resolve(who)}" if who else "secretary",
+            subtype=subtype,
+            priority=priority,
+            wake_policy=wake_policy,
+            limit_bytes=limit,
+            zh=lang() != "en",
+        )
         write_event(ev, who)
-        return f"{ev['id']:06d}"
+    ring_doorbell(home)
+    return f"{ev['id']:06d}"
 
 
 def pending_events(who=None):
@@ -3219,7 +3352,8 @@ def requeue_delivered_events(hold=AGY_RETRY_SECS, who=None, conv=None, all_convs
     with events_locked(who):
         for ev in all_events(who):
             if ev.get("status") == "delivered" and (all_convs or _conv_matches(ev.get("conv"), conv)):
-                ev.update(status="new", redelivered=(ev.get("redelivered") or 0) + 1)
+                ev.update(status="new", redelivered=(ev.get("redelivered") or 0) + 1,
+                          retry_count=(ev.get("retry_count") or 0) + 1)
                 _clear_delivery_fields(ev)
                 write_event(ev, who)
                 requeued += 1
@@ -3231,6 +3365,8 @@ def requeue_delivered_events(hold=AGY_RETRY_SECS, who=None, conv=None, all_convs
         _save_turn_events(turn_map, who)
     if all_convs or requeued or set_hold:
         hold_events(hold, who)
+    if requeued and hold == 0:
+        ring_doorbell(event_home(who))
 
 
 def prune_events(now_t=None, who=None):
@@ -3246,6 +3382,12 @@ def prune_events(now_t=None, who=None):
         with contextlib.suppress(OSError):
             if now_t - path.stat().st_mtime > EVENT_KEEP_SECS:
                 path.unlink(missing_ok=True)
+                ref = ev.get("payload_ref")
+                if ref:
+                    blobs_dir = (event_home(who) / "blobs").resolve()
+                    ref_path = Path(ref).resolve()
+                    if ref_path.parent == blobs_dir:
+                        ref_path.unlink(missing_ok=True)
 
 
 def prepare_turn_events(who=None, conv=None, first_in_turn=True, take_new=True, limit=5):
@@ -3543,18 +3685,33 @@ def stop_stale_event_watches(who=None, keep_root_pid=None):
     return stopped
 
 
-def wait_event(timeout, sleep=time.sleep, who=None, conv=None, deliver=None):
+def format_event_batch(events, more=0):
+    """Format a coalesced batch of events for `claudesec watch --batch`."""
+    if len(events) == 1:
+        return format_event(events[0], more)
+    parts = [format_event(ev, more if i == len(events) - 1 else 0).rstrip()
+             for i, ev in enumerate(events)]
+    return "\n\n".join(parts) + "\n"
+
+
+def wait_event(timeout, sleep=time.sleep, who=None, conv=None, deliver=None, coalesce_ms=0):
     """Block until an event is unread, or timeout. ("event", ev, unread) — ev delivered and ready
     (or already flushed via `deliver`); ("held", None, 0) — another `claudesec watch` already waits;
     ("timeout", None, 0). One watcher at a time, through a lock of its own held while it waits, so
     a second watch is a no-op rather than a second copy of the same event.
 
-    When `deliver` is provided, it is called with `(ev, more_unread)` BEFORE marking the event
-    delivered, while EVENT_WATCH is still held. If `deliver` raises (broken pipe) or the process is
-    killed before flush completes, the event stays "new"."""
+    Uses an event-driven AF_UNIX SOCK_DGRAM doorbell (design.md §1.2.2) when `sleep` is the real
+    `time.sleep`, eliminating `sleep(1)` polling while keeping a 30s fallback safety check.
+    When `coalesce_ms > 0`, waits a micro-window after the first non-urgent event and delivers
+    a batch up to 36 KiB in one wakeup.
+
+    When `deliver` is provided, it is called with `(ev_or_batch, more_unread)` BEFORE marking the
+    event(s) delivered, while EVENT_WATCH is still held. If `deliver` raises (broken pipe) or the
+    process is killed before flush completes, the event(s) stay "new"."""
     deadline = time.monotonic() + timeout
     home = event_home(who)
     home.mkdir(parents=True, exist_ok=True)
+    use_doorbell = (sleep is time.sleep)
     with contextlib.ExitStack() as handles:
         watch = handles.enter_context(open(home / EVENT_WATCH, "a+"))
         for attempt in range(4):
@@ -3566,13 +3723,18 @@ def wait_event(timeout, sleep=time.sleep, who=None, conv=None, deliver=None):
                     return "held", None, 0
                 time.sleep(0.02)
         _write_watch_lock_meta(watch, who)
+        doorbell = handles.enter_context(DoorbellListener(home)) if use_doorbell else None
         while True:
             try:
                 remaining = event_hold_until(who) - time.time()
                 if remaining > 0:
                     if time.monotonic() + remaining > deadline:
                         return "timeout", None, 0
-                    sleep(min(remaining, 1.0))
+                    wait_for = min(remaining, 1.0)
+                    if doorbell is not None and doorbell.active:
+                        doorbell.wait(wait_for)
+                    else:
+                        sleep(wait_for)
                     continue
                 ev, more = pending_events(who)
             except (OSError, ValueError) as e:
@@ -3580,15 +3742,43 @@ def wait_event(timeout, sleep=time.sleep, who=None, conv=None, deliver=None):
                 sleep(1)
                 continue
             if ev:
-                if deliver is not None:
-                    # Flush to stdout while still holding EVENT_WATCH, BEFORE marking delivered.
-                    deliver(ev, more - 1)
-                taken = take_event(ev, who, conv=conv, via="watch", flushed=True, turn_claimed=False)
-                if taken:
-                    return "event", taken, more - 1
-            if time.monotonic() >= deadline:
+                if coalesce_ms and coalesce_ms > 0 and ev.get("wake_policy") != "immediate" and ev.get("priority") != "urgent":
+                    win_end = min(deadline, time.monotonic() + coalesce_ms / 1000.0)
+                    while time.monotonic() < win_end:
+                        rem_win = win_end - time.monotonic()
+                        if rem_win <= 0:
+                            break
+                        if doorbell is not None and doorbell.active:
+                            doorbell.wait(rem_win)
+                        else:
+                            sleep(rem_win)
+                            break
+                    unread = [e for e in all_events(who) if e.get("status") == "new"]
+                    batch, rem_after = select_coalesced_batch(unread, max_bytes=COALESCE_MAX_BYTES)
+                    if batch:
+                        if deliver is not None:
+                            deliver(batch if len(batch) > 1 else batch[0], rem_after)
+                        taken_batch = []
+                        for item in batch:
+                            t = take_event(item, who, conv=conv, via="watch", flushed=True, turn_claimed=False)
+                            if t:
+                                taken_batch.append(t)
+                        if taken_batch:
+                            return "event", (taken_batch if len(taken_batch) > 1 else taken_batch[0]), rem_after
+                else:
+                    if deliver is not None:
+                        # Flush to stdout while still holding EVENT_WATCH, BEFORE marking delivered.
+                        deliver(ev, more - 1)
+                    taken = take_event(ev, who, conv=conv, via="watch", flushed=True, turn_claimed=False)
+                    if taken:
+                        return "event", taken, more - 1
+            now_mono = time.monotonic()
+            if now_mono >= deadline:
                 return "timeout", None, 0
-            sleep(1)
+            if doorbell is not None and doorbell.active:
+                doorbell.wait(min(deadline - now_mono, DOORBELL_FALLBACK_POLL_SECS))
+            else:
+                sleep(min(1, max(0.0, deadline - now_mono)) if deadline - now_mono < 1 else 1)
 
 
 def watch_session():
@@ -3628,12 +3818,23 @@ def cmd_watch(args):
     conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or (
         read_agy_secretary_state().get("session_id") if who is None else "")
 
-    def _deliver(ev, more):
-        sys.stdout.write(format_event(ev, more))
+    def _deliver(ev_or_batch, more):
+        if isinstance(ev_or_batch, list):
+            sys.stdout.write(format_event_batch(ev_or_batch, more))
+        else:
+            sys.stdout.write(format_event(ev_or_batch, more))
         sys.stdout.flush()
 
+    coalesce_ms = getattr(args, "coalesce_ms", None)
+    if coalesce_ms is None:
+        if getattr(args, "batch", False):
+            coalesce_ms = COALESCE_DEFAULT_MS
+        else:
+            coalesce_ms = int(config().get("watch_coalesce_ms", 0) or 0)
+
     try:
-        how, ev, more = wait_event(args.timeout, who=who, conv=conv or None, deliver=_deliver)
+        how, ev, more = wait_event(args.timeout, who=who, conv=conv or None, deliver=_deliver,
+                                   coalesce_ms=coalesce_ms)
     except OSError:
         # BrokenPipeError or dead stdout: event was NOT marked delivered, so it stays "new".
         sys.exit(1)
@@ -4779,7 +4980,23 @@ def cmd_spawn(args):
         project = str((HOME / "work" / name).resolve())
     if args.for_worker and args.for_worker not in workers:
         sys.exit(f"--for {args.for_worker}: no such worker")
-    chosen = args.agent or spawn_default_agent(cfg, args.model)
+    profile = getattr(args, "profile", None)
+    route_decision = route_task(
+        task=task,
+        cfg=cfg,
+        agents=AGENTS,
+        explicit_agent=args.agent,
+        explicit_model=args.model,
+        profile=profile,
+        discuss=bool(args.discuss),
+        sensitive=bool(delegate_guard(task)),
+        breaker=router_breaker(cfg),
+        quota_check=lambda eng, mod: router_quota_check(eng, mod, cfg=cfg),
+        room_check=router_room_check,
+        fallback_default=spawn_default_agent,
+    )
+    chosen = route_decision.agent
+    routed_model = route_decision.model
     agent = agent_named(chosen or "claude")
     # --agent named outright is how the secretary opens an external agent worker: one listed in
     # config delegate_agent runs on delegate_model, as `claudesec delegate` would start it.
@@ -4787,11 +5004,11 @@ def cmd_spawn(args):
     listed = [listed] if isinstance(listed, str) else listed
     if args.agent in listed:
         default = delegate_model(agent, cfg)
-    elif chosen and not args.agent:  # config spawn_agent
+    elif chosen and not args.agent and not route_decision.profile:  # config spawn_agent
         default = cfg.get("spawn_model") or agent.default_model(cfg)
     else:
         default = agent.default_model(cfg)
-    model = args.model or default or "default"  # default: the agent's own
+    model = args.model or routed_model or default or "default"  # default: the agent's own
     if agent.name == "claude" and ttadk_model(model):
         sys.exit(f"--model {model}: not a Claude model, which Claude Code runs through ttadk: "
                  f"`spawn --agent ttadk --model {model}`")
@@ -4831,11 +5048,15 @@ def cmd_spawn(args):
     if effort and agent.external:
         sys.exit(f"--effort: only for Claude Code workers, not {agent.label}")
     set_effort(d, effort)
-    target = window_target(cfg["tmux_session"])
+    host = session_host(cfg)
+    wt_fn = getattr(host, "window_target", None)
+    target = wt_fn(cfg["tmux_session"]) if callable(wt_fn) else None
     cmd = agent.spawn_command(name, model, d, cfg)
-    window = tmux("new-window", "-d", *target, "-P", "-F", "#{window_id}", "-n", name, "-c", project, cmd).strip()
+    window = host.spawn(name, project, cmd, target=target).id
     if target:
-        keep_secretary_first(cfg["tmux_session"])
+        keep_fn = getattr(host, "keep_secretary_first", None)
+        if callable(keep_fn):
+            keep_fn(cfg["tmux_session"])
 
     with registry() as reg:
         reg["workers"][name] = {
@@ -4848,6 +5069,8 @@ def cmd_spawn(args):
             **({"budget_usd": budget_usd} if budget_usd else {}),
             **({"model_pinned": True} if args.model and not agent.external else {}),
             **({"effort": effort} if effort else {}),
+            **({"route_profile": route_decision.profile, "route_reason": route_decision.reason}
+               if route_decision.profile else {}),
         }
         if not args.for_worker:  # a delegated one is its delegator's business, not the user's focus
             reg["focus"] = name
@@ -7706,7 +7929,7 @@ def cmd_peek(args):
         holder = live_holder(w.get("session"))
         state = status_label(holder) if holder else "no live claude"
     print(f"{args.name}: {state}")
-    lines = [l for l in pane_text(w["window"]).splitlines() if l.strip()]
+    lines = [l for l in session_host().capture_screen(w["window"], lines=0).splitlines() if l.strip()]
     print("\n".join(lines[-args.n:]))
 
 
@@ -7729,7 +7952,7 @@ def cmd_close(args):
             reg["focus"] = None
     holder = None if is_external(w) else live_holder(w.get("session"))
     if w.get("window"):
-        tmux("kill-window", "-t", w["window"], check=False)
+        session_host().kill(w["window"])
     for _ in range(20):  # its own children outlive the window by a moment, or for good (nohup)
         try:
             os.kill(holder["pid"], 0) if holder and holder.get("pid") else None
@@ -9293,6 +9516,9 @@ def cmd_report(args):
                  f"your final answer to the agent that started you.")
     r = parse_report(text)
     typ = report_type(r)
+    if typ == "DONE":
+        with contextlib.suppress(Exception):
+            router_breaker().record_success(w.get("agent") or "claude", w.get("model"))
     repeat_done = no_new_done(args.name, text, typ)  # before recording: the log's last is the previous report
     record_report(args.name, text)
     boss = read_registry()[1][args.name].get("delegated_by")
@@ -9354,15 +9580,29 @@ def send_text(name, w, text, by="secretary", force_paste=False):
             # (it exits with the message that woke the turn), and the next turn's PreInvocation hook
             # puts what nobody was waiting for in front of the worker. So a message is never pasted
             # into a turn that is under way.
-            record_event(f"{head}\n{text}", kind=MESSAGE_KIND, who=name)
+            record_event(f"{head}\n{text}", kind=MESSAGE_KIND, who=name,
+                         source="secretary" if by == "secretary" else f"worker:{by}" if by != "claudesec" else "system")
             append_log(name, f"{by}→worker", text)
             return "queued"
         lifecycle_note(f"{now()} {name}: its rules predate `claudesec watch`, pasted the message instead")
+    # Agy (or Path B) Secretary -> Claude Code Worker direct UDS messaging (design.md §1.2.3):
+    # opt-in via config `umb_claude_uds: true` (default False until peer-message wire format is
+    # verified end-to-end against target Claude Code versions; falls back to tmux paste on error).
+    if not is_external(w) and not force_paste and w.get("session") and config().get("umb_claude_uds", False):
+        holder = live_holder(w.get("session"))
+        if holder and holder.get("messagingSocketPath"):
+            ok_uds, _ = send_via_claude_uds(
+                holder,
+                f"{head}\n{text}",
+                sender=by,
+                claude_dir_path=claude_dir(),
+                socket_fn=message_socket,
+            )
+            if ok_uds:
+                append_log(name, f"{by}→worker", text)
+                return "uds"
     target = worker_pane(w)
-    subprocess.run(["tmux", "load-buffer", "-b", "claudesec-send", "-"], input=f"{head}\n{text}", text=True, check=True)
-    tmux("paste-buffer", "-p", "-d", "-b", "claudesec-send", "-t", target)
-    time.sleep(0.5)  # Enter apart from the paste, as when typed by hand
-    tmux("send-keys", "-t", target, "Enter")
+    session_host().send_input(target, f"{head}\n{text}", bracketed_paste=True, submit=True, submit_delay=0.5)
     append_log(name, f"{by}→worker", text)
     return "pasted"
 
@@ -9407,8 +9647,12 @@ def cmd_send(args):
     with registry() as reg:
         reg["focus"] = args.name
     busy = f" (it is busy: {agent_of(w).send_busy})" if worker_busy(args.name, w) else ""
-    print(f"sent to {args.name}{busy}" if how != "queued" else
-          f"sent to {args.name} (queued for its own `claudesec watch`{busy})")
+    if how == "queued":
+        print(f"sent to {args.name} (queued for its own `claudesec watch`{busy})")
+    elif how == "uds":
+        print(f"sent to {args.name} (direct UDS{busy})")
+    else:
+        print(f"sent to {args.name}{busy}")
 
 
 # ---------- delegation: a worker hands a small job to an external agent's worker ----------
@@ -9910,6 +10154,8 @@ def hook_agent_stop(protocol):
         (d / "ended-error").write_text(now())
         said = agent.error_text(w)
         why = f"{agent.label} ({data.get('model') or w.get('model') or '?'}): {said or 'turn ended with status error'}"
+        with contextlib.suppress(Exception):
+            router_breaker().record_failure(agent.name, data.get("model") or w.get("model"), reason=why)
         with registry() as reg:
             w = reg["workers"][name]
             if w["status"] not in ("API_ERROR", "WAITING_PERMISSION"):
@@ -9953,6 +10199,17 @@ def hook_agent_stop(protocol):
             raise_alert(tr(f"{agent.label} worker {name} 催了 {proto.nags} 次仍没汇报就停下了；`claudesec peek {name}` 看看。",
                            f"{agent.label} worker {name} stopped without reporting after {proto.nags} reminder(s); "
                            f"have a look with `claudesec peek {name}`."))
+    # Stop Hook missed-watch self-heal for agy workers (design.md §1.2.2): if the turn ended
+    # normally after reporting, is not in discuss mode, has not been nudged yet, and forgot to
+    # re-arm `claudesec watch`, ask it to arm the watch in 0s instead of waiting 2 min for rescue.
+    if (proto.protocol == "agy" and status == "completed" and w.get("mode") != "discuss"
+            and marker.exists() and not (d / "finish").exists() and nagged == 0
+            and agy_worker_events() and agy_worker_watch_rules(name)
+            and config().get("watch_stop_heal", True) and not watcher_armed(name)):
+        return reply(proto.stop_reply(
+            tr(f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），不用输出多余文字。",
+               f"Before ending this turn, arm `{SELF} watch` as a background command (do not wait for it); "
+               "no extra text needed.")))
     marker.unlink(missing_ok=True)
     idle()
     if (d / "finish").exists() and status == "completed":
@@ -10258,6 +10515,20 @@ def hook_agy_secretary_stop():
     else:
         ack_events(conv=conv_of(data))
     update_agy_secretary_state(status="idle", updated_at=time.time())
+    # Stop Hook missed-watch self-heal (design.md §1.2.2): if the secretary finished normally,
+    # has not already been nudged in this turn, and forgot to arm `claudesec watch`, ask it to
+    # arm immediately (max once per turn) instead of waiting 2 min for paste rescue.
+    nagged = bool(data.get("continuationActive")) or int(data.get("executionNum") or 0) > 0
+    if (reason not in ("ERROR", "USER_CANCELED") and not nagged
+            and config().get("watch_stop_heal", True) and not watcher_armed(None)):
+        return reply({
+            "decision": "continue",
+            "reason": tr(
+                f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），不用输出多余文字。",
+                f"Before ending this turn, arm `{SELF} watch` as a background command (do not wait for it); "
+                "no extra text needed.",
+            ),
+        })
     reply({})
 
 
@@ -10726,14 +10997,8 @@ def describe_request(tool, inp):
     return f"{tool}: {what}".replace("\n", " ")[:300]
 
 
-def raise_alert(text, key=None):
-    """Deliver an alert (or a worker's report, which comes by this channel too) to the secretary.
-    A Claude Code secretary's watcher reads alerts/; an agy secretary has no such hook, so the
-    same text is also recorded as an event that its `claudesec watch` hands over. The file stays
-    the durable copy either way, so switching secretary_agent never loses one."""
-    if secretary_agent() == "agy":
-        record_event(text, kind=alert_kind(text), key=key)
-        return
+def raise_alert_file(text, key=None):
+    """Write an alert file into HOME/alerts/ for a Claude Code secretary's asyncRewake watcher."""
     d = HOME / "alerts"
     d.mkdir(parents=True, exist_ok=True)
     filename = f"{key}.txt" if key else f"{time.time_ns()}.txt"
@@ -10750,6 +11015,17 @@ def raise_alert(text, key=None):
         finally:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
+
+
+def raise_alert(text, key=None):
+    """Deliver an alert (or a worker's report, which comes by this channel too) to the secretary.
+    Dispatches through the active SecretaryRuntime: Claude Code reads alerts/, while agy (and
+    future Path B direct-API runtimes) receive UMB events."""
+    rt = secretary_runtime()
+    if rt.uses_event_queue:
+        rt.deliver_event(text, kind=alert_kind(text), key=key)
+        return
+    raise_alert_file(text, key=key)
 
 
 def hook_worker_permission(name):
@@ -10844,6 +11120,8 @@ def hook_worker_stop_failure(name):
             w["alerted_for"] = f"API_ERROR|{w['last_report_at']}"
     (worker_dir(name) / "ended-error").write_text(now())
     append_log(name, "api-error", err)
+    with contextlib.suppress(Exception):
+        router_breaker().record_failure(w.get("agent") or "claude", w.get("model"), reason=err)
     unread = delivered_unread(name)
     if unread:
         append_log(name, "api-error", tr("这一轮里刚交回、它可能没读到的委托结果：", "delegation results handed over in that turn, "
@@ -11707,6 +11985,8 @@ def main():
     s = sub.add_parser("spawn"); s.add_argument("name"); s.add_argument("--dir")
     s.add_argument("--model"); s.add_argument("--discuss", action="store_true")
     s.add_argument("--agent", choices=list(AGENTS))  # named: delegate_model if listed in delegate_agent
+    s.add_argument("--profile", choices=list(ROUTING_PROFILES),
+                   help="semantic routing tier (interactive|autonomous|deep_reason|fast_cheap)")
     s.add_argument("--for", dest="for_worker", metavar="WORKER"); s.add_argument("--budget", type=float, metavar="USD")
     s.add_argument("--effort", choices=EFFORTS); s.set_defaults(fn=cmd_spawn)
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
@@ -11758,6 +12038,10 @@ def main():
                    help=f"give up (and say so, to re-arm) after this many seconds (default {WATCH_TIMEOUT})")
     s.add_argument("--once", action="store_true",
                    help="exit 1 instead of reporting a timeout; for scripts and tests")
+    s.add_argument("--batch", action="store_true",
+                   help=f"coalesce bursts of unread events within {COALESCE_DEFAULT_MS}ms (up to 36 KiB)")
+    s.add_argument("--coalesce-ms", type=int, default=None, metavar="MS",
+                   help="custom coalescing micro-window in milliseconds (0 disables batching)")
     s.set_defaults(fn=cmd_watch)
     s = sub.add_parser("show"); s.add_argument("number"); s.set_defaults(fn=cmd_show)
     sub.add_parser("stale").set_defaults(fn=cmd_stale)

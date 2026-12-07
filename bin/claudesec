@@ -523,6 +523,7 @@ DEFAULT_CONFIG = {
     "agy_secretary_statusline": True,  # custom agy statusLine (cache hit rate, tokens, cost, quota; subtracts watch task)
     "agy_hide_active_items": True,     # hideActiveItems: true via --settings so the routine `claudesec watch` bar stays hidden
     "agy_alt_screen_mode": "always",   # altScreenMode via --settings ("always" pins input bar to bottom; false/""/null omits)
+    "agy_copy_on_select": True,        # copyOnSelect via --settings: drag-selecting text copies it on release; false omits (uses the global agy setting)
     # What `claudesec delegate` starts unless told --agent / --model: the first of these available here.
     "delegate_agent": ["cursor", "ttadk", "codex"],
     "delegate_model": None,           # None: the picked agent's default model
@@ -4550,11 +4551,20 @@ def agy_secretary_env():
 
 
 def agy_secretary_settings_file(cfg):
-    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems + altScreenMode)
-    without touching the user's global ~/.gemini/antigravity-cli/settings.json. Returns Path or None."""
+    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems + altScreenMode +
+    copyOnSelect) without touching the user's global ~/.gemini/antigravity-cli/settings.json.
+    Returns Path or None."""
     settings = {}
     if not setting_off(cfg.get("agy_hide_active_items", True)):
         settings["hideActiveItems"] = True
+    # agy's alt-screen mode enables mouse reporting, so tmux forwards drags to agy instead of
+    # entering copy-mode; selection&copy then works only through agy's own mouse selection, which
+    # a global copyOnSelect=false (the user's pick for interactive agy) would silently disable.
+    copy_sel = cfg.get("agy_copy_on_select", True)
+    if isinstance(copy_sel, str):
+        copy_sel = copy_sel.strip()
+    if copy_sel and not setting_off(copy_sel):
+        settings["copyOnSelect"] = True
     alt = cfg.get("agy_alt_screen_mode", "always")
     if alt is True:
         alt = "always"

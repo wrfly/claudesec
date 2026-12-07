@@ -555,6 +555,92 @@ class IsolatedLoginCliTests(unittest.TestCase):
             self.assertNotIn("FAIL_SECRET_XYZ", r3.stdout + "\n" + r3.stderr)
 
 
+class LoginDiagnosticsCliTests(unittest.TestCase):
+    """login must honour --timeout, surface every new device-code URL, and never let the
+    real ttadk error fall out of the failure tail."""
+
+    def _run_login(self, body, *args, timeout=25):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        pool_home = root / "pool"
+        fake = root / "fake-ttadk"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys, time\n"
+            f"ROOT = pathlib.Path({str(root)!r})\n"
+            + body
+        )
+        fake.chmod(0o755)
+        env = dict(os.environ)
+        env["TTADK_POOL_HOME"] = str(pool_home)
+        env["TTADK_BIN"] = str(fake)
+        env["TTADK_POOL_UPSTREAM"] = "http://127.0.0.1:9/"  # fast local fail, no external network
+        started = time.monotonic()
+        r = subprocess.run([sys.executable, str(POOL_BIN), "login", *args],
+                           env=env, capture_output=True, text=True, timeout=timeout)
+        return r, time.monotonic() - started, root, pool_home
+
+    def test_timeout_is_enforced_while_ttadk_keeps_polling(self):
+        """A plain stdout read blocks forever if nobody approves; --timeout must still fire."""
+        body = (
+            "print('Logging in... visit: https://sso.bytedance.com/device?usercode=SLOW-0001', flush=True)\n"
+            "(ROOT / 'child.pid').write_text(str(os.getpid()))\n"
+            "time.sleep(120)\n"
+        )
+        r, elapsed, root, pool_home = self._run_login(body, "--timeout", "1", timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("timed out after 1s", r.stderr)
+        self.assertLess(elapsed, 20, "login must not hang past --timeout")
+        accounts = pool_home / "accounts"
+        self.assertFalse(accounts.exists() and any(accounts.iterdir()))
+        # The stuck ttadk child must be killed, not left polling in the background
+        pid = int((root / "child.pid").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_retry_prints_new_url_and_warnings_without_verbose(self):
+        """Every retry issues a fresh usercode: show it, and never hide ttadk's warnings."""
+        body = (
+            "print('Logging in... visit: https://sso.bytedance.com/device?usercode=FIRST-1111', flush=True)\n"
+            "print('⚠ SSO 请求超时，正在重试设备授权...', flush=True)\n"
+            "print('Logging in... visit: https://sso.bytedance.com/device?usercode=SECOND-2222', flush=True)\n"
+            "home = pathlib.Path(os.environ['HOME'])\n"
+            "(home / '.ttadk').mkdir(parents=True, exist_ok=True)\n"
+            "(home / '.config' / 'bytesso-nodejs').mkdir(parents=True, exist_ok=True)\n"
+            "(home / '.ttadk' / 'auth.json').write_text(json.dumps({\n"
+            "  'version': 1,\n"
+            "  'credentials': {'BYTEDANCE_SSO_TOKEN': {'value': 'tok_new', 'expires_at': '2099-01-01T00:00:00Z', 'source': 'builtin'}},\n"
+            "  'user_profile': {'user': {'email': 'alice@bytedance.com'}}\n"
+            "}))\n"
+            "(home / '.config' / 'bytesso-nodejs' / 'device-shared.json').write_text(json.dumps({'version': 'v1', 'credentials': {}}))\n"
+        )
+        r, _elapsed, _root, pool_home = self._run_login(body)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("usercode=FIRST-1111", r.stdout)
+        self.assertIn("usercode=SECOND-2222", r.stdout)
+        self.assertIn("上一条链接已失效", r.stdout)
+        # Warning lines are surfaced even without -v
+        self.assertIn("正在重试设备授权", r.stderr)
+        self.assertTrue((pool_home / "accounts" / "alice" / ".ttadk" / "auth.json").exists())
+
+    def test_failure_tail_keeps_real_error_even_with_trailing_noise(self):
+        body = (
+            "for i in range(30):\n"
+            "    print('filler-pre %02d' % i, flush=True)\n"
+            "print('❌ Authentication failed: device code expired', flush=True)\n"
+            "for i in range(15):\n"
+            "    print('filler-post %02d' % i, flush=True)\n"
+            "sys.exit(1)\n"
+        )
+        r, _elapsed, _root, _pool_home = self._run_login(body)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("failed (exit 1", r.stderr)
+        tail = r.stderr[r.stderr.index("failed (exit 1"):]
+        self.assertIn("只显示最后 40 行", tail)
+        self.assertIn("device code expired", tail)
+
+
 class ClaudesecIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.m = load_pool()

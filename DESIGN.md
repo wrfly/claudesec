@@ -902,17 +902,24 @@ headless Chrome（各约 750MB，记为「可能」），rcqueue 在跑所以它
   连同当时的条目编号；用户说话（secretary-prompt 见到用户自己的话）删掉它，出现新编号也从头算。`[]` 关掉。
 - agy 秘书下「用户说话」要认准：`PreInvocation` 的 `lastUserInput` 是会话里**最近一条**用户消息，`claudesec watch`
   送一条 `[闲置]` 叫起的轮次里它还是用户上一句，照它算就是「用户又说话了」，于是每轮都把 `idle-nudges.json` 删掉、
-  退避回到 5 分钟（12-07 10:39 与 10:45 连叫两次 5 分钟，#116 还在等）。改看 transcript 的 `USER_INPUT`
-  `step_index`：agy 只在用户真发消息时写一条，后台命令结束（watch 送事件）、claudesec 打进来的补挂行、定时器都不写；
-  步号比上次记录的更新，或字数与上一轮开头不同（transcript 可能慢半拍；同一个字发两遍也是用户来了），才算用户说话。
-  两者都没法判断时（老版本 agy、transcript 还没落盘）退回比字数。`user-turn`（能否弹选择框）用同一个判断。
+  退避回到 5 分钟（12-07 10:39 与 10:45 连叫两次 5 分钟，#116 还在等）。判定改用（`agy_user_turn`）：
+  1. **字数变了**：只有用户本人会写 `lastUserInput`，watch 叫起 / worker 汇报叫起 / claudesec 打进来的补挂行都重复上一轮。
+     存的是全文 sha256（`last_user_hash`）—— 存 500 字前缀再跟全文比，超过 500 字的消息之后每一轮都会误判（rvp16）。
+  2. **同一句再发一遍**：agy 只在用户真发消息时写一条 `USER_INPUT`，后台命令结束 / 补挂行 / 定时器都不写。所以比
+     transcript 最新 `USER_INPUT` 的 `step_index`：步号比记录的大、且该步文字与 `lastUserInput` 一致，才算第二条消息。
+     步号连同会话 `last_user_conv` 一起存：换会话后步号从 1 重计，留着旧会话的大步号会漏判（rvp16）。
+  3. **transcript 慢半拍**：勾子读的时候步号可能还没落盘。这时把 hash 记进 `user_pending`，同一轮后续 `PreInvocation`
+     和 `Stop` 用 `agy_settle_user_step()` 把随后出现的相符步号补记下来，下一轮 watch 就不会把这次落盘当成用户又来了一句（rvp16）。
+  两者都没法判断时（老版本 agy、transcript 还没落盘、同一句且步号未落盘）保守判「不是用户发言」：宁可少重置一次，
+  也不误重置。`user-turn`（能否弹选择框）用同一个判断。
 - 「别打扰我」：`claudesec dnd on` 写 `dnd`，有它就不叫；`dnd off` 删掉。以前「别打扰我」只是宪法里的一句，没有状态。
 - 提醒是一条「[闲置]」告警，经告警监听叫醒秘书；那一轮不是用户开的，选择框会被拒，所以宪法写明用文字问。
 
 已验证（单测 tests/test_idle.py）：闲置不够不叫、够了叫一次且不重复、退避到 15 分钟、三次后停、用户说话重置、新条目重置、
 忙着 / 没在跑不叫、只有搁置不叫、dnd、`idle_ask_minutes: []`。agy 秘书下（tests/test_agy_events.py 的 IdleBackoff）：
 watch 叫起的 [闲置] 轮次不算用户说话，退避照走到 15、30；用户新发一句（含同一句再发一遍）才重置；补挂行和 worker 汇报不算；
-没有 transcript 时按字数判断；只有用户开的轮次才写 `user-turn`。
+没有 transcript 时按字数判断；超过 500 字的长消息之后退避照常走；transcript 慢半拍时同一轮后续 PreInvocation / Stop 会补记步号，
+后续 watch 不误重置；换会话后步号重计也不漏判；同一句且步号未落盘时保守不重置、落盘后也不重复计数；只有用户开的轮次才写 `user-turn`。
 
 ### 「待问」漏问（`ask_overdue_minutes`）
 

@@ -1576,6 +1576,7 @@ class IdleBackoff(EventsBase):
         self.cs.secretary_idle_minutes = lambda: self.idle_min
         self.last_input = ""
         self.step = 0
+        self.conv = "sec"
         self.said = []
 
     def add(self, text):
@@ -1586,7 +1587,7 @@ class IdleBackoff(EventsBase):
     def write_transcript(self):
         """The USER_INPUT steps agy has written so far: one per message the user sent, numbered
         where agy put it (an empty list: no transcript at all)."""
-        path = self.cs.agy_dir() / "brain" / "sec" / ".system_generated" / "logs" / "transcript.jsonl"
+        path = self.cs.agy_dir() / "brain" / self.conv / ".system_generated" / "logs" / "transcript.jsonl"
         if not self.said:
             path.unlink(missing_ok=True)
             return
@@ -1598,27 +1599,34 @@ class IdleBackoff(EventsBase):
                    for idx, text in self.said]
         path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n")
 
-    def turn(self, last_user_input, invocation=0):
+    def turn(self, last_user_input, invocation=0, conv="sec"):
         """One PreInvocation, at the step agy is at, as agy sends it."""
-        self.last_input = last_user_input
+        self.last_input, self.conv = last_user_input, conv
         self.run_hook(self.cs.hook_agy_secretary_prompt,
-                      {"conversationId": "sec", "invocationNum": invocation,
+                      {"conversationId": conv, "invocationNum": invocation,
                        "initialNumSteps": self.step, "lastUserInput": last_user_input},
                       {"CLAUDESEC_SECRETARY": "1"})
 
-    def say(self, text):
-        """The user typing `text`: agy appends a USER_INPUT step and starts a turn."""
-        self.said.append((self.step, text))
-        self.write_transcript()
+    def say(self, text, landed=True):
+        """The user typing `text`: agy appends a USER_INPUT step and starts a turn. `landed` False is
+        the transcript a beat behind: the hook runs before the step is written."""
+        if landed:
+            self.said.append((self.step, text))
+            self.write_transcript()
         self.step += 1
-        self.turn(text)
+        self.turn(text, conv=self.conv)
         self.cs.update_agy_secretary_state(status="idle")
+
+    def flush(self, idx, text=None):
+        """The step agy writes a moment later for the words a turn already opened with."""
+        self.said.append((idx, text if text is not None else self.last_input))
+        self.write_transcript()
 
     def wake(self):
         """The turn a `claudesec watch` starts: no USER_INPUT step of its own, so agy still reports
         the user's older message; it ends normally, acking what the watch handed over."""
         self.step += 1
-        self.turn(self.last_input)
+        self.turn(self.last_input, conv=self.conv)
         self.cs.update_agy_secretary_state(status="idle")
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "sec", "terminationReason": "COMPLETED"},
@@ -1687,14 +1695,81 @@ class IdleBackoff(EventsBase):
         # The user's step is written a moment after the hook that opens the turn reads it: the
         # words still tell, and the turn after must not take that step for a new message.
         self.add("[w] 一")
-        self.step, self.last_input = 3, "第一句"
-        self.turn("第一句")                           # no USER_INPUT on disk yet
+        self.step = 3
+        self.say("第一句", landed=False)               # no USER_INPUT on disk yet
         self.assertTrue((self.home / self.cs.USER_TURN).exists())
-        self.said.append((2, "第一句"))               # it lands right after
-        self.write_transcript()
-        self.cs.update_agy_secretary_state(status="idle")
+        self.flush(2)                                 # it lands right after
         self.assertEqual(len(self.nudge(5)), 1)
         self.assertEqual(self.nudge(6), [])           # that same step is not a second message
+
+    def test_the_late_step_is_picked_up_without_a_nudge_in_between(self):
+        # rvp16: a recorded baseline (a step from an earlier message) plus a late flush. The turn's
+        # later PreInvocation / Stop must record the step itself, or the next watch turn reads the
+        # flush as the user arriving again.
+        self.add("[w] 一")
+        self.say("第一句")                             # baseline: step 0
+        self.assertEqual(len(self.nudge(5)), 1)
+        self.step = 9
+        self.say("第二句", landed=False)               # the transcript is behind again
+        self.assertTrue((self.home / self.cs.USER_TURN).exists())
+        self.flush(8)
+        self.turn("第二句", invocation=1)              # a later step of the same turn: it settles
+        self.assertEqual(self.cs.read_agy_secretary_state().get("last_user_step"), 8)
+        self.assertEqual(len(self.nudge(5)), 1)       # a new message starts the waits over
+        self.assertEqual(self.nudge(6), [])           # and the flush is not a third message
+
+    def test_a_late_flush_settled_by_the_stop_hook_too(self):
+        self.add("[w] 一")
+        self.step = 3
+        self.say("第一句", landed=False)
+        self.flush(2)
+        self.run_hook(self.cs.hook_agy_secretary_stop,
+                      {"conversationId": "sec", "terminationReason": "COMPLETED"},
+                      {"CLAUDESEC_SECRETARY": "1"})
+        self.assertEqual(self.cs.read_agy_secretary_state().get("last_user_step"), 2)
+        self.assertEqual(len(self.nudge(5)), 1)
+        self.assertEqual(self.nudge(6), [])
+
+    def test_a_message_longer_than_the_state_used_to_keep(self):
+        # rvp16: the state kept a 500-character prefix but compared against the whole message, so
+        # every turn after a long one looked like the user speaking and the waits never backed off.
+        self.add("[w] 一")
+        long_text = "这是一条很长的消息。" * 80            # ~800 characters
+        self.assertGreater(len(long_text), 500)
+        self.say(long_text)
+        self.assertEqual(len(self.nudge(5)), 1)
+        self.assertEqual(self.nudge(6), [])
+        self.assertEqual(self.nudge(14), [])
+        self.assertEqual(len(self.nudge(15)), 1)       # backed off, not stuck at 5
+
+    def test_the_same_words_again_with_the_transcript_a_beat_behind_is_not_double_counted(self):
+        # Words identical to the last message's, and no step on disk yet, cannot be told apart from a
+        # watch-woken turn: it is not counted (the waits do not start over), and the step that lands
+        # afterwards is recorded as that message so no later turn counts it either.
+        self.add("[w] 一")
+        self.say("继续")                               # step 0, counted
+        self.assertEqual(len(self.nudge(5)), 1)
+        self.step = 5
+        self.say("继续", landed=False)                  # the second message, its step not written yet
+        self.assertEqual(self.nudge(5), [])            # undecidable now: not counted, not reset
+        self.flush(4)                                   # it lands
+        self.assertEqual(self.cs.read_agy_secretary_state().get("user_pending"),
+                         self.cs.agy_text_hash("继续"))   # still owed a settle
+        self.assertEqual(self.nudge(6), [])             # and never counted as a third message
+
+    def test_a_new_conversation_numbers_its_steps_from_one_again(self):
+        # rvp16: a kept step of 50 in a conversation that has ended must not stop the same words
+        # sent in a new one (whose steps start at 1) from counting as the user speaking.
+        self.add("[w] 一")
+        self.say("继续")                               # conversation sec, step 0
+        self.assertEqual(len(self.nudge(5)), 1)
+        self.flush(50, "旧会话里的一句")                 # an old, high step in the old conversation
+        self.cs.update_agy_secretary_state(last_user_step=50)
+        self.said, self.step = [], 0
+        self.conv = "sec2"
+        self.say("继续", landed=False)                  # a new conversation, the same words
+        self.flush(1)
+        self.assertEqual(len(self.nudge(5)), 1)        # counted: them speaking, not a flush
 
     def test_only_a_user_turn_may_open_a_choice_box(self):
         self.say("第一句")

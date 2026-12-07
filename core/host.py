@@ -541,6 +541,21 @@ class RemoteSessionHost:
     def _format_cmd(cmd: Union[str, Sequence[str]], env: Optional[Mapping[str, str]] = None) -> str:
         return TmuxSessionHost._format_cmd(cmd, env)
 
+    @staticmethod
+    def _clipboard_forwarding_script() -> str:
+        """Shell that puts the remote tmux server at `set-clipboard on`, for the same reason as the
+        local clipboard_forwarding(): tmux 3.5's default `external` drops the bare OSC 52 a pane's
+        copy-on-select emits, so copying a remote worker's output would leave the clipboard empty.
+        Server option, so one call serves every window in the session; set only when it is not
+        already on, and `allow-passthrough` is not involved (a bare OSC 52 needs no \\ePtmux;
+        wrapper). Runs after the first session exists — a tmux server with no sessions has no
+        options to show — prints nothing (spawn's return is the window id) and cannot fail the
+        spawn: a tmux too old to know the option just errors, tolerated here."""
+        return (
+            "if [ \"$(tmux show-options -sv set-clipboard 2>/dev/null)\" != on ]; then "
+            "tmux set-option -s set-clipboard on 2>/dev/null || true; fi"
+        )
+
     # ---------- SessionHost interface ----------
 
     def spawn(
@@ -563,10 +578,14 @@ class RemoteSessionHost:
         q_cmd = shlex.quote(wrapped_cmd)
         remote_script = (
             f"if tmux has-session -t {q_sess_eq} 2>/dev/null; then "
-            f"tmux new-window -d -t {q_sess_target} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}; "
+            f"win=$(tmux new-window -d -t {q_sess_target} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}); "
             f"else "
-            f"tmux new-session -d -s {q_sess} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}; "
-            f"fi"
+            f"win=$(tmux new-session -d -s {q_sess} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}); "
+            f"fi || exit $?; "
+            # Only now is there a server to hold the option; a no-op when it is already on.
+            + self._clipboard_forwarding_script()
+            + "; "
+            + "printf '%s\\n' \"$win\""
         )
         win_id = self.run_remote(remote_script, check=True).stdout.strip()
         return SessionHandle(

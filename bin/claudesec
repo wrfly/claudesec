@@ -1048,6 +1048,7 @@ def cmd_start(args):
             tmux("set-option", "-p", "-t", pane, "@claudesec-role", "secretary", check=False)
             with contextlib.suppress(Exception):
                 arrange_dashboard(sess)
+            clipboard_forwarding()  # server option, and this process may not outlive the respawn
             tmux("respawn-pane", "-k", "-t", pane, "-c", str(HOME), restart_run)
     tmux("set-option", "-p", "-t", pane, "@claudesec-role", "secretary", check=False)
     extended_keys()

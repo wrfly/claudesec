@@ -110,6 +110,31 @@ class StartLandsOnSecretary(unittest.TestCase):
             self.start(detach=True)
         self.assertEqual(self.calls, [])
 
+    def test_restart_enables_clipboard_forwarding_before_the_respawn_kills_us(self):
+        # `claudesec --restart -d` run from the secretary's own Bash: respawn-pane kills this
+        # process, so only what runs before it happens. Server option: no reattach needed.
+        clipboard = []
+        self.cs.clipboard_forwarding = lambda: clipboard.append(len(self.calls))
+
+        def tmux(*args, check=True, timeout=None):
+            self.calls.append(args)
+            if args[0] == "respawn-pane":
+                raise SystemExit("killed with the pane")
+            return ""
+
+        self.cs.tmux = tmux
+        with self.assertRaises(SystemExit):
+            self.start(restart=True, detach=True)
+        self.assertEqual(len(clipboard), 1, "clipboard_forwarding must run before respawn-pane")
+        self.assertLess(clipboard[0], len(self.calls))
+
+    def test_a_running_secretary_also_enables_clipboard_forwarding(self):
+        clipboard = []
+        self.cs.clipboard_forwarding = lambda: clipboard.append(True)
+        self.start(detach=True)
+        self.assertNotIn("respawn-pane", [c[0] for c in self.calls])
+        self.assertEqual(clipboard, [True])
+
     def test_detached_start_leaves_the_users_view(self):
         with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1/default,1,0"}):
             self.start(detach=True)

@@ -550,6 +550,8 @@ class EventQueue(EventsBase):
                         break
                 time.sleep(0.05)
             self.assertTrue(self.cs.watcher_armed(), "initial watch did not acquire lock")
+            self.assertTrue(self.cs.watcher_armed(None, conv="conv-old-111"))
+            self.assertFalse(self.cs.watcher_armed(None, conv="conv-new-222"))
             self.assertEqual(meta_old.get("pid"), proc_old.pid)
             self.assertEqual(meta_old.get("conv"), "conv-old-111")
 
@@ -581,11 +583,16 @@ class EventQueue(EventsBase):
             self.assertEqual(meta_new.get("conv"), "conv-new-222")
             self.assertIsNone(proc_new.poll())
 
-            # Events now deliver to the new conversation's watch cleanly
+            # Events now deliver to the new conversation's watch cleanly, without leaking takeover log to stdout
             self.cs.raise_alert("worker w1 DONE after rotate")
             out, err = proc_new.communicate(timeout=5)
             self.assertEqual(proc_new.returncode, 0, err)
             self.assertIn("worker w1 DONE after rotate", out)
+            self.assertNotIn("replaced stale watch", out)
+            lifecycle_log = (self.home / "lifecycle.log").read_text()
+            self.assertIn("replaced stale watch", lifecycle_log)
+            self.assertIn("conv-old-111", lifecycle_log)
+            self.assertIn("conv-new-222", lifecycle_log)
         finally:
             for p in (proc_old, proc_new):
                 if p is None:
@@ -597,6 +604,62 @@ class EventQueue(EventsBase):
                     p.stdout.close()
                 if p.stderr:
                     p.stderr.close()
+
+    def test_foreign_conv_watch_lock_does_not_blind_preinvocation_or_stop_hook(self):
+        import fcntl
+        # Simulate `/new` inside the same agy process: old conversation's watch still holds
+        # events-watch.lock while the secretary is now in `conv-new`.
+        lock_path = self.home / self.cs.EVENT_WATCH
+        lock_path.write_text(json.dumps({
+            "pid": os.getpid(), "proc_start": None, "ppid": os.getppid(),
+            "who": None, "conv": "conv-old",
+        }) + "\n")
+        with open(lock_path, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            try:
+                self.assertTrue(self.cs.watcher_armed(None))
+                self.assertTrue(self.cs.watcher_armed(None, conv="conv-old"))
+                self.assertFalse(self.cs.watcher_armed(None, conv="conv-new"))
+
+                # 1) PreInvocation for conv-new must see watch as unarmed and inject waiting events
+                self.cs.raise_alert("worker w-slash-new DONE")
+                self.cs.update_agy_secretary_state(run_pid=0, session_id="conv-new", status="idle")
+                out_pre = json.loads(self.run_hook(
+                    self.cs.hook_agy_secretary_prompt,
+                    {"conversationId": "conv-new", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "hi"},
+                    {"CLAUDESEC_SECRETARY": "1"},
+                ))
+                pre_msg = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_pre.get("injectSteps", []))
+                self.assertIn("worker w-slash-new DONE", pre_msg)
+
+                # 2) Stop hook for conv-new must still trigger missed-watch self-heal despite conv-old's lock
+                out_stop_new = json.loads(self.run_hook(
+                    self.cs.hook_agy_secretary_stop,
+                    {"conversationId": "conv-new", "terminationReason": "COMPLETE", "executionNum": 0},
+                    {"CLAUDESEC_SECRETARY": "1"},
+                ))
+                self.assertEqual(out_stop_new.get("decision"), "continue")
+                self.assertIn("watch", out_stop_new.get("reason", ""))
+
+                # 3) Next PreInvocation for conv-new with no pending events injects the arm-watch reminder
+                self.cs.update_agy_secretary_state(run_pid=0, session_id="conv-new", status="idle")
+                out_pre2 = json.loads(self.run_hook(
+                    self.cs.hook_agy_secretary_prompt,
+                    {"conversationId": "conv-new", "invocationNum": 0, "initialNumSteps": 3, "lastUserInput": "ok"},
+                    {"CLAUDESEC_SECRETARY": "1"},
+                ))
+                pre_msg2 = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_pre2.get("injectSteps", []))
+                self.assertIn("claudesec watch", pre_msg2)
+
+                # 4) Stop hook for conv-old (the actual lock holder) sees its watch as armed -> no self-heal nag
+                out_stop_old = json.loads(self.run_hook(
+                    self.cs.hook_agy_secretary_stop,
+                    {"conversationId": "conv-old", "terminationReason": "COMPLETE", "executionNum": 0},
+                    {"CLAUDESEC_SECRETARY": "1"},
+                ))
+                self.assertEqual(out_stop_old, {})
+            finally:
+                fcntl.flock(held, fcntl.LOCK_UN)
 
 
 class ModeSwitch(EventsBase):

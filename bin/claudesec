@@ -4133,7 +4133,7 @@ def prepare_turn_events(who=None, conv=None, first_in_turn=True, take_new=True, 
     leaked = []
     now_t = time.time()
     with events_locked(who):
-        armed = watcher_armed(who)
+        armed = _watcher_armed_for(who, conv=conv)
         turn_map = _read_turn_events(who)
         claimed_ids = [] if first_in_turn else list(turn_map.get(conv_key, []))
         for ev in all_events(who):
@@ -4326,10 +4326,11 @@ def _takeover_foreign_conv_watch(home, who, new_conv):
             time.sleep(0.05)
     if process_alive(pid, proc_start):
         return False
-    lifecycle_note(
-        f"{now()} {who or 'secretary'}: replaced stale watch pid {pid} "
-        f"(conv {old_conv[:12]}) with conv {new_conv[:12]}"
-    )
+    with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
+        log.write(
+            f"{now()} {who or 'secretary'}: replaced stale watch pid {pid} "
+            f"(conv {old_conv[:12]}) with conv {new_conv[:12]}\n"
+        )
     return True
 
 
@@ -4706,10 +4707,11 @@ def alerts_to_events():
     return made
 
 
-def watcher_armed(who=None):
+def watcher_armed(who=None, conv=None):
     """Is anything armed to wake this session? A Claude Code `secretary-watch` hook, or an agy
     `claudesec watch` — which holds its watch lock for as long as it waits. For a worker (who is
-    its name) only the agy watch applies."""
+    its name) only the agy watch applies. When `conv` is provided, a lock held by a different
+    recorded conversation ID does not count as armed for this conversation."""
     if who is not None or secretary_agent() == "agy":
         path = event_home(who) / EVENT_WATCH
         if not path.exists():
@@ -4718,6 +4720,12 @@ def watcher_armed(who=None):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                want_conv = str(conv or "").strip()
+                if want_conv:
+                    meta = _read_watch_lock_meta(path)
+                    holder_conv = str(meta.get("conv") or meta.get("conversation_id") or "").strip()
+                    if holder_conv and holder_conv != want_conv:
+                        return False
                 return True
             fcntl.flock(lock, fcntl.LOCK_UN)
         return False
@@ -4732,6 +4740,16 @@ def watcher_armed(who=None):
             return True
         return False
     return True
+
+
+def _watcher_armed_for(who=None, conv=None):
+    """Call watcher_armed(who, conv=conv), staying compatible with tests that stub watcher_armed(who=None)."""
+    if conv:
+        try:
+            return watcher_armed(who, conv=conv)
+        except TypeError:
+            return watcher_armed(who)
+    return watcher_armed(who)
 
 
 # Routine markers are read first: such a body can quote the user's own words, which may say anything.
@@ -11536,7 +11554,7 @@ def hook_agent_stop(protocol):
     if (proto.protocol == "agy" and status == "completed" and w.get("mode") != "discuss"
             and (marker.exists() or bg_waiting) and not (d / "finish").exists() and nagged == 0
             and agy_worker_events() and agy_worker_watch_rules(name)
-            and config().get("watch_stop_heal", True) and not watcher_armed(name)):
+            and config().get("watch_stop_heal", True) and not _watcher_armed_for(name, conv=conv)):
         return reply(proto.stop_reply(
             tr(f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），不用输出多余文字。",
                f"Before ending this turn, arm `{SELF} watch` as a background command (do not wait for it); "
@@ -12096,7 +12114,7 @@ def hook_agy_secretary_stop():
     # arm immediately (max once per turn) instead of waiting 2 min for paste rescue.
     nagged = bool(data.get("continuationActive")) or int(data.get("executionNum") or 0) > 0
     if (reason not in ("ERROR", "USER_CANCELED") and not nagged
-            and config().get("watch_stop_heal", True) and not watcher_armed(None)):
+            and config().get("watch_stop_heal", True) and not _watcher_armed_for(None, conv=conv_of(data))):
         return reply({
             "decision": "continue",
             "reason": tr(

@@ -165,6 +165,120 @@ def agy_transcript(sid):
     return p if p.is_file() else None
 
 
+_AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])claudesec['\"]?\s+watch(?:\s|$)")
+_AGY_BG_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
+_AGY_BG_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.M)
+_AGY_BG_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+(?:finished|completed|failed|exited|cancelled|killed)', re.I)
+_AGY_BG_SENDER_DONE_RE = re.compile(
+    r"sender=(\S+).*?\b(?:finished|completed|failed|exited|cancelled|killed)\b", re.I | re.S
+)
+_AGY_BG_STATUS_DONE_RE = re.compile(
+    r"^Task:\s*(\S+)\s*\nStatus:\s*(?:DONE|COMPLETED|FAILED|KILLED|CANCELLED|STOPPED)\b", re.M | re.I
+)
+
+
+def agy_payload_background_tasks(data):
+    """Extract active non-watch, non-daemon background tasks from an agy Stop hook payload, if any."""
+    if not isinstance(data, dict):
+        return []
+    out = []
+    for item in data.get("background_tasks") or []:
+        if isinstance(item, str):
+            desc = item.strip()
+            if desc and not _AGY_WATCH_CMD_RE.search(desc):
+                out.append(desc)
+        elif isinstance(item, dict):
+            st = str(item.get("status") or "running").lower()
+            if st != "running":
+                continue
+            if item.get("is_daemon") or item.get("isDaemon"):
+                continue
+            desc = str(item.get("command") or item.get("description") or item.get("label") or item.get("id") or "").strip()
+            if desc and _AGY_WATCH_CMD_RE.search(desc):
+                continue
+            out.append(desc or tr("后台任务", "bg task"))
+    return out
+
+
+def agy_background_tasks(sid, since_iso=None):
+    """Active non-watch, non-daemon background tasks recorded in an agy conversation's transcript.jsonl.
+    Excludes `claudesec watch` (which every agy worker keeps armed for messages) and `IsDaemon` commands,
+    and ignores tasks created before `since_iso` (e.g. from a previous process before restart)."""
+    path = agy_transcript(sid)
+    if path is None:
+        return []
+    since_ts = None
+    if since_iso:
+        with contextlib.suppress(ValueError, TypeError):
+            since_ts = dt.datetime.fromisoformat(str(since_iso).replace("Z", "+00:00")).timestamp() - 5.0
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return []
+    daemon_cmds = set()
+    running = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        etype = entry.get("type")
+        if etype == "PLANNER_RESPONSE":
+            for tc in entry.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or "")
+                targs = tc.get("args") or {}
+                if not isinstance(targs, dict):
+                    continue
+                if tname == "run_command":
+                    is_daemon = _agy_unwrap_arg(targs.get("IsDaemon"))
+                    if is_daemon in (True, "true", "True", 1):
+                        cmd = str(_agy_unwrap_arg(targs.get("CommandLine")) or "").strip()
+                        if cmd:
+                            daemon_cmds.add(cmd)
+                elif tname == "manage_task":
+                    action = str(_agy_unwrap_arg(targs.get("Action")) or "").strip().lower()
+                    tid = str(_agy_unwrap_arg(targs.get("TaskId")) or "").strip()
+                    if action == "kill" and tid:
+                        running.pop(tid, None)
+        elif etype == "GENERIC":
+            content = str(entry.get("content") or "")
+            st = str(entry.get("status") or "").upper()
+            if st == "RUNNING":
+                m = _AGY_BG_START_RE.search(content)
+                if not m:
+                    continue
+                if since_ts is not None and entry.get("created_at"):
+                    with contextlib.suppress(ValueError, TypeError):
+                        cts = dt.datetime.fromisoformat(str(entry["created_at"]).replace("Z", "+00:00")).timestamp()
+                        if cts < since_ts:
+                            continue
+                tid = m.group(1)
+                dm = _AGY_BG_DESC_RE.search(content)
+                desc = dm.group(1).strip() if dm else tid
+                if _AGY_WATCH_CMD_RE.search(desc) or desc in daemon_cmds:
+                    continue
+                running[tid] = desc
+            else:
+                sm = _AGY_BG_STATUS_DONE_RE.search(content)
+                if sm:
+                    running.pop(sm.group(1), None)
+        elif etype == "SYSTEM_MESSAGE":
+            content = str(entry.get("content") or "")
+            for tid in _AGY_BG_DONE_RE.findall(content):
+                running.pop(tid, None)
+            sm = _AGY_BG_SENDER_DONE_RE.search(content)
+            if sm:
+                running.pop(sm.group(1), None)
+    return list(running.values())
+
+
 def _agy_unwrap_arg(val):
     if isinstance(val, str):
         s = val.strip()

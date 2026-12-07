@@ -41,6 +41,7 @@ import http.client
 import http.server
 import json
 import os
+import queue
 import re
 import secrets
 import shlex
@@ -1301,25 +1302,61 @@ def cmd_login(args):
             text=True,
             bufsize=1,
         )
-        printed_banner = False
+        printed_urls = 0
+        shown_url = None
         raw_lines = []
+        assert proc.stdout is not None
+        # ttadk keeps polling SSO until the device code is approved, so a plain
+        # `for line in proc.stdout` would block past --timeout and `proc.wait(timeout=...)`
+        # would never run. Drain stdout on a helper thread and apply the deadline here.
+        line_q = queue.Queue()
+
+        def _pump_lines(stream, sink):
+            try:
+                for raw in stream:
+                    sink.put(raw)
+            except (OSError, ValueError):
+                pass
+            finally:
+                sink.put(None)
+
+        threading.Thread(target=_pump_lines, args=(proc.stdout, line_q), daemon=True).start()
+        deadline = time.monotonic() + max(1, int(args.timeout))
         try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, args.timeout)
+                try:
+                    line = line_q.get(timeout=remaining)
+                except queue.Empty:
+                    raise subprocess.TimeoutExpired(cmd, args.timeout)
+                if line is None:
+                    break
                 clean = ANSI_RE.sub("", line).rstrip("\r\n")
                 raw_lines.append(redact_secrets(clean))
                 m = SSO_URL_RE.search(clean)
-                if m and not printed_banner:
+                if m:
                     url = m.group(0).rstrip(".,;)")
-                    printed_banner = True
-                    print("\n" + "=" * 68)
-                    print("请把下面 SSO 授权链接发给同事（或在无痕窗口打开）完成确认：")
-                    print(f"\n  {url}\n")
-                    print("对方在浏览器点击同意后，这里会自动保存并加入账号池（Ctrl+C 取消）...")
-                    print("=" * 68 + "\n", flush=True)
-                elif args.verbose and clean.strip():
-                    print(redact_secrets(clean), flush=True)
-            rc = proc.wait(timeout=args.timeout)
+                    if url != shown_url:
+                        # Every retry issues a fresh usercode; the previous link is dead.
+                        printed_urls += 1
+                        shown_url = url
+                        print("\n" + "=" * 68)
+                        if printed_urls == 1:
+                            print("请把下面 SSO 授权链接发给同事（或在无痕窗口打开）完成确认：")
+                        else:
+                            print("SSO 重新发起了授权，上一条链接已失效，请改用下面这条：")
+                        print(f"\n  {url}\n")
+                        print("对方在浏览器点击同意后，这里会自动保存并加入账号池（Ctrl+C 取消）...")
+                        print("=" * 68 + "\n", flush=True)
+                    elif args.verbose:
+                        print(redact_secrets(clean), file=sys.stderr, flush=True)
+                elif clean.strip():
+                    # Never swallow ttadk's warnings / retry notices: they are what explains
+                    # "the link stopped working" (e.g. "SSO 请求超时，正在重试设备授权").
+                    print(redact_secrets(clean), file=sys.stderr, flush=True)
+            rc = proc.wait()
         except KeyboardInterrupt:
             proc.terminate()
             try:
@@ -1329,11 +1366,28 @@ def cmd_login(args):
             sys.exit("\nttadk-pool: login cancelled.")
         except subprocess.TimeoutExpired:
             proc.kill()
-            sys.exit(f"\nttadk-pool: login timed out after {args.timeout}s.")
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            sys.exit(
+                f"\nttadk-pool: login timed out after {args.timeout}s "
+                f"(no token yet; the device code was probably never approved).\n"
+                f"  SSO env: {env.get('TTADK_SSO_ENV') or 'CN'}"
+                f"{'  <- try --env TT for TikTok/overseas accounts' if (env.get('TTADK_SSO_ENV') or 'CN') == 'CN' else ''}\n"
+                f"  Re-run with -v to see ttadk's raw output, or a larger --timeout."
+            )
 
         if rc != 0:
-            tail = "\n".join(raw_lines[-10:])
-            sys.exit(f"ttadk-pool: `ttadk auth login sso` failed (exit {rc}):\n{tail}")
+            tail_lines = raw_lines[-40:]
+            header = ""
+            if len(raw_lines) > len(tail_lines):
+                header = f"（共 {len(raw_lines)} 行输出，只显示最后 {len(tail_lines)} 行）\n"
+            tail = "\n".join(tail_lines)
+            sys.exit(
+                f"ttadk-pool: `ttadk auth login sso` failed "
+                f"(exit {rc}, SSO env {env.get('TTADK_SSO_ENV') or 'CN'}):\n{header}{tail}"
+            )
 
         info = read_account_credentials(stage)
         if not info["token"]:
@@ -1606,7 +1660,9 @@ def build_parser():
     sp.add_argument("--env", choices=["CN", "TT", "TEST"], help="TTADK_SSO_ENV (default: CN)")
     sp.add_argument("--timeout", type=int, default=600, help="Login wait timeout in seconds (default: 600)")
     sp.add_argument("--allow-duplicate", action="store_true")
-    sp.add_argument("-v", "--verbose", action="store_true")
+    sp.add_argument("-v", "--verbose", action="store_true",
+                    help="Also echo ttadk's raw lines that contain the device-code URL "
+                         "(other ttadk output is always shown on stderr)")
     sp.set_defaults(func=cmd_login)
 
     for name in ("status", "list"):

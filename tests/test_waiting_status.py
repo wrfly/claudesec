@@ -545,6 +545,182 @@ class WaitingStatusTests(unittest.TestCase):
         self.assertEqual(len(plan["steps"]), 3)
         self.assertEqual(plan["steps"][0], {"status": "in_progress", "title": "合并 PR #749"})
 
+    def test_agy_background_tasks_clears_fired_oneshot_timers_and_excludes_cron(self):
+        sid = "conv-timer-1"
+        base_entries = [
+            {
+                "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "tool_calls": [
+                    {"name": "schedule", "args": {"DurationSeconds": "60", "Prompt": '"检查 PR #749 CI 状态"'}},
+                    {"name": "schedule", "args": {"CronExpression": '"*/5 * * * *"', "Prompt": '"每 5 分钟巡检"'}},
+                    {"name": "schedule", "args": {
+                        "DurationSeconds": "120", "TimerCondition": '"any"', "Prompt": '"等待超时提醒"',
+                    }},
+                ],
+            },
+            {
+                "step_index": 2, "type": "GENERIC", "status": "RUNNING",
+                "created_at": "2026-12-07T01:10:00Z",
+                "content": "Tool is running as a background task with task id: conv-timer-1/task-t1\nTask Description: 检查 PR #749 CI 状态\n",
+            },
+            {
+                "step_index": 3, "type": "GENERIC", "status": "RUNNING",
+                "created_at": "2026-12-07T01:10:01Z",
+                "content": "Tool is running as a background task with task id: conv-timer-1/task-cron\nTask Description: 每 5 分钟巡检\n",
+            },
+            {
+                "step_index": 4, "type": "GENERIC", "status": "RUNNING",
+                "created_at": "2026-12-07T01:10:02Z",
+                "content": "Tool is running as a background task with task id: conv-timer-1/task-t2\nTask Description: 等待超时提醒\n",
+            },
+        ]
+        # Before timers fire: pending one-shot timers count; recurring cron is excluded
+        self._write_agy_transcript(sid, base_entries)
+        self.assertEqual(
+            self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"),
+            ["检查 PR #749 CI 状态", "等待超时提醒"],
+        )
+
+        # Real agy timer wakeup shape: sender=<task-id> content=<original prompt>, NO "finished" word.
+        # Firing task-t1 clears task-t1 AND cancels task-t2 (TimerCondition="any").
+        fired = base_entries + [{
+            "step_index": 5, "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": (
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                "<SYSTEM_MESSAGE>\n"
+                "[Message] timestamp=2026-12-07T01:11:00Z sender=conv-timer-1/task-t1 "
+                "priority=MESSAGE_PRIORITY_HIGH content=检查 PR #749 CI 状态\n"
+                "</SYSTEM_MESSAGE>"
+            ),
+        }]
+        self._write_agy_transcript(sid, fired)
+        self.assertEqual(self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"), [])
+
+        # Stop hook must NOT treat the fired timer as bg_waiting; it must still nag for a report
+        self._workers(w={
+            "status": "PROGRESS", "agent": "agy", "session": sid,
+            "window": "@1", "dir": "/tmp", "model": "gemini-4-neon-high",
+            "task": "t", "started_at": "2026-12-07T01:05:00+00:00",
+        })
+        stop_out = self._stop_agy(
+            "w", {"conversationId": sid, "terminationReason": "NO_TOOL_CALL", "continuationActive": False},
+        )
+        self.assertEqual(stop_out["decision"], "continue")
+        self.assertEqual(self.cs.read_registry()[1]["w"]["status"], "PROGRESS")
+
+    def test_agy_background_tasks_fallback_clears_timer_without_planner_response(self):
+        sid = "conv-timer-fallback"
+        self._write_agy_transcript(sid, [
+            {
+                "step_index": 1, "type": "GENERIC", "status": "RUNNING",
+                "created_at": "2026-12-07T01:10:00Z",
+                "content": "Tool is running as a background task with task id: conv-timer-fallback/task-9\nTask Description: 5分钟后检查部署\n",
+            },
+            {
+                "step_index": 2, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "content": "[Message] timestamp=2026-12-07T01:15:00Z sender=conv-timer-fallback/task-9 priority=MESSAGE_PRIORITY_HIGH content=5分钟后检查部署\n",
+            },
+        ])
+        self.assertEqual(self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"), [])
+
+    def test_agy_background_tasks_keeps_still_running_task_even_if_log_says_finished_or_failed(self):
+        sid = "conv-still-running"
+        entries = [
+            {
+                "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {
+                        "CommandLine": '"gh run watch 55555"', "NotificationTimeoutSeconds": "300",
+                    }},
+                ],
+            },
+            {
+                "step_index": 2, "type": "GENERIC", "status": "RUNNING",
+                "created_at": "2026-12-07T01:10:00Z",
+                "content": "Tool is running as a background task with task id: conv-still-running/task-ci\nTask Description: gh run watch 55555\n",
+            },
+            # Still-running heartbeat whose log body mentions both "finished" and "failed"
+            {
+                "step_index": 3, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    '[Message] timestamp=2026-12-07T01:15:00Z sender=conv-still-running/task-ci '
+                    'priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-still-running/task-ci" is still running after 5m.\n'
+                    "Recent output:\n"
+                    "lint job finished (0 failed)\n"
+                    "build job still in progress...\n"
+                    "</SYSTEM_MESSAGE>"
+                ),
+            },
+        ]
+        self._write_agy_transcript(sid, entries)
+        self.assertEqual(
+            self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"),
+            ["gh run watch 55555"],
+        )
+
+        # Server restart notice clears all previously running background tasks
+        self._write_agy_transcript(sid, entries + [{
+            "step_index": 4, "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": (
+                "[Message] timestamp=2026-12-07T01:18:00Z sender=system priority=MESSAGE_PRIORITY_LOW "
+                "content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n"
+            ),
+        }])
+        self.assertEqual(self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"), [])
+
+        # Once the real terminal completion arrives, the task is cleared
+        self._write_agy_transcript(sid, entries + [{
+            "step_index": 4, "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": (
+                '[Message] timestamp=2026-12-07T01:22:00Z sender=conv-still-running/task-ci '
+                'priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-still-running/task-ci" finished with result:\n'
+                "Command exited with code 0.\n"
+            ),
+        }])
+        self.assertEqual(self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"), [])
+
+    def test_cmd_shelve_protects_registry_waiting_even_after_earlier_done_log(self):
+        self._workers(w={
+            "status": "WAITING", "agent": "agy", "session": "conv-auto",
+            "window": None, "dir": str(self.home), "model": "gemini-4-neon-high",
+            "task": "PR 749", "last_summary": "等待后台任务：gh run watch 749",
+            "started_at": "2026-12-07T01:00:00+00:00",
+        })
+        self.cs.conversation_exists = lambda w: True
+        # Earlier turn ended with DONE; current turn was auto-marked WAITING without a new log entry
+        self.cs.append_log("w", "worker→secretary", "TYPE: DONE\nDID: 上一轮完成\nRESULT: ok\nDECISIONS: 无\n")
+
+        with self.assertRaises(SystemExit) as cm:
+            self.cs.cmd_shelve(SimpleNamespace(name="w", note="n", as_name=None, force=False))
+        self.assertIn("waiting on a background task", str(cm.exception))
+        self.assertEqual(self.cs.read_registry()[1]["w"]["status"], "WAITING")
+
+        # --force and by="exit" / by="model" are still allowed
+        for kwargs in ({"by": "exit"}, {"by": "model"}, {"force": True}):
+            self._workers(w={
+                "status": "WAITING", "agent": "agy", "session": "conv-auto",
+                "window": None, "dir": str(self.home), "model": "gemini-4-neon-high",
+                "task": "PR 749", "last_summary": "等待后台任务：gh run watch 749",
+                "started_at": "2026-12-07T01:00:00+00:00",
+            })
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.cs.cmd_shelve(SimpleNamespace(**{"name": "w", "note": "n", "as_name": None, "force": False, **kwargs}))
+            self.assertEqual(self.cs.read_registry()[1]["w"]["status"], "SHELVED", kwargs)
+
+    def test_claude_worker_stop_hook_reminder_mentions_waiting(self):
+        self._workers(
+            cc={"status": "PROGRESS", "dir": "/tmp", "task": "t", "session": "s1", "window": "@1", "model": "claude-opus-5-5"},
+            sub={"status": "PROGRESS", "dir": "/tmp", "task": "t", "session": "s2", "window": "@2",
+                 "model": "claude-opus-5-5", "delegated_by": "cc"},
+        )
+        for name in ("cc", "sub"):
+            raw = self._run_io(lambda n=name: self.cs.hook_worker_stop(n), json.dumps({}))
+            reply = json.loads(raw)
+            self.assertEqual(reply["decision"], "block")
+            self.assertIn("TYPE: WAITING", reply["reason"], name)
+            self.assertIn("BLOCKED", reply["reason"], name)
+
 
 if __name__ == "__main__":
     unittest.main()

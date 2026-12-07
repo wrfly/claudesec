@@ -6,8 +6,8 @@
 
 ## 汇报
 
-DONE / FAILED / BLOCKED / NEED_DECISION 用 `SendMessage(to: "{{SECRETARY}}", message: ...)` 发；
-PROGRESS 不用 SendMessage，在 Bash 里跑（打印 `recorded: ...` 就是记下了）：
+DONE / FAILED / BLOCKED / NEED_DECISION（以及带 `NOTIFY:` 需立刻通知秘书的 PROGRESS / WAITING）用 `SendMessage(to: "{{SECRETARY}}", message: ...)` 发；
+PROGRESS 与静默 WAITING 不用 SendMessage，在 Bash 里跑（打印 `recorded: ...` 就是记下了）：
 
 ```sh
 {{CLAUDESEC}} report {{NAME}} <<'EOF'

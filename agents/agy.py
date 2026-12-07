@@ -166,12 +166,12 @@ def agy_transcript(sid):
 
 
 _AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])claudesec['\"]?\s+watch(?:\s|$)")
-_AGY_BG_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
+_AGY_BG_START_RE = re.compile(r"\btask\s+id:\s*(\S+)", re.I)
 _AGY_BG_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.M)
 _AGY_BG_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+(?:finished|completed|failed|exited|cancelled|killed)', re.I)
-_AGY_BG_SENDER_DONE_RE = re.compile(
-    r"sender=(\S+).*?\b(?:finished|completed|failed|exited|cancelled|killed)\b", re.I | re.S
-)
+_AGY_BG_STILL_RUNNING_RE = re.compile(r"\bstill\s+running\b", re.I)
+_AGY_BG_ALL_STOPPED_RE = re.compile(r"background tasks have been stopped", re.I)
+_AGY_MSG_HEADER_RE = re.compile(r"\bsender=(\S+)[^\n]*?\bcontent=([^\n]*)")
 _AGY_BG_STATUS_DONE_RE = re.compile(
     r"^Task:\s*(\S+)\s*\nStatus:\s*(?:DONE|COMPLETED|FAILED|KILLED|CANCELLED|STOPPED)\b", re.M | re.I
 )
@@ -202,8 +202,11 @@ def agy_payload_background_tasks(data):
 
 def agy_background_tasks(sid, since_iso=None):
     """Active non-watch, non-daemon background tasks recorded in an agy conversation's transcript.jsonl.
-    Excludes `claudesec watch` (which every agy worker keeps armed for messages) and `IsDaemon` commands,
-    and ignores tasks created before `since_iso` (e.g. from a previous process before restart)."""
+    Excludes `claudesec watch` (which every agy worker keeps armed for messages), `IsDaemon` commands,
+    and recurring `schedule` crons (`CronExpression`), and ignores tasks created before `since_iso`.
+    One-shot timers (`schedule` with `DurationSeconds`) are cleared when their wakeup `SYSTEM_MESSAGE`
+    arrives (even though timer messages carry the prompt text without a `finished` keyword) or when
+    cancelled by `TimerCondition`; `still running` progress notifications never clear a running task."""
     path = agy_transcript(sid)
     if path is None:
         return []
@@ -216,7 +219,8 @@ def agy_background_tasks(sid, since_iso=None):
     except OSError:
         return []
     daemon_cmds = set()
-    running = {}
+    pending_calls = []
+    running = {}  # task_id -> {"desc": str, "kind": "command"|"timer", "condition": str}
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -229,25 +233,42 @@ def agy_background_tasks(sid, since_iso=None):
             continue
         etype = entry.get("type")
         if etype == "PLANNER_RESPONSE":
+            pending_calls = []
             for tc in entry.get("tool_calls") or []:
                 if not isinstance(tc, dict):
                     continue
                 tname = str(tc.get("name") or "")
                 targs = tc.get("args") or {}
                 if not isinstance(targs, dict):
-                    continue
+                    targs = {}
+                call_meta = {"name": tname, "kind": "command", "desc": "", "condition": ""}
                 if tname == "run_command":
+                    cmd = str(_agy_unwrap_arg(targs.get("CommandLine")) or "").strip()
+                    call_meta["desc"] = cmd
                     is_daemon = _agy_unwrap_arg(targs.get("IsDaemon"))
                     if is_daemon in (True, "true", "True", 1):
-                        cmd = str(_agy_unwrap_arg(targs.get("CommandLine")) or "").strip()
+                        call_meta["kind"] = "daemon"
                         if cmd:
                             daemon_cmds.add(cmd)
+                elif tname == "schedule":
+                    cron = str(_agy_unwrap_arg(targs.get("CronExpression")) or "").strip()
+                    is_daemon = _agy_unwrap_arg(targs.get("IsDaemon"))
+                    prompt = str(_agy_unwrap_arg(targs.get("Prompt")) or "").strip()
+                    cond = str(_agy_unwrap_arg(targs.get("TimerCondition")) or "").strip()
+                    call_meta["desc"] = prompt.splitlines()[0][:120] if prompt else ""
+                    if cron or is_daemon in (True, "true", "True", 1):
+                        call_meta["kind"] = "cron"
+                    else:
+                        call_meta["kind"] = "timer"
+                        call_meta["condition"] = "" if cond.lower() in ("", "never") else cond
                 elif tname == "manage_task":
                     action = str(_agy_unwrap_arg(targs.get("Action")) or "").strip().lower()
                     tid = str(_agy_unwrap_arg(targs.get("TaskId")) or "").strip()
                     if action == "kill" and tid:
                         running.pop(tid, None)
+                pending_calls.append(call_meta)
         elif etype == "GENERIC":
+            call_meta = pending_calls.pop(0) if pending_calls else None
             content = str(entry.get("content") or "")
             st = str(entry.get("status") or "").upper()
             if st == "RUNNING":
@@ -261,22 +282,63 @@ def agy_background_tasks(sid, since_iso=None):
                             continue
                 tid = m.group(1)
                 dm = _AGY_BG_DESC_RE.search(content)
-                desc = dm.group(1).strip() if dm else tid
+                desc = dm.group(1).strip() if dm else ((call_meta or {}).get("desc") or tid)
+                kind = (call_meta or {}).get("kind", "command")
+                if kind in ("daemon", "cron"):
+                    continue
                 if _AGY_WATCH_CMD_RE.search(desc) or desc in daemon_cmds:
                     continue
-                running[tid] = desc
+                running[tid] = {
+                    "desc": desc,
+                    "kind": kind,
+                    "condition": (call_meta or {}).get("condition", ""),
+                }
             else:
                 sm = _AGY_BG_STATUS_DONE_RE.search(content)
                 if sm:
                     running.pop(sm.group(1), None)
         elif etype == "SYSTEM_MESSAGE":
             content = str(entry.get("content") or "")
-            for tid in _AGY_BG_DONE_RE.findall(content):
-                running.pop(tid, None)
-            sm = _AGY_BG_SENDER_DONE_RE.search(content)
-            if sm:
-                running.pop(sm.group(1), None)
-    return list(running.values())
+            matches = list(_AGY_MSG_HEADER_RE.finditer(content))
+            if matches:
+                for hm in matches:
+                    sender = hm.group(1)
+                    first_line = hm.group(2).strip()
+                    if not first_line:
+                        rest_lines = [l.strip() for l in content[hm.end():].splitlines() if l.strip()]
+                        first_line = rest_lines[0] if rest_lines else ""
+                    if sender == "system" and _AGY_BG_ALL_STOPPED_RE.search(first_line):
+                        running.clear()
+                        continue
+                    is_still_running = bool(_AGY_BG_STILL_RUNNING_RE.search(first_line))
+                    # Cancel any pending one-shot timer whose TimerCondition matched this arrival.
+                    if not is_still_running:
+                        for tid in list(running):
+                            if tid != sender and running[tid]["kind"] == "timer":
+                                cond = running[tid].get("condition") or ""
+                                if cond and (cond.lower() == "any" or cond == sender):
+                                    running.pop(tid, None)
+                    if is_still_running:
+                        # NotificationTimeoutSeconds heartbeat ("Task id ... is still running"):
+                        # never clear the task, even if log output below contains "finished"/"failed".
+                        continue
+                    info = running.get(sender)
+                    if info is not None:
+                        if info["kind"] == "timer":
+                            # One-shot timer wakeup delivers the prompt text with no "finished" keyword.
+                            running.pop(sender, None)
+                        elif _AGY_BG_DONE_RE.search(first_line):
+                            running.pop(sender, None)
+                        elif not first_line.lower().startswith("task id"):
+                            # Fallback for a one-shot timer whose originating `schedule` call wasn't seen:
+                            # command notifications start with `Task id "..."`, timer wakeups carry prompt text.
+                            running.pop(sender, None)
+                    for tid in _AGY_BG_DONE_RE.findall(first_line):
+                        running.pop(tid, None)
+            elif not _AGY_BG_STILL_RUNNING_RE.search(content.splitlines()[0] if content else ""):
+                for tid in _AGY_BG_DONE_RE.findall(content):
+                    running.pop(tid, None)
+    return [info["desc"] for info in running.values()]
 
 
 def _agy_unwrap_arg(val):

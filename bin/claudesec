@@ -7974,6 +7974,12 @@ def cmd_shelve(args):
                      f"NEED_DECISION after it, so shelving it now would leave that work hanging. Its last "
                      f"report:\n{cut(last, 1500)}\nAsk it to finish and report first, or pass --force if it "
                      f"should stop anyway. Not shelved.")
+        if w.get("status") == "WAITING" and not args.force and getattr(args, "by", "user") not in ("exit", "model"):
+            summary = w.get("last_summary") or w.get("task") or ""
+            detail = f" ({summary})" if summary else ""
+            sys.exit(f"{name} is waiting on a background task / external step{detail}, so shelving it now "
+                     f"would cut that wait short. Wait for it to finish, or pass --force if it should stop "
+                     f"anyway. Not shelved.")
         if is_external(w) and worker_busy(name, w) and not args.force:
             sys.exit(f"{name} is busy; shelving would cut it off mid-task. Wait for it, or pass --force")
         holder = None if (is_external(w) or is_remote) else live_holder(sid)
@@ -11120,17 +11126,23 @@ def hook_worker_stop(name):
         return
     if w.get("delegated_by") or not claude_model(w.get("model")):
         reason = tr(f"结束本轮前必须用 shell 执行 `{SELF} report {name}`（stdin 传入汇报正文）发一条汇报，"
-                    "TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算），格式见规则里的「汇报」。",
+                    "TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）；"
+                    "若在等后台命令或外部 CI 等异步节点且无需秘书介入，发 TYPE: WAITING（不要发假的 BLOCKED），"
+                    "格式见规则里的「汇报」。",
                     f"Before ending this turn, run `{SELF} report {name}` in a shell (the report on stdin) to send "
                     "a report whose TYPE is DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count); "
-                    "the format is under \"Reporting\" in your rules.")
+                    "if you are waiting on a background command or external async step (like CI) with no intervention "
+                    "needed, send TYPE: WAITING instead of a fake BLOCKED; the format is under \"Reporting\" in your rules.")
     else:
         sec = config()["secretary_name"]
         reason = tr(f"结束本轮前必须用 SendMessage(to: \"{sec}\") 发一条汇报，TYPE 为 "
-                    "DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）。"
+                    "DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）；"
+                    f"若在等外部 CI 等异步节点且无需秘书介入，在 Bash 里跑 `{SELF} report {name}` 发 TYPE: WAITING（不要发假的 BLOCKED）。"
                     "若用户刚在你的窗口直接跟你说过话，汇报里注明。",
                     f"Before ending this turn, send a report with SendMessage(to: \"{sec}\") whose TYPE is "
-                    "DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count). "
+                    "DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count); "
+                    f"if you are waiting on an external async step (like CI) with no intervention needed, "
+                    f"run `{SELF} report {name}` with TYPE: WAITING instead of a fake BLOCKED. "
                     "If the user just talked to you in your window, say so in the report.")
     print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
 

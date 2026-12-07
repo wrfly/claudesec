@@ -177,10 +177,10 @@ def _read_session_db(cid):
     cache_file = cache_dir / f"{cid}.json"
     with contextlib.suppress(OSError, ValueError):
         cached = json.loads(cache_file.read_text())
-        if cached.get("sig") == sig:
+        if cached.get("sig") == sig and cached.get("v") == 2:
             return cached
 
-    inp_total = out_total = cache_total = 0
+    inp_total = out_total = cache_total = last_ctx = 0
     est_cost = 0.0
     seen_resp = set()
     conn = None
@@ -224,6 +224,8 @@ def _read_session_db(cid):
             inp_total += inp
             out_total += out
             cache_total += cr
+            if inp or cr:
+                last_ctx = inp + cr
             rates = _price_for(models.get(enum_id, ""))
             if rates:
                 est_cost += (inp * rates[0] + cr * rates[1] + out * rates[2]) / 1_000_000.0
@@ -234,7 +236,8 @@ def _read_session_db(cid):
             with contextlib.suppress(Exception):
                 conn.close()
 
-    rec = {"sig": sig, "in": inp_total, "out": out_total, "cache": cache_total, "cost": est_cost}
+    rec = {"v": 2, "sig": sig, "in": inp_total, "out": out_total, "cache": cache_total,
+           "last_ctx": last_ctx, "cost": est_cost}
     with contextlib.suppress(OSError):
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp = cache_file.with_name(f".{cid}.{os.getpid()}.tmp")
@@ -310,6 +313,21 @@ def _disp_width(s):
 
 def _c(text, code, use_color):
     return f"\033[{code}m{text}\033[0m" if (use_color and code) else text
+
+
+def _ctx_warn_threshold():
+    """Soft context-size threshold (tokens) for suggesting /compact or --new; 0 disables."""
+    raw = os.environ.get("CLAUDESEC_CTX_WARN_TOKENS")
+    if raw is not None and raw.strip():
+        with contextlib.suppress(ValueError):
+            return max(0, int(raw))
+    home = os.environ.get("CLAUDESEC_HOME")
+    if home:
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            cfg = json.loads((Path(home) / "config.json").read_text())
+            if isinstance(cfg, dict) and "agy_ctx_warn_tokens" in cfg and cfg["agy_ctx_warn_tokens"] is not None:
+                return max(0, int(cfg["agy_ctx_warn_tokens"]))
+    return 200_000
 
 
 def _read_quota_fallback():
@@ -449,12 +467,33 @@ def render(data, use_color=True):
     if head_p:
         segs["head"] = (" · ".join(head_p), _c(" · ", "2", use_color).join(head_a))
 
-    # 2: context window usage
+    # 2: context window usage + soft threshold reminder (>= agy_ctx_warn_tokens, default 200k)
+    cur_ctx = int(cur.get("input_tokens") or 0) + int(cur.get("cache_read_input_tokens") or 0)
+    cw_size = int(cw.get("context_window_size") or 0)
+    if cur_ctx > 0:
+        ctx_tokens = cur_ctx
+    elif used_pct is not None and cw_size > 0:
+        ctx_tokens = int(float(used_pct) / 100.0 * cw_size)
+    elif db_rec and db_rec.get("last_ctx"):
+        ctx_tokens = int(db_rec["last_ctx"])
+    else:
+        ctx_tokens = 0
+    ctx_warn = _ctx_warn_threshold()
+    ctx_high = bool(ctx_warn and ctx_tokens >= ctx_warn)
+
     if used_pct is not None and float(used_pct) > 0:
         up = float(used_pct)
-        cc = "32" if up < 60 else ("33" if up < 85 else "31")
+        cc = "31" if (up >= 85 or (ctx_warn and ctx_tokens >= ctx_warn * 2)) else (
+            "33" if (up >= 60 or ctx_high) else "32"
+        )
         ps = _fmt_pct(up)
         segs["ctx"] = (f"ctx {ps}", _c("ctx ", "2", use_color) + _c(ps, cc, use_color))
+    if ctx_high:
+        is_worker = bool(os.environ.get("CLAUDESEC_WORKER"))
+        hint_cmd = "/compact" if is_worker else "/compact·--new"
+        hint_plain = f"⚠{_fmt_tok(ctx_tokens)} {hint_cmd}"
+        hc_warn = "31" if ctx_tokens >= ctx_warn * 2 else "33"
+        segs["ctx_hint"] = (hint_plain, _c(hint_plain, hc_warn, use_color))
 
     # 3: cache hit rate
     if hit_pct is not None:
@@ -504,7 +543,9 @@ def render(data, use_color=True):
     lines = []
 
     line1_layouts = (
+        ("head", "ctx", "cache", "ctx_hint"),
         ("head", "ctx", "cache"),
+        ("ctx", "cache", "ctx_hint"),
         ("ctx", "cache"),
         ("head", "cache"),
         ("head", "ctx"),

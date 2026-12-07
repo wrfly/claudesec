@@ -560,6 +560,8 @@ DEFAULT_CONFIG = {
     "cursor_nice": 10,                # their CPU priority (`nice -n`): they yield to the rest of the machine
     "dashboard": True,                # queue and progress panes beside the secretary (`claudesec dashboard off`)
     "worker_sidebar": True,           # live plan/steps sidebar beside each worker (`claudesec sidebar off`)
+    "agy_ctx_warn_tokens": 200000,    # soft context reminder for agy secretary (statusline + PreInvocation); 0: off
+    "agy_overnight_ctx_warn_tokens": 100000,  # soft reminder on first wake after midnight if ctx >= this; 0: off
     "language": None,                 # what the panes, status and queue say: "zh", "en"; None = see lang()
 }
 TERMINAL = {"DONE", "FAILED", "BLOCKED", "NEED_DECISION"}
@@ -2993,11 +2995,12 @@ def agy_secretary_addendum():
         "  发完照常等它下一轮处理即可。\n"
         "- 处理完这一轮的回复后**再挂一次** `claudesec watch`（后台），否则下一条事件没人送。已读的不会重复给你：\n"
         "  你这一轮正常结束后它们自动记成已读；那一轮因 API 错误中断的，会重新算未读，稍后再给一次。\n"
-        "- 你的长期记忆分两处，别混：\n"
-        f"  - `{HOME.resolve() / 'GEMINI.md'}`：简洁入口，只放每轮都要在眼前的硬约束和「记忆在哪、怎么用」，"
-        "不写具体经过。agy 每轮都会把它整个加载进上下文，写长了浪费。\n"
-        f"  - `{secretary_memory_dir('agy').resolve()}`：具体记忆条目，`MEMORY.md` 是索引（一行一条）。"
-        "要哪条再读哪个文件，别整份读进来。\n"
+        "- 你的长期记忆与 `GEMINI.md`（**严禁会话中途改 `GEMINI.md`**）：\n"
+        f"  - `{HOME.resolve() / 'GEMINI.md'}`：**只读静态指针**（只放极简指针引导去读记忆目录）。"
+        "agy 每轮都会把 `GEMINI.md` 重载进 System Prompt 头部，运行中修改会 100% 打穿整段前缀缓存，**不要在会话中途编辑它**。\n"
+        f"  - `{secretary_memory_dir('agy').resolve()}`：所有长期记忆目录，**索引统一写在 `{secretary_memory_dir('agy').resolve() / 'INDEX.md'}`**"
+        "（一行一条，`- [标题](文件.md) — 一句话`；若目录下有旧的 `MEMORY.md` 也兼容可读，新增索引统一写入 `INDEX.md`）。"
+        "启动或查记忆时先读 `INDEX.md`，要哪条再读哪个文件，别整份读进来。\n"
         "  上面「记忆」一节说的就是这个目录，写法和工具名按那一节。\n"
     )
 
@@ -3489,6 +3492,8 @@ def cmd_run(args):
 
 
 AGY_SEC_STATE = "agy-secretary-state.json"
+AGY_SEC_SESSIONS = "agy-secretary-sessions.json"
+AGY_SEC_SESSIONS_MAX = 32
 
 
 def read_agy_secretary_state():
@@ -3511,6 +3516,61 @@ def update_agy_secretary_state(**fields):
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
     return st
+
+
+def read_agy_secretary_sessions():
+    """Persistent per-conversation records across agy secretary restarts (unlike AGY_SEC_STATE,
+    which is removed on exit): tracks which conversation IDs already received the full rules,
+    their latest handled CHECKPOINT step, and soft context-reminder state."""
+    try:
+        data = json.loads((HOME / AGY_SEC_SESSIONS).read_text())
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        return sessions if isinstance(sessions, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_agy_secretary_session(sid, **fields):
+    if not sid:
+        return {}
+    path = HOME / AGY_SEC_SESSIONS
+    sessions = read_agy_secretary_sessions()
+    rec = dict(sessions.get(sid) or {})
+    rec.update(fields)
+    sessions[sid] = rec
+    if len(sessions) > AGY_SEC_SESSIONS_MAX:
+        keep = sorted(sessions.items(), key=lambda kv: float((kv[1] or {}).get("injected_at") or 0),
+                      reverse=True)[:AGY_SEC_SESSIONS_MAX]
+        sessions = dict(keep)
+    tmp = path.with_name(f".{AGY_SEC_SESSIONS}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps({"sessions": sessions}, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    return rec
+
+
+def ensure_agy_gemini_md():
+    """Seed a minimal static GEMINI.md pointer for fresh agy secretary homes without touching any
+    existing GEMINI.md. Mid-session edits to GEMINI.md invalidate agy's entire system-prompt cache,
+    so long-term memory indexes live in memory/INDEX.md instead."""
+    path = HOME / "GEMINI.md"
+    if path.exists():
+        return path
+    mem_dir = secretary_memory_dir("agy").resolve()
+    content = (
+        "# ClaudeSec Secretary Pointer (Static — do not edit mid-session)\n\n"
+        f"- Long-term memory index: `{mem_dir / 'INDEX.md'}` "
+        f"(read on demand; also check `{mem_dir / 'MEMORY.md'}` if present).\n"
+        f"- Live working notes: `{HOME.resolve() / 'secretary-notes.md'}`.\n"
+        "- Do not modify this file during an active session: `agy` reloads `GEMINI.md` into the "
+        "system prompt prefix every turn, so mid-session edits invalidate the entire prompt cache.\n"
+    )
+    with contextlib.suppress(OSError):
+        path.write_text(content)
+    return path
 
 
 def install_agy_secretary_hooks():
@@ -4653,6 +4713,7 @@ def run_agy_secretary(args, cfg):
             sys.exit(f"claudesec: cannot start agy secretary — {lack}")
     HOME.mkdir(parents=True, exist_ok=True)
     (HOME / "memory").mkdir(parents=True, exist_ok=True)
+    ensure_agy_gemini_md()
     if not (HOME / "queue.md").exists():
         (HOME / "queue.md").write_text(queue_template())
     install_agy_secretary_hooks()
@@ -4701,9 +4762,20 @@ def run_agy_secretary(args, cfg):
             if (HOME / "run.pid").read_text() == str(os.getpid()):
                 (HOME / "run.pid").unlink()
         sys.exit(f"claudesec: could not start {exe}: {e}. The workers were left as they are.")
+    if sid and sid not in read_agy_secretary_sessions():
+        # Pre-register an existing resumed conversation (e.g. first restart after upgrading) so
+        # PreInvocation injects only the lightweight briefing instead of re-injecting full rules.
+        cp_existing = agy_latest_checkpoint(sid)
+        update_agy_secretary_session(
+            sid,
+            injected_at=time.time(),
+            checkpoint_step=cp_existing if isinstance(cp_existing, int) else -1,
+            last_active_date=dt.date.today().isoformat(),
+            ctx_warned_tokens=0,
+        )
     update_agy_secretary_state(pid=child.pid, run_pid=os.getpid(), session_id=sid or "",
                                status="idle", updated_at=time.time(), pane=pane,
-                               prompt_injected_run=0)
+                               briefing_injected_run=0)
     hold_events(0)  # a new secretary reads what is waiting at once
     stop_event = threading.Event()
     if pane:  # the workspace-trust prompt only; alerts reach it through `claudesec watch`, not the pane
@@ -10935,8 +11007,13 @@ def hook_agent_start(protocol):
         return
     if proto.protocol == "agy" and agy_is_subagent(data):
         return reply({})
+    sid = proto.session_id(data)
     with registry() as reg:
-        reg["workers"][name]["session"] = proto.session_id(data)
+        reg["workers"][name]["session"] = sid
+    if proto.protocol == "agy":
+        cp = agy_latest_checkpoint(sid)
+        with contextlib.suppress(OSError):
+            (worker_dir(name) / "checkpoint-step").write_text(str(cp if isinstance(cp, int) else -1))
     reply(proto.start_reply((worker_dir(name) / "prompt.md").read_text()))
 
 
@@ -10959,34 +11036,82 @@ def hook_agent_prompt(protocol):
     if first_turn:
         back_at_work(name, new_turn=True)  # a prompt after a final report: an answer or new work
     if proto.protocol == "agy":
-        agy_worker_watch_context(name, first_turn=first_turn, conv=conv_of(data))
+        parts = []
+        conv = conv_of(data)
+        cp_part = agy_worker_checkpoint_context(name, conv=conv)
+        if cp_part:
+            parts.extend(cp_part)
+        parts.extend(agy_worker_watch_parts(name, first_turn=first_turn, conv=conv))
+        if parts:
+            reply(agy_inject_steps(*parts))
+
+
+def agy_worker_checkpoint_context(name, conv=None):
+    """Detect a new agy CHECKPOINT compaction for worker `name` and return recovery context parts
+    (worker rules + after_compact) to re-inject in PreInvocation, mirroring Claude Code's
+    SessionStart(source="compact")."""
+    w = read_registry()[1].get(name) or {}
+    if w.get("session") and str(conv or "") != str(w["session"]):
+        return []  # subagent or missing conversationId: never touch the root worker's checkpoint marker
+    sid = conv or w.get("session")
+    if not sid:
+        return []
+    cp = agy_latest_checkpoint(sid)
+    if not isinstance(cp, int):
+        return []
+    marker = worker_dir(name) / "checkpoint-step"
+    try:
+        prev = int(marker.read_text().strip())
+    except (OSError, ValueError):
+        prev = -1
+    if cp <= prev:
+        return []
+    with contextlib.suppress(OSError):
+        marker.write_text(str(cp))
+    parts = []
+    prompt_file = worker_dir(name) / "prompt.md"
+    if prompt_file.is_file():
+        with contextlib.suppress(OSError):
+            parts.append(prompt_file.read_text())
+    parts.append(after_compact(name))
+    if not w.get("delegated_by") and w.get("mode") != "discuss" and secretary_alive():
+        raise_alert(tr(f"worker {name} 刚触发 CHECKPOINT 压缩了上下文。claudesec 已把规则、任务书、最近的往来和委托状态补给它；"
+                       "若下一轮答非所问，先 peek 再给它接上。",
+                       f"worker {name} just hit a CHECKPOINT context compaction. claudesec re-injected its rules, "
+                       "task, latest messages and delegations; if its next turn seems lost, peek and fill it in."))
+    return parts
+
+
+def agy_worker_watch_parts(name, first_turn=True, conv=None):
+    """Return list of event/watch reminder text parts for an agy worker's PreInvocation."""
+    w = read_registry()[1].get(name) or {}
+    if w.get("session") and str(conv or "") != str(w["session"]):
+        return []  # an agy subagent (or hook missing conversationId): never touch the worker's own event queue
+    leaked, armed = prepare_turn_events(who=name, conv=conv, first_in_turn=first_turn, take_new=True)
+    if armed:
+        return []
+    if leaked:
+        return [format_events_for_turn(leaked, arm_hint=tr(
+            "处理完这一轮结束前用后台命令挂上 `claudesec watch`（不要等它），否则下一条消息没人送：",
+            "Arm `claudesec watch` in the background before this turn ends (don't wait on it), or the next "
+            "message reaches nobody:"))]
+    if first_turn:
+        return [tr("[claudesec] 现在没有 `claudesec watch` 在等（给完上一条它就退出了）。这一轮结束前用后台命令"
+                   "再挂一次 `claudesec watch`，否则秘书的下一条消息没人送；它阻塞到你有一条消息，打印出来就退出。",
+                   "[claudesec] No `claudesec watch` is waiting (the one that brought the last message exited with "
+                   "it). Arm another `claudesec watch` in the background before this turn ends, or the secretary's "
+                   "next message reaches nobody; it blocks until you have one, prints it and exits.")]
+    return []
 
 
 def agy_worker_watch_context(name, first_turn=True, conv=None):
     """An agy worker is woken by its own `claudesec watch` (see send_text), so this turn needs the
     same two things the secretary's does: what reached no armed watch goes into this turn instead
     of waiting for one that would never fire, and a turn that starts with nothing waiting is told
-    to arm the watch. Returns the reply for agy, or None when there is nothing to inject."""
-    w = read_registry()[1].get(name) or {}
-    if w.get("session") and str(conv or "") != str(w["session"]):
-        return  # an agy subagent (or hook missing conversationId): never touch the worker's own event queue
-    leaked, armed = prepare_turn_events(who=name, conv=conv, first_in_turn=first_turn, take_new=True)
-    if armed:
-        return
-    if leaked:
-        text = format_events_for_turn(leaked, arm_hint=tr(
-            "处理完这一轮结束前用后台命令挂上 `claudesec watch`（不要等它），否则下一条消息没人送：",
-            "Arm `claudesec watch` in the background before this turn ends (don't wait on it), or the next "
-            "message reaches nobody:"))
-    elif first_turn:
-        text = tr("[claudesec] 现在没有 `claudesec watch` 在等（给完上一条它就退出了）。这一轮结束前用后台命令"
-                  "再挂一次 `claudesec watch`，否则秘书的下一条消息没人送；它阻塞到你有一条消息，打印出来就退出。",
-                  "[claudesec] No `claudesec watch` is waiting (the one that brought the last message exited with "
-                  "it). Arm another `claudesec watch` in the background before this turn ends, or the secretary's "
-                  "next message reaches nobody; it blocks until you have one, prints it and exits.")
-    else:
-        return
-    reply(agy_inject_steps(text))
+    to arm the watch."""
+    parts = agy_worker_watch_parts(name, first_turn=first_turn, conv=conv)
+    if parts:
+        reply(agy_inject_steps(*parts))
 
 
 def hook_agent_stop(protocol):
@@ -11314,8 +11439,16 @@ def hook_agy_secretary_session_start():
             watchdog_note = (watchdog_note or "") + f"\n[claudesec watchdog] Could not record secretary session: {e}"
     st = read_agy_secretary_state()
     run_pid = st.get("run_pid") or current_run() or 0
+    cp_step = agy_latest_checkpoint(sid) if sid else None
+    cp_val = cp_step if isinstance(cp_step, int) else -1
+    today = dt.date.today().isoformat()
+    if sid:
+        update_agy_secretary_session(sid, injected_at=time.time(), checkpoint_step=cp_val,
+                                     last_active_date=today, ctx_warned_tokens=0)
     update_agy_secretary_state(session_id=sid or st.get("session_id") or "", status="idle",
-                               updated_at=time.time(), prompt_injected_run=run_pid)
+                               updated_at=time.time(), prompt_injected_run=run_pid,
+                               prompt_injected_sid=sid or "", briefing_injected_run=run_pid,
+                               checkpoint_step=cp_val)
     rules = secretary_prompt(agent="agy").read_text()
     brief = secretary_startup_briefing(watchdog_note)
     parts = [rules] + ([f"---\n\n{brief}"] if brief else [])
@@ -11402,9 +11535,78 @@ def agy_settle_user_step():
         update_agy_secretary_state(last_user_step=new, user_pending=None)
 
 
+def agy_ctx_soft_reminder(sid, rec=None):
+    """Soft context-size / overnight reminder for the agy secretary (never auto-rotates sessions).
+    Returns a one-paragraph hint string when ctx >= agy_ctx_warn_tokens (default 200k) or on the
+    first wake of a new day with ctx >= agy_overnight_ctx_warn_tokens (default 100k); else None."""
+    if not sid:
+        return None
+    cfg = config()
+    warn_tok = int(cfg.get("agy_ctx_warn_tokens", 200_000) or 0)
+    overnight_tok = int(cfg.get("agy_overnight_ctx_warn_tokens", 100_000) or 0)
+    today = dt.date.today().isoformat()
+    rec = rec if isinstance(rec, dict) else (read_agy_secretary_sessions().get(sid) or {})
+    prev_date = str(rec.get("last_active_date") or "")
+    if not prev_date:
+        with contextlib.suppress(OSError):
+            seen_date = (HOME / "user-seen.date").read_text().strip()
+            if seen_date and seen_date < today:
+                prev_date = seen_date
+    ctx = agy_latest_context_tokens(sid)
+    updates = {}
+    if prev_date != today:
+        updates["last_active_date"] = today
+    if ctx <= 0:
+        if updates:
+            update_agy_secretary_session(sid, **updates)
+        return None
+    prev_warned = int(rec.get("ctx_warned_tokens") or 0)
+    size_due = bool(warn_tok > 0 and ctx >= warn_tok and (prev_warned <= 0 or ctx >= prev_warned + 100_000))
+    overnight_due = bool(
+        prev_date and prev_date < today and overnight_tok > 0 and ctx >= overnight_tok
+        and rec.get("overnight_warned_date") != today
+    )
+    if not size_due and not overnight_due:
+        if updates:
+            update_agy_secretary_session(sid, **updates)
+        return None
+    if size_due:
+        updates["ctx_warned_tokens"] = ctx
+    if overnight_due:
+        updates["overnight_warned_date"] = today
+    update_agy_secretary_session(sid, **updates)
+    ctx_k = round(ctx / 1000)
+    warn_k = round(warn_tok / 1000) if warn_tok else 200
+    if overnight_due and size_due:
+        return tr(
+            f"[claudesec] 提示：隔夜首次唤醒且当前上下文已达约 {ctx_k}k tokens（≥ {warn_k}k 软阈值，隔夜缓存多已失效）。"
+            "处理完手头事且无待定项时，可更新 `secretary-notes.md` 后手动执行 `claudesec start --new -d` 换新会话或 `/compact`（不会自动切换）。",
+            f"[claudesec] Tip: first wake overnight and context is ~{ctx_k}k tokens (>= {warn_k}k soft threshold; "
+            "overnight cache has likely expired). Once current items are settled, consider updating `secretary-notes.md` "
+            "and running `claudesec start --new -d` or `/compact` manually (never auto-switched).",
+        )
+    if overnight_due:
+        return tr(
+            f"[claudesec] 提示：隔夜首次唤醒，当前会话上下文约 {ctx_k}k tokens（隔夜缓存多已失效）。"
+            "处理完当前事项后，可更新 `secretary-notes.md` 并手动执行 `claudesec start --new -d` 换新会话或 `/compact`（不会自动切换）。",
+            f"[claudesec] Tip: first wake overnight with ~{ctx_k}k tokens in context (overnight cache has likely expired). "
+            "After handling current items, consider updating `secretary-notes.md` and running `claudesec start --new -d` "
+            "or `/compact` manually (never auto-switched).",
+        )
+    return tr(
+        f"[claudesec] 提示：当前会话上下文约 {ctx_k}k tokens（≥ {warn_k}k 软阈值），缓存前缀较长。"
+        "忙完手头事且无待定项时，可更新 `secretary-notes.md` 后手动执行 `claudesec start --new -d` 换新会话或 `/compact`（不会自动切换）。",
+        f"[claudesec] Tip: current context is ~{ctx_k}k tokens (>= {warn_k}k soft threshold). "
+        "When current work settles, consider updating `secretary-notes.md` and running `claudesec start --new -d` "
+        "or `/compact` manually (never auto-switched).",
+    )
+
+
 def hook_agy_secretary_prompt():
-    """agy PreInvocation hook for the secretary: marks busy, injects rules on resumed start if
-    SessionStart didn't fire, and injects PROGRESS / daily review / overdue asks once per user turn."""
+    """agy PreInvocation hook for the secretary: marks busy, injects full rules only on a genuinely
+    new conversation or after a newly detected CHECKPOINT compaction (resuming the same conversation
+    across restarts injects only a lightweight startup briefing, avoiding +19k-token rule duplication),
+    and injects PROGRESS / daily review / overdue asks / soft ctx tips once per turn."""
     data = hook_input()
     if not agy_secretary_guard() or agy_is_subagent(data):
         return reply({})
@@ -11414,13 +11616,61 @@ def hook_agy_secretary_prompt():
         with contextlib.suppress(OSError):
             record_secretary_session(sid)
     run_pid = st.get("run_pid") or current_run() or 0
+    sessions = read_agy_secretary_sessions()
+    rec = sessions.get(sid) if sid else None
+    cp_step = agy_latest_checkpoint(sid) if sid else None
+    prev_cp = rec.get("checkpoint_step", -1) if isinstance(rec, dict) else st.get("checkpoint_step", -1)
+    prev_cp = prev_cp if isinstance(prev_cp, int) else -1
+    new_checkpoint = isinstance(cp_step, int) and cp_step > prev_cp
+    if sid:
+        sid_injected = bool(
+            rec is not None
+            or st.get("prompt_injected_sid") == sid
+            or (not st.get("prompt_injected_sid") and st.get("session_id") == sid
+                and run_pid and st.get("prompt_injected_run") == run_pid)
+        )
+    else:
+        sid_injected = bool(run_pid and st.get("prompt_injected_run") == run_pid)
+    need_brief_only = bool(sid_injected and not new_checkpoint and run_pid and st.get("briefing_injected_run") != run_pid)
+
     context = []
-    if run_pid and st.get("prompt_injected_run") != run_pid:
+    state_updates = {}
+    if new_checkpoint:
+        rules = secretary_prompt(agent="agy").read_text()
+        brief = secretary_startup_briefing(ensure_reminder_checker())
+        context.append(tr(
+            "[claudesec] 检测到会话刚触发 CHECKPOINT 上下文压缩，已重新注入完整秘书规则与当前状态简报"
+            "（磁盘上的 registry / queue / notices / secretary-notes.md 为准）。",
+            "[claudesec] Detected a new CHECKPOINT context compaction; re-injecting the full secretary rules "
+            "and current status briefing (disk state in registry / queue / notices / secretary-notes.md is authoritative).",
+        ))
+        context.append(rules)
+        if brief:
+            context.append(f"---\n\n{brief}")
+        if sid:
+            rec = update_agy_secretary_session(sid, injected_at=time.time(), checkpoint_step=cp_step,
+                                               last_active_date=dt.date.today().isoformat(), ctx_warned_tokens=0)
+        state_updates.update(prompt_injected_sid=sid, prompt_injected_run=run_pid,
+                             briefing_injected_run=run_pid, checkpoint_step=cp_step)
+    elif run_pid and not sid_injected:
         rules = secretary_prompt(agent="agy").read_text()
         brief = secretary_startup_briefing(ensure_reminder_checker())
         context.append(rules)
         if brief:
             context.append(f"---\n\n{brief}")
+        cp_val = cp_step if isinstance(cp_step, int) else -1
+        if sid:
+            rec = update_agy_secretary_session(sid, injected_at=time.time(), checkpoint_step=cp_val,
+                                               last_active_date=dt.date.today().isoformat(), ctx_warned_tokens=0)
+        state_updates.update(prompt_injected_sid=sid, prompt_injected_run=run_pid,
+                             briefing_injected_run=run_pid, checkpoint_step=cp_val)
+    elif need_brief_only:
+        brief = secretary_startup_briefing(ensure_reminder_checker())
+        if brief:
+            context.append(brief)
+        state_updates.update(prompt_injected_sid=sid, prompt_injected_run=run_pid,
+                             briefing_injected_run=run_pid)
+
     turn_key = f"{data.get('initialNumSteps', '')}:{data.get('lastUserInput', '')[:120]}"
     first_in_turn = agy_first_in_turn(data, was_busy=(st.get("status") == "busy"),
                                       prev_turn_key=st.get("last_turn_key"))
@@ -11429,8 +11679,8 @@ def hook_agy_secretary_prompt():
     by_user, user_state = agy_user_turn(data, st) if first_in_turn else (False, {})
     updates = {"last_turn_key": turn_key} if first_in_turn else {}
     updates.update(user_state)
-    update_agy_secretary_state(session_id=sid, status="busy", updated_at=time.time(),
-                               prompt_injected_run=run_pid, **updates)
+    updates.update(state_updates)
+    update_agy_secretary_state(session_id=sid, status="busy", updated_at=time.time(), **updates)
     if first_in_turn:
         watchdog_note = ensure_reminder_checker()
         if watchdog_note:
@@ -11452,6 +11702,11 @@ def hook_agy_secretary_prompt():
                     context.insert(0, daily)
             except OSError as e:
                 context.append(f"[claudesec watchdog] Could not record user activity: {e}")
+        if not new_checkpoint:
+            with contextlib.suppress(Exception):
+                soft_tip = agy_ctx_soft_reminder(sid, rec=rec)
+                if soft_tip:
+                    context.append(soft_tip)
         leaked, armed = prepare_turn_events(who=None, conv=conv_of(data), first_in_turn=True, take_new=True)
         if not armed:  # the watch exits with the event that woke this turn
             # nothing was armed to bring these: into this turn instead

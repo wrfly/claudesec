@@ -809,14 +809,15 @@ class AgyUsageQuotaAndCost(AgyBase):
         for step in steps:
             self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
         joined = "\n\n".join(steps)
-        self.assertIn("你的长期记忆分两处", joined)
         self.assertIn("GEMINI.md", joined)
-        self.assertIn("`MEMORY.md` 是索引", joined)
+        self.assertIn("INDEX.md", joined)
+        self.assertIn("不要在会话中途编辑它", joined)
         self.assertIn("当前状态（来自 registry", joined)
         self.assertIn("决策问题第 1 条", joined)
 
-        # 2) PreInvocation on a resumed run (prompt_injected_run != run_pid) with extra PROGRESS
-        self.cs.update_agy_secretary_state(run_pid=99999, prompt_injected_run=11111, session_id="sec-big")
+        # 2) PreInvocation on a resumed run of the SAME session (run_pid changed, no new CHECKPOINT):
+        #    injects only the lightweight startup briefing + PROGRESS, NOT the full 58 KB rules again.
+        self.cs.update_agy_secretary_state(run_pid=99999, briefing_injected_run=0, session_id="sec-big")
         (self.home / self.cs.PROGRESS_INBOX).write_text(
             json.dumps({"name": "w1", "at": "2026-12-05T00:00:00+08:00", "text": "TYPE: PROGRESS\nDID: half done"}) + "\n"
         )
@@ -825,13 +826,26 @@ class AgyUsageQuotaAndCost(AgyBase):
             {"conversationId": "sec-big", "invocationNum": 1, "initialNumSteps": 4, "lastUserInput": "继续"},
             {"CLAUDESEC_SECRETARY": "1"}))
         p_steps = [s["systemMessage"]["systemMessage"] for s in p_out["injectSteps"]]
-        self.assertGreaterEqual(len(p_steps), 2)
         for step in p_steps:
             self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
         p_joined = "\n\n".join(p_steps)
-        self.assertIn("`MEMORY.md` 是索引", p_joined)
+        self.assertNotIn("Antigravity CLI（agy）秘书模式说明", p_joined)
         self.assertIn("当前状态（来自 registry", p_joined)
         self.assertIn("half done", p_joined)
+
+        # 3) PreInvocation on a genuinely NEW session without SessionStart injects full rules capped <= 40 KB
+        self.cs.update_agy_secretary_state(run_pid=99999, briefing_injected_run=0, session_id="sec-big-new")
+        n_out = json.loads(self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "sec-big-new", "invocationNum": 1, "initialNumSteps": 1, "lastUserInput": "你好"},
+            {"CLAUDESEC_SECRETARY": "1"}))
+        n_steps = [s["systemMessage"]["systemMessage"] for s in n_out["injectSteps"]]
+        self.assertGreaterEqual(len(n_steps), 2)
+        for step in n_steps:
+            self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
+        n_joined = "\n\n".join(n_steps)
+        self.assertIn("INDEX.md", n_joined)
+        self.assertIn("当前状态（来自 registry", n_joined)
 
     def test_agy_statusline_renders_cache_tokens_cost_quota_and_hides_watch_task(self):
         import fcntl

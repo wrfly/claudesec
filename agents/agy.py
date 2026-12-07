@@ -207,6 +207,147 @@ def agy_newest_user_input(sid, size=1 << 18):
     return best, words
 
 
+_AGY_CHECKPOINT_CACHE = {}
+
+
+def agy_latest_checkpoint(sid, size=1 << 18):
+    """Step index of the newest CHECKPOINT step in an agy conversation's transcript (or None).
+    Uses a backward chunked scan with boundary-line reassembly (so a CHECKPOINT line straddling
+    any chunk boundary is never missed, and large transcripts without checkpoints aren't loaded
+    whole into memory) plus an `(ino, mtime_ns, size)` cache for O(1) repeat checks. When
+    transcript.jsonl is absent, checks SQLite `steps` only if `step_type` stores text 'CHECKPOINT'."""
+    path = agy_transcript(sid)
+    if path is not None:
+        sig = _agy_stat_sig(path)
+        key = str(path)
+        if sig is not None:
+            cached = _AGY_CHECKPOINT_CACHE.get(key)
+            if cached and cached[0] == sig:
+                return cached[1]
+        chunk_size = max(1, int(size or (1 << 18)))
+        found = None
+        try:
+            with open(path, "rb") as f:
+                end = f.seek(0, os.SEEK_END)
+                carry = b""
+                pos = end
+                while pos > 0:
+                    read_start = max(0, pos - chunk_size)
+                    f.seek(read_start)
+                    block = f.read(pos - read_start) + carry
+                    pos = read_start
+                    if pos > 0:
+                        nl = block.find(b"\n")
+                        if nl == -1:
+                            # Single line longer than chunk_size: keep accumulating backward.
+                            carry = block
+                            continue
+                        carry = block[:nl]
+                        complete = block[nl + 1:]
+                    else:
+                        carry = b""
+                        complete = block
+                    if b'"CHECKPOINT"' not in complete:
+                        continue
+                    best = None
+                    for line in complete.splitlines():
+                        if b'"CHECKPOINT"' not in line:
+                            continue
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(entry, dict) and entry.get("type") == "CHECKPOINT":
+                            idx = entry.get("step_index")
+                            if isinstance(idx, int) and (best is None or idx > best):
+                                best = idx
+                    if best is not None:
+                        found = best
+                        break
+        except OSError:
+            return None
+        if sig is not None:
+            if len(_AGY_CHECKPOINT_CACHE) > 64:
+                _AGY_CHECKPOINT_CACHE.clear()
+            _AGY_CHECKPOINT_CACHE[key] = (sig, found)
+        return found
+
+    db = agy_conversation_db(sid)
+    if db is not None:
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+            row = conn.execute(
+                "SELECT MAX(idx) FROM steps WHERE typeof(step_type) = 'text' AND UPPER(step_type) = 'CHECKPOINT'"
+            ).fetchone()
+            if row and isinstance(row[0], int):
+                return row[0]
+        except sqlite3.Error:
+            pass
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+    return None
+
+
+def agy_latest_context_tokens(sid, size=1 << 18):
+    """Latest prompt context size (input_tokens + cache_read_tokens) of an agy conversation, or 0.
+    Reads the tail of transcript.jsonl first (<1ms); falls back to the latest usage step in SQLite."""
+    path = agy_transcript(sid)
+    if path is not None:
+        try:
+            with open(path, "rb") as f:
+                end = f.seek(0, os.SEEK_END)
+                f.seek(max(0, end - size))
+                lines = f.read().splitlines()
+        except OSError:
+            lines = []
+        for line in reversed(lines):
+            if b'"PLANNER_RESPONSE"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
+                continue
+            inp = int(entry.get("input_tokens") or 0)
+            cr = int(entry.get("cache_read_tokens") or 0)
+            if inp or cr:
+                return inp + cr
+
+    db = agy_conversation_db(sid)
+    if db is not None:
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+            for (meta,) in conn.execute("SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx DESC LIMIT 32"):
+                mfs = _agy_pb_decode(meta)
+                if not mfs:
+                    continue
+                usage_blob = next((val for fn, wt, val in mfs if fn == 9 and wt == 2), None)
+                if not usage_blob:
+                    continue
+                ufs = _agy_pb_decode(usage_blob) or []
+                inp = cr = 0
+                for fn, wt, val in ufs:
+                    if wt == 0:
+                        if fn == 2:
+                            inp = val
+                        elif fn == 5:
+                            cr = val
+                if inp or cr:
+                    return inp + cr
+        except sqlite3.Error:
+            pass
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+    return 0
+
+
 _AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])claudesec['\"]?\s+watch(?:\s|$)")
 _AGY_BG_START_RE = re.compile(r"\btask\s+id:\s*(\S+)", re.I)
 _AGY_BG_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.M)

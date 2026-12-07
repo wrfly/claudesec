@@ -324,6 +324,10 @@ def _c(text, code, use_color):
     return f"\033[{code}m{text}\033[0m" if (use_color and code) else text
 
 
+CTX_WARN_DEFAULT = 300_000
+CTX_CRIT_MIN = 450_000
+
+
 def _ctx_warn_threshold():
     """Soft context-size threshold (tokens) for suggesting /compact or --new; 0 disables."""
     raw = os.environ.get("CLAUDESEC_CTX_WARN_TOKENS")
@@ -336,7 +340,12 @@ def _ctx_warn_threshold():
             cfg = json.loads((Path(home) / "config.json").read_text())
             if isinstance(cfg, dict) and "agy_ctx_warn_tokens" in cfg and cfg["agy_ctx_warn_tokens"] is not None:
                 return max(0, int(cfg["agy_ctx_warn_tokens"]))
-    return 200_000
+    return CTX_WARN_DEFAULT
+
+
+def _ctx_crit_threshold(ctx_warn):
+    """Red alert threshold (tokens) near agy's ~512k auto-compact line; 0 when ctx_warn is off."""
+    return max(CTX_CRIT_MIN, int(ctx_warn * 1.5)) if ctx_warn else 0
 
 
 def _read_quota_fallback():
@@ -476,7 +485,7 @@ def render(data, use_color=True):
     if head_p:
         segs["head"] = (" · ".join(head_p), _c(" · ", "2", use_color).join(head_a))
 
-    # 2: context window usage + soft threshold reminder (>= agy_ctx_warn_tokens, default 200k)
+    # 2: context window usage + soft threshold reminder (>= agy_ctx_warn_tokens, default 300k yellow / 450k red)
     cur_ctx = int(cur.get("input_tokens") or 0) + int(cur.get("cache_read_input_tokens") or 0)
     cw_size = int(cw.get("context_window_size") or 0)
     if cur_ctx > 0:
@@ -488,11 +497,13 @@ def render(data, use_color=True):
     else:
         ctx_tokens = 0
     ctx_warn = _ctx_warn_threshold()
+    ctx_crit = _ctx_crit_threshold(ctx_warn)
     ctx_high = bool(ctx_warn and ctx_tokens >= ctx_warn)
+    ctx_red = bool(ctx_crit and ctx_tokens >= ctx_crit)
 
     if used_pct is not None and float(used_pct) > 0:
         up = float(used_pct)
-        cc = "31" if (up >= 85 or (ctx_warn and ctx_tokens >= ctx_warn * 2)) else (
+        cc = "31" if (up >= 85 or ctx_red) else (
             "33" if (up >= 60 or ctx_high) else "32"
         )
         ps = _fmt_pct(up)
@@ -501,7 +512,7 @@ def render(data, use_color=True):
         is_worker = bool(os.environ.get("CLAUDESEC_WORKER"))
         hint_cmd = "/compact" if is_worker else "/compact·--new"
         hint_plain = f"⚠{_fmt_tok(ctx_tokens)} {hint_cmd}"
-        hc_warn = "31" if ctx_tokens >= ctx_warn * 2 else "33"
+        hc_warn = "31" if ctx_red else "33"
         segs["ctx_hint"] = (hint_plain, _c(hint_plain, hc_warn, use_color))
 
     # 3: cache hit rate

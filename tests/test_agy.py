@@ -403,6 +403,121 @@ class DualModeSecretary(AgyBase):
         self.assertFalse((self.home / cs.AGY_SEC_STATE).exists())
         self.assertEqual(detached, ["wake-all", "reminders", "shelve-all"])
 
+    def test_start_new_detached_agy_passes_auto_watch_and_cleans_stale_watches(self):
+        # 1) cmd_start --new -d with secretary_agent=agy stops stale watches and passes --auto-watch
+        tmux_calls = []
+        stopped = []
+        self.cs.tmux = lambda *a, check=True, timeout=None: (tmux_calls.append(a), "%7")[1]
+        self.cs.has_session = lambda sess: True
+        self.cs.secretary_pane = lambda sess: "%7"
+        self.cs.secretary_runs_claudesec = lambda sess, pane: True
+        self.cs.refuse_secretary_conflicts = lambda *a, **k: None
+        self.cs.arrange_dashboard = lambda sess: None
+        self.cs.extended_keys = lambda: None
+        self.cs.clipboard_forwarding = lambda: None
+        self.cs.secretary_holders = lambda: []
+        self.cs.current_run = lambda: None
+        self.cs.stop_stale_event_watches = lambda *a, **k: (stopped.append((a, k)), [])[1]
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_start(SimpleNamespace(new=True, restart=False, detach=True, claude_extra=[], secretary_agent=None))
+        respawn = next(c for c in tmux_calls if c[0] == "respawn-pane")
+        self.assertIn(" run --new --replace --auto-watch", respawn[-1])
+        self.assertEqual(len(stopped), 1)
+
+        # Foreground start --new (detach=False) must NOT auto-watch (don't disturb interactive start),
+        # but still cleans stale watches before starting the fresh session.
+        tmux_calls.clear()
+        stopped.clear()
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1/default,1,0"}):
+            self.cs.cmd_start(SimpleNamespace(new=True, restart=False, detach=False, claude_extra=[], secretary_agent=None))
+        respawn_fg = next(c for c in tmux_calls if c[0] == "respawn-pane")
+        self.assertIn(" run --new --replace", respawn_fg[-1])
+        self.assertNotIn("--auto-watch", respawn_fg[-1])
+        self.assertEqual(len(stopped), 1)
+
+        # --restart -d must NOT auto-watch and must NOT trigger cmd_start's --new cleanup
+        tmux_calls.clear()
+        stopped.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_start(SimpleNamespace(new=False, restart=True, detach=True, claude_extra=[], secretary_agent=None))
+        respawn_rst = next(c for c in tmux_calls if c[0] == "respawn-pane")
+        self.assertNotIn("--auto-watch", respawn_rst[-1])
+        self.assertEqual(len(stopped), 0)
+
+        # Fresh tmux session (`has_session=False`) with start --new -d also gets --auto-watch
+        tmux_calls.clear()
+        self.cs.has_session = lambda sess: False
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_start(SimpleNamespace(new=True, restart=False, detach=True, claude_extra=[], secretary_agent=None))
+        new_sess = next(c for c in tmux_calls if c[0] == "new-session")
+        self.assertIn(" run --new --auto-watch", new_sess[-1])
+
+    def test_run_agy_secretary_auto_watch_prompt_not_user_and_exit_cleanup(self):
+        # Bootstrap prompt starts with NOT_USER in both languages so PreInvocation never mistakes it for user input
+        for text in (self.cs.AGY_NEW_WATCH_BOOT, self.cs.AGY_NEW_WATCH_BOOT_EN):
+            self.assertTrue(text.startswith(self.cs.NOT_USER), text)
+            by_user, updates = self.cs.agy_user_turn({"conversationId": "c-boot", "lastUserInput": text}, {})
+            self.assertFalse(by_user)
+            self.assertEqual(updates, {})
+
+        # run_agy_secretary with new=True, auto_watch=True injects -i bootstrap prompt and cleans stale watches on exit
+        spawned = []
+        stop_calls = []
+        fake_pid = os.getpid() + 777111
+
+        class FakeChild:
+            def __init__(self, argv, preexec_fn=None, env=None):
+                spawned.append(argv)
+                self.pid = fake_pid
+
+            def wait(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+        cs = self.cs
+        orig_cwd = os.getcwd()
+        orig_which = cs.shutil.which
+        orig_popen = cs.subprocess.Popen
+        orig_signal = cs.signal.signal
+        orig_lacking = cs.AGENTS["agy"].lacking
+        orig_pane = os.environ.get("TMUX_PANE")
+        os.environ["TMUX_PANE"] = ""
+        cs.shutil.which = lambda c: "/usr/bin/agy" if c == "agy" else orig_which(c)
+        cs.subprocess.Popen = FakeChild
+        cs.signal.signal = lambda *a, **kw: None
+        cs.AGENTS["agy"].lacking = lambda: ""
+        cs.install_agy_secretary_hooks = lambda: None
+        cs.stop_stale_event_watches = lambda *a, **kw: (stop_calls.append((a, kw)), [])[1]
+        cs.has_session = lambda sess: False
+        cs.detach = lambda *a, **kw: None
+        try:
+            cs.run_agy_secretary(SimpleNamespace(new=True, auto_watch=True, claude_extra=[]), cs.config())
+            # Explicit -i in claude_extra is preserved without adding a duplicate -i
+            cs.run_agy_secretary(SimpleNamespace(new=True, auto_watch=True, claude_extra=["-i", "custom"]), cs.config())
+            # auto_watch=False does NOT add -i
+            cs.run_agy_secretary(SimpleNamespace(new=True, auto_watch=False, claude_extra=[]), cs.config())
+        finally:
+            os.chdir(orig_cwd)
+            cs.shutil.which = orig_which
+            cs.subprocess.Popen = orig_popen
+            cs.signal.signal = orig_signal
+            cs.AGENTS["agy"].lacking = orig_lacking
+            if orig_pane is None:
+                os.environ.pop("TMUX_PANE", None)
+            else:
+                os.environ["TMUX_PANE"] = orig_pane
+
+        self.assertIn("-i", spawned[0])
+        self.assertEqual(spawned[0][spawned[0].index("-i") + 1], cs.AGY_NEW_WATCH_BOOT_EN)
+        self.assertEqual(spawned[1].count("-i"), 1)
+        self.assertEqual(spawned[1][spawned[1].index("-i") + 1], "custom")
+        self.assertNotIn("-i", spawned[2])
+        # Each run called stop_stale_event_watches on startup AND on clean exit (3 runs * 2 = 6)
+        self.assertEqual(len(stop_calls), 6)
+
     def test_no_undefined_global_names_in_claudesec_and_agents(self):
         repo = Path(__file__).resolve().parent.parent
         files = [repo / "bin" / "claudesec", *sorted((repo / "agents").glob("*.py"))]

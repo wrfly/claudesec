@@ -505,6 +505,9 @@ def pretrust_delegation(boss, w, project, agent):
         return trust_dir(project)
     return False
 
+AGY_CTX_WARN_DEFAULT = 300_000
+AGY_OVERNIGHT_CTX_WARN_DEFAULT = 100_000
+
 DEFAULT_CONFIG = {
     "host": "tmux",                   # "tmux" (default) or "daemon" (Phase 1 PtyDaemonHost + Web Cockpit)
     "daemon_host": "127.0.0.1",       # loopback only
@@ -578,8 +581,8 @@ DEFAULT_CONFIG = {
     "cursor_nice": 10,                # their CPU priority (`nice -n`): they yield to the rest of the machine
     "dashboard": True,                # queue and progress panes beside the secretary (`claudesec dashboard off`)
     "worker_sidebar": True,           # live plan/steps sidebar beside each worker (`claudesec sidebar off`)
-    "agy_ctx_warn_tokens": 200000,    # soft context reminder for agy secretary (statusline + PreInvocation); 0: off
-    "agy_overnight_ctx_warn_tokens": 100000,  # soft reminder on first wake after midnight if ctx >= this; 0: off
+    "agy_ctx_warn_tokens": AGY_CTX_WARN_DEFAULT,    # soft context reminder for agy secretary (statusline + PreInvocation); 0: off
+    "agy_overnight_ctx_warn_tokens": AGY_OVERNIGHT_CTX_WARN_DEFAULT,  # soft reminder on first wake after midnight if ctx >= this; 0: off
     "language": None,                 # what the panes, status and queue say: "zh", "en"; None = see lang()
 }
 TERMINAL = {"DONE", "FAILED", "BLOCKED", "NEED_DECISION"}
@@ -902,12 +905,14 @@ def ttadk_secretary_model(cfg=None):
     return str(cfg.get("ttadk_secretary_model") or cfg.get("secretary_model") or "gemini-4-neon")
 
 
-def secretary_run_cmd(new=False, wait_pids=(), extra_args=(), agent=None, replace=False):
+def secretary_run_cmd(new=False, wait_pids=(), extra_args=(), agent=None, replace=False, auto_watch=False):
     parts = [f"CLAUDESEC_HOME={shlex.quote(str(HOME))}", shlex.quote(str(SELF)), "run"]
     if new:
         parts.append("--new")
     if replace:
         parts.append("--replace")
+    if auto_watch:
+        parts.append("--auto-watch")
     if agent:
         parts += ["--secretary-agent", shlex.quote(str(agent))]
     for identity in dict.fromkeys(wait_pids):
@@ -1024,9 +1029,13 @@ def cmd_start(args):
     sess = cfg["tmux_session"]
     remember_claude_dir()
     extra = list(getattr(args, "claude_extra", None) or [])
-    run = secretary_run_cmd(new=args.new, extra_args=extra, agent=sec_agent, replace=bool(args.restart))
+    auto_watch = bool(args.new and args.detach and secretary_agent(cfg, override=sec_agent) == "agy")
+    run = secretary_run_cmd(new=args.new, extra_args=extra, agent=sec_agent, replace=bool(args.restart),
+                            auto_watch=auto_watch)
     pane = secretary_pane(sess) if has_session(sess) else None
     refuse_secretary_conflicts(pane, spare_jobs=True)
+    if args.new:
+        stop_stale_event_watches()
     if pane is None and has_session(sess) and "secretary" in tmux(
             "list-windows", "-t", f"={sess}", "-F", "#{window_name}").split():
         tmux("kill-window", "-t", f"={sess}:secretary", check=False)  # only dashboards left in it
@@ -1058,7 +1067,7 @@ def cmd_start(args):
                 stat = process_stat(old_run)
                 wait_for.append(f"{old_run}:{stat[1]}" if stat else str(old_run))
             restart_run = secretary_run_cmd(new=args.new, wait_pids=wait_for, extra_args=extra, agent=sec_agent,
-                                            replace=True)
+                                            replace=True, auto_watch=auto_watch)
             # --restart: same conversation, freshly loaded prompt and hooks. Not wrapped: a restored
             # tmux layout left a shell or a bare `claude --resume` in the window; take it over.
             if wrapped:  # the exiting `claudesec run` sees this and leaves the workers running
@@ -4124,7 +4133,7 @@ def prepare_turn_events(who=None, conv=None, first_in_turn=True, take_new=True, 
     leaked = []
     now_t = time.time()
     with events_locked(who):
-        armed = watcher_armed(who)
+        armed = _watcher_armed_for(who, conv=conv)
         turn_map = _read_turn_events(who)
         claimed_ids = [] if first_in_turn else list(turn_map.get(conv_key, []))
         for ev in all_events(who):
@@ -4253,15 +4262,76 @@ def pending_since(ev):
     return time.time()
 
 
-def _write_watch_lock_meta(f, who):
+def _write_watch_lock_meta(f, who, conv=None):
     stat = process_stat(os.getpid())
     meta = {"pid": os.getpid(), "proc_start": stat[1] if stat else None,
             "ppid": os.getppid(), "who": who}
+    conv_id = str(conv or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if conv_id:
+        meta["conv"] = conv_id
     with contextlib.suppress(OSError):
         f.seek(0)
         f.truncate()
         f.write(json.dumps(meta) + "\n")
         f.flush()
+
+
+def _read_watch_lock_meta(path):
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        meta = json.loads(Path(path).read_text().strip())
+        if isinstance(meta, dict):
+            return meta
+    return {}
+
+
+def _takeover_foreign_conv_watch(home, who, new_conv):
+    """If EVENT_WATCH is held by a live `claudesec watch` belonging to a different agy conversation
+    ID, safely terminate that stale watch so the new conversation can take over the lock.
+    Same conversation (or unknown/missing conversation ID) is never disturbed."""
+    new_conv = str(new_conv or "").strip()
+    if not new_conv:
+        return False
+    lock_path = home / EVENT_WATCH
+    meta = {}
+    for _ in range(4):
+        raw = ""
+        with contextlib.suppress(OSError):
+            raw = lock_path.read_text().strip()
+        if raw:
+            with contextlib.suppress(ValueError, AttributeError):
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            break
+        time.sleep(0.03)
+    old_conv = str(meta.get("conv") or meta.get("conversation_id") or "").strip()
+    if not old_conv or old_conv == new_conv:
+        return False
+    pid = meta.get("pid")
+    proc_start = meta.get("proc_start")
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    if not process_alive(pid, proc_start) or not _is_claudesec_watch_proc(pid):
+        return False
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and process_alive(pid, proc_start):
+        time.sleep(0.05)
+    if process_alive(pid, proc_start) and _is_claudesec_watch_proc(pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and process_alive(pid, proc_start):
+            time.sleep(0.05)
+    if process_alive(pid, proc_start):
+        return False
+    with contextlib.suppress(OSError), open(HOME / "lifecycle.log", "a") as log:
+        log.write(
+            f"{now()} {who or 'secretary'}: replaced stale watch pid {pid} "
+            f"(conv {old_conv[:12]}) with conv {new_conv[:12]}\n"
+        )
+    return True
 
 
 def _process_ppid(pid):
@@ -4432,15 +4502,30 @@ def wait_event(timeout, sleep=time.sleep, who=None, conv=None, deliver=None, coa
     use_doorbell = (sleep is time.sleep)
     with contextlib.ExitStack() as handles:
         watch = handles.enter_context(open(home / EVENT_WATCH, "a+"))
+        lock_conv = str(conv or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        locked = False
         for attempt in range(4):
             try:
                 fcntl.flock(watch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
                 break
             except BlockingIOError:
-                if attempt == 3:
-                    return "held", None, 0
-                time.sleep(0.02)
-        _write_watch_lock_meta(watch, who)
+                if attempt < 3:
+                    time.sleep(0.02)
+        if not locked:
+            if not _takeover_foreign_conv_watch(home, who, lock_conv):
+                return "held", None, 0
+            for attempt in range(10):
+                try:
+                    fcntl.flock(watch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if attempt < 9:
+                        time.sleep(0.05)
+            if not locked:
+                return "held", None, 0
+        _write_watch_lock_meta(watch, who, conv=lock_conv)
         doorbell = handles.enter_context(DoorbellListener(home)) if use_doorbell else None
         while True:
             try:
@@ -4622,10 +4707,11 @@ def alerts_to_events():
     return made
 
 
-def watcher_armed(who=None):
+def watcher_armed(who=None, conv=None):
     """Is anything armed to wake this session? A Claude Code `secretary-watch` hook, or an agy
     `claudesec watch` — which holds its watch lock for as long as it waits. For a worker (who is
-    its name) only the agy watch applies."""
+    its name) only the agy watch applies. When `conv` is provided, a lock held by a different
+    recorded conversation ID does not count as armed for this conversation."""
     if who is not None or secretary_agent() == "agy":
         path = event_home(who) / EVENT_WATCH
         if not path.exists():
@@ -4634,6 +4720,12 @@ def watcher_armed(who=None):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                want_conv = str(conv or "").strip()
+                if want_conv:
+                    meta = _read_watch_lock_meta(path)
+                    holder_conv = str(meta.get("conv") or meta.get("conversation_id") or "").strip()
+                    if holder_conv and holder_conv != want_conv:
+                        return False
                 return True
             fcntl.flock(lock, fcntl.LOCK_UN)
         return False
@@ -4648,6 +4740,16 @@ def watcher_armed(who=None):
             return True
         return False
     return True
+
+
+def _watcher_armed_for(who=None, conv=None):
+    """Call watcher_armed(who, conv=conv), staying compatible with tests that stub watcher_armed(who=None)."""
+    if conv:
+        try:
+            return watcher_armed(who, conv=conv)
+        except TypeError:
+            return watcher_armed(who)
+    return watcher_armed(who)
 
 
 # Routine markers are read first: such a body can quote the user's own words, which may say anything.
@@ -4813,7 +4915,7 @@ def _remote_agy_extra_env(cfg, agent):
     if raw is not None:
         with contextlib.suppress(ValueError, TypeError):
             val = max(0, int(raw))
-            if val != 200_000:
+            if val != AGY_CTX_WARN_DEFAULT:
                 return {"CLAUDESEC_CTX_WARN_TOKENS": str(val)}
     return None
 
@@ -4840,7 +4942,7 @@ def _has_cli_flag(args, flag):
     return any(a == flag or str(a).startswith(flag + "=") for a in args)
 
 
-def agy_secretary_argv(cfg, sid=None, extra_args=()):
+def agy_secretary_argv(cfg, sid=None, extra_args=(), initial_prompt=None):
     exe = shutil.which("agy") or sys.exit("agy is not on PATH; nothing was started")
     model = cfg.get("agy_secretary_model") or cfg.get("secretary_model")
     raw_args = cfg.get("agy_args")
@@ -4855,6 +4957,11 @@ def agy_secretary_argv(cfg, sid=None, extra_args=()):
         argv += ["--model", str(model)]
     if sid:
         argv += ["--resume", sid]
+    if initial_prompt and not any(
+        _has_cli_flag(agy_args, f) or _has_cli_flag(extra, f)
+        for f in ("-i", "--prompt-interactive", "-p", "--print", "--prompt")
+    ):
+        argv += ["-i", str(initial_prompt)]
     argv += extra
     return exe, argv
 
@@ -4907,7 +5014,10 @@ def run_agy_secretary(args, cfg):
             (HOME / "secretary.session").unlink(missing_ok=True)
         if sid:
             record_secretary_session(sid)
-    exe, argv = agy_secretary_argv(cfg, sid=sid, extra_args=getattr(args, "claude_extra", None) or ())
+    auto_watch = bool(getattr(args, "auto_watch", False) and getattr(args, "new", False) and not sid)
+    initial_prompt = tr(AGY_NEW_WATCH_BOOT, AGY_NEW_WATCH_BOOT_EN) if auto_watch else None
+    exe, argv = agy_secretary_argv(cfg, sid=sid, extra_args=getattr(args, "claude_extra", None) or (),
+                                   initial_prompt=initial_prompt)
     os.chdir(HOME)
     (HOME / "run.pid").write_text(str(os.getpid()))
     pane = os.environ.get("TMUX_PANE", "")
@@ -4959,9 +5069,13 @@ def run_agy_secretary(args, cfg):
     started = time.time()
     code = child.wait()
     stop_event.set()
-    with contextlib.suppress(OSError):
-        if read_agy_secretary_state().get("pid") == child.pid:
+    exiting_st = read_agy_secretary_state()
+    if exiting_st.get("pid") == child.pid:
+        with contextlib.suppress(OSError):
             (HOME / AGY_SEC_STATE).unlink(missing_ok=True)
+        if current_run() in (None, os.getpid()):
+            with contextlib.suppress(Exception):
+                stop_stale_event_watches(keep_root_pid=None)
     restarting = HOME / "restarting"
     try:
         deliberate = time.time() - float(restarting.read_text()) < 120
@@ -11440,7 +11554,7 @@ def hook_agent_stop(protocol):
     if (proto.protocol == "agy" and status == "completed" and w.get("mode") != "discuss"
             and (marker.exists() or bg_waiting) and not (d / "finish").exists() and nagged == 0
             and agy_worker_events() and agy_worker_watch_rules(name)
-            and config().get("watch_stop_heal", True) and not watcher_armed(name)):
+            and config().get("watch_stop_heal", True) and not _watcher_armed_for(name, conv=conv)):
         return reply(proto.stop_reply(
             tr(f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），不用输出多余文字。",
                f"Before ending this turn, arm `{SELF} watch` as a background command (do not wait for it); "
@@ -11731,14 +11845,14 @@ def agy_settle_user_step():
 
 def agy_ctx_soft_reminder(sid, rec=None, fallback_seen_date=""):
     """Soft context-size / overnight reminder for the agy secretary (never auto-rotates sessions).
-    Returns a one-paragraph hint string when ctx >= agy_ctx_warn_tokens (default 200k) or on the
+    Returns a one-paragraph hint string when ctx >= agy_ctx_warn_tokens (default 300k) or on the
     first wake of a new day with ctx >= agy_overnight_ctx_warn_tokens (default 100k); else None.
     Explicit 0 disables each threshold; None falls back to its default (consistent with statusline)."""
     if not sid:
         return None
     cfg = config()
-    warn_tok = _safe_nonneg_int(cfg.get("agy_ctx_warn_tokens"), 200_000)
-    overnight_tok = _safe_nonneg_int(cfg.get("agy_overnight_ctx_warn_tokens"), 100_000)
+    warn_tok = _safe_nonneg_int(cfg.get("agy_ctx_warn_tokens"), AGY_CTX_WARN_DEFAULT)
+    overnight_tok = _safe_nonneg_int(cfg.get("agy_overnight_ctx_warn_tokens"), AGY_OVERNIGHT_CTX_WARN_DEFAULT)
     if warn_tok <= 0 and overnight_tok <= 0:
         return None
     today = dt.date.today().isoformat()
@@ -11778,7 +11892,7 @@ def agy_ctx_soft_reminder(sid, rec=None, fallback_seen_date=""):
     if has_injected_rec:
         update_agy_secretary_session(sid, **updates)
     ctx_k = round(ctx / 1000)
-    warn_k = round(warn_tok / 1000) if warn_tok else 200
+    warn_k = round(warn_tok / 1000) if warn_tok else round(AGY_CTX_WARN_DEFAULT / 1000)
     if overnight_due and size_due:
         return tr(
             f"[claudesec] 提示：隔夜首次唤醒且当前上下文已达约 {ctx_k}k tokens（≥ {warn_k}k 软阈值，隔夜缓存多已失效）。"
@@ -12000,7 +12114,7 @@ def hook_agy_secretary_stop():
     # arm immediately (max once per turn) instead of waiting 2 min for paste rescue.
     nagged = bool(data.get("continuationActive")) or int(data.get("executionNum") or 0) > 0
     if (reason not in ("ERROR", "USER_CANCELED") and not nagged
-            and config().get("watch_stop_heal", True) and not watcher_armed(None)):
+            and config().get("watch_stop_heal", True) and not _watcher_armed_for(None, conv=conv_of(data))):
         return reply({
             "decision": "continue",
             "reason": tr(
@@ -12855,6 +12969,16 @@ WATCH_LOST = ("[claudesec] 告警监听断了（上一轮没有正常结束）�
               "什么都不用做、不用回复，直接结束这一轮；积压的告警随后就到。")
 WATCH_LOST_EN = ("[claudesec] The alert watcher was lost (the last turn didn't end normally); claudesec typed this to "
                  "re-arm it, the user didn't: do nothing and don't reply, just end this turn; the waiting alerts follow.")
+AGY_NEW_WATCH_BOOT = (
+    "[claudesec] 这是 `claudesec start --new -d` 拉起的新秘书会话初始化（不是用户说的话）："
+    "立刻用后台命令挂上 `claudesec watch`（不要等它）。"
+    "若本轮注入了待处理事件则照常处理；若无待处理事件，不要汇报或寒暄，直接静默结束本轮待命。"
+)
+AGY_NEW_WATCH_BOOT_EN = (
+    "[claudesec] Fresh secretary session started by `claudesec start --new -d` (not from the user): "
+    "arm `claudesec watch` in the background immediately (do not wait on it). "
+    "Handle any events injected into this turn; if there are none, say nothing extra and end this turn quietly on standby."
+)
 AGY_WATCH_LOST = ("[claudesec] 你有未读事件但没有 `claudesec watch` 在等，这一条是 claudesec 打进来起一轮的，"
                   "不是用户说的话：按本轮注入的事件处理，处理完结束前记得用后台命令挂上 `claudesec watch`。")
 AGY_WATCH_LOST_EN = ("[claudesec] You have unread events with no `claudesec watch` waiting; claudesec typed this to "
@@ -13595,6 +13719,7 @@ def main():
     s_run = sub.add_parser("run"); s_run.add_argument("--new", action="store_true")
     s_run.add_argument("--replace", action="store_true",
                        help="this run replaces any older one for the same state directory")
+    s_run.add_argument("--auto-watch", action="store_true", help=argparse.SUPPRESS)
     s_run.add_argument("--secretary-agent", dest="secretary_agent", choices=list(SECRETARY_AGENTS))
     s_run.add_argument("--wait-pid", action="append", help=argparse.SUPPRESS); s_run.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn"); s.add_argument("name"); s.add_argument("--dir")

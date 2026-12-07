@@ -101,6 +101,64 @@ class MemorySettings(unittest.TestCase):
         cs = load(self.root / "home" / "state")
         self.assertEqual(cs.secretary_memory_dir(), self.config / "projects" / mangle(real) / "memory")
 
+    def test_the_prompt_names_the_resolved_memory_dir(self):
+        """The model reads and writes memory with file tools: they expand neither $VARS nor ~, and
+        Claude Code's no-prompt exemption for its auto memory goes by the path asked for, so the
+        prompt has to carry the plain resolved path, per engine."""
+        self.dir("state")
+        (self.config / "projects").mkdir()
+        for agent in ("claude", "agy"):
+            text = self.cs.secretary_prompt(agent=agent).read_text()
+            self.assertNotIn("{{MEMORY}}", text, agent)
+            self.assertNotIn("$CLAUDESEC_HOME", text, agent)
+            self.assertNotIn("~/.claudesec/memory", text, agent)
+            self.assertIn(str(self.cs.secretary_memory_dir(agent).resolve()), text, agent)
+
+    def test_the_prompt_resolves_a_linked_memory_dir(self):
+        real = self.link_projects()
+        home = self.dir("state")
+        (home / "memory").mkdir()
+        linked = real / mangle(home.resolve()) / "memory"
+        linked.parent.mkdir(parents=True)
+        linked.symlink_to(home / "memory")
+        text = self.cs.secretary_prompt(agent="claude").read_text()
+        self.assertIn(str((home / "memory").resolve()), text)
+        self.assertNotIn(str(linked), text)
+
+    def test_the_prompt_matches_the_setting_the_secretary_runs_with(self):
+        """The path the model is told and the autoMemoryDirectory Claude Code asks nothing about
+        are the same string, or the exemption lapses and every memory write asks the user."""
+        self.link_projects()
+        self.dir("state")
+        text = self.cs.secretary_prompt(agent="claude").read_text()
+        self.assertIn(self.cs.memory_settings(self.cs.HOME)["autoMemoryDirectory"], text)
+        self.assertEqual(self.cs.secretary_memory_dir("claude").resolve(),
+                         Path(self.cs.memory_settings(self.cs.HOME)["autoMemoryDirectory"]))
+
+    def test_a_custom_home_is_what_the_prompt_carries(self):
+        home = self.dir("custom")
+        (self.config / "projects").mkdir()
+        saved = os.environ.get("CLAUDESEC_HOME")
+        cs = load(home)
+        try:
+            text = cs.secretary_prompt(agent="claude").read_text()
+            self.assertIn(str(cs.secretary_memory_dir("claude").resolve()), text)
+            self.assertNotIn("$CLAUDESEC_HOME", text)
+        finally:
+            if saved is not None:
+                os.environ["CLAUDESEC_HOME"] = saved
+
+    def test_secretary_env_names_the_home(self):
+        """Claudesec started without CLAUDESEC_HOME still hands one to the secretary."""
+        saved = os.environ.pop("CLAUDESEC_HOME", None)
+        try:
+            env = self.cs.secretary_env()
+        finally:
+            if saved is not None:
+                os.environ["CLAUDESEC_HOME"] = saved
+        self.assertEqual(env["CLAUDESEC_HOME"], str(self.cs.HOME))
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_AGENT_VIEW"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

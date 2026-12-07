@@ -62,8 +62,11 @@ class English(unittest.TestCase):
 
     def test_prompts(self):
         prompts = self.cs.PROMPTS
+        # The one thing the English run puts in is the same thing the Chinese one does: the
+        # memory dir, as a resolved path (a placeholder the model could not expand).
         self.assertEqual(self.cs.secretary_prompt().read_text(),
-                         self.cs.render_prompt((prompts / "secretary.md").read_text()))
+                         self.cs.render_prompt((prompts / "secretary.md").read_text()).replace(
+                             "{{MEMORY}}", str(self.cs.secretary_memory_dir().resolve())))
         for agent in ("claude", "cursor"):
             d = self.cs.prepare_worker("w", {"secretary_name": "secretary"}, "hi", self.home, agent=self.cs.AGENTS[agent])
             self.assertTrue((d / "prompt.md").read_text().startswith("# 你是 ClaudeSec worker「w」"), agent)

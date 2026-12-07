@@ -785,8 +785,9 @@ class AgyUsageQuotaAndCost(AgyBase):
         for step in steps:
             self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
         joined = "\n\n".join(steps)
-        self.assertIn("你的长期记忆保存在", joined)
-        self.assertIn("memory/` 目录", joined)
+        self.assertIn("你的长期记忆分两处", joined)
+        self.assertIn("GEMINI.md", joined)
+        self.assertIn("`MEMORY.md` 是索引", joined)
         self.assertIn("当前状态（来自 registry", joined)
         self.assertIn("决策问题第 1 条", joined)
 
@@ -804,7 +805,7 @@ class AgyUsageQuotaAndCost(AgyBase):
         for step in p_steps:
             self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
         p_joined = "\n\n".join(p_steps)
-        self.assertIn("memory/` 目录", p_joined)
+        self.assertIn("`MEMORY.md` 是索引", p_joined)
         self.assertIn("当前状态（来自 registry", p_joined)
         self.assertIn("half done", p_joined)
 

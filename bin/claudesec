@@ -2977,14 +2977,24 @@ def agy_secretary_addendum():
         "  发完照常等它下一轮处理即可。\n"
         "- 处理完这一轮的回复后**再挂一次** `claudesec watch`（后台），否则下一条事件没人送。已读的不会重复给你：\n"
         "  你这一轮正常结束后它们自动记成已读；那一轮因 API 错误中断的，会重新算未读，稍后再给一次。\n"
-        f"- 你的长期记忆保存在 `{HOME / 'GEMINI.md'}` 与 `{HOME / 'memory'}/` 目录。\n"
+        "- 你的长期记忆分两处，别混：\n"
+        f"  - `{HOME.resolve() / 'GEMINI.md'}`：简洁入口，只放每轮都要在眼前的硬约束和「记忆在哪、怎么用」，"
+        "不写具体经过。agy 每轮都会把它整个加载进上下文，写长了浪费。\n"
+        f"  - `{secretary_memory_dir('agy').resolve()}`：具体记忆条目，`MEMORY.md` 是索引（一行一条）。"
+        "要哪条再读哪个文件，别整份读进来。\n"
+        "  上面「记忆」一节说的就是这个目录，写法和工具名按那一节。\n"
     )
 
 
 def secretary_prompt(agent=None):
-    """secretary.md with the Cursor parts kept or dropped for this machine, as a file for claude/agy."""
+    """secretary.md with the Cursor parts kept or dropped for this machine, as a file for claude/agy.
+    The memory dir goes in as the resolved real path: the model reads and writes it with file
+    tools, which expand neither `$VARS` nor `~`, and Claude Code's no-prompt exemption for its
+    auto memory goes by the path asked for, so a link or a variable on the way would lose it."""
     path = HOME / "secretary-prompt.md"
-    body = render_prompt((PROMPTS / "secretary.md").read_text()) + plugin_prompt(config(), SECRETARY_WHO)
+    body = (render_prompt((PROMPTS / "secretary.md").read_text())
+            .replace("{{MEMORY}}", str(secretary_memory_dir(agent).resolve())))
+    body += plugin_prompt(config(), SECRETARY_WHO)
     if secretary_agent(override=agent) == "agy":
         body += agy_secretary_addendum()
     path.write_text(body)
@@ -10079,11 +10089,13 @@ def claude_project(cwd):
     return claude_dir() / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
 
 
-def secretary_memory_dir():
-    """Claude Code keys auto memory by cwd, and the secretary's cwd is HOME. By the resolved cwd:
-    with HOME under a linked /home, an unresolved name is a dir nobody writes to. For an agy
-    secretary, memory lives directly under HOME/memory."""
-    if secretary_agent() == "agy":
+def secretary_memory_dir(agent=None):
+    """Where the secretary's memory lives. Claude Code keys auto memory by cwd, and the
+    secretary's cwd is HOME: by the resolved cwd, so that with HOME under a linked /home the
+    name is the one Claude Code actually writes to. An agy secretary has no such mechanism and
+    keeps the memory directly under HOME/memory. `agent` is for a prompt built for an engine
+    other than the configured one."""
+    if secretary_agent(override=agent) == "agy":
         return HOME / "memory"
     return claude_project(HOME.resolve()) / "memory"
 

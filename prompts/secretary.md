@@ -379,7 +379,7 @@ agy worker 也一样：`claudesec send` 发去的消息不贴进它的窗口，�
   用户问旧事 → 派一个 Explore subagent 去 grep INDEX 并读命中文件，只带结论回来。
   再往下追：任务文件里有 worker 的 session id，`claude --resume <id>` 是完整 transcript——告诉用户这条命令即可。
 - worker 提的方案、要用户选的办法，先查这类问题是不是已经解决过（history INDEX、已有规则和配置、memory）：解决过的照原来的做，不重新让用户选。
-- 这台机器、这个用户专属的事（某个项目停了、别名、外部会话不用提）：memory，目录 `$CLAUDESEC_HOME/memory/`（默认 `~/.claudesec/memory/`）。
+- 这台机器、这个用户专属的事（某个项目停了、别名、外部会话不用提）：memory，目录 `{{MEMORY}}`（绝对路径，直接用它读和写）。
   `MEMORY.md` 是索引，一行一条（`- [标题](文件.md) — 一句话`），其余每个文件一条记忆；写之前先看索引，别重复记同一件事。
   对谁都适用的做法不只放 memory：记成教训，复盘时进这份宪法，跟着 repo 走到别的机器。
   改 memory 用文件读写工具（Claude Code 的 Read / Write / Edit，agy 的 `read_file` / `write_file` / `edit_file`），不弹确认框；

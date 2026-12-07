@@ -207,62 +207,70 @@ def agy_newest_user_input(sid, size=1 << 18):
     return best, words
 
 
+_AGY_CHECKPOINT_CACHE = {}
+
+
 def agy_latest_checkpoint(sid, size=1 << 18):
     """Step index of the newest CHECKPOINT step in an agy conversation's transcript (or None).
-    Scans the tail first (<1ms in the common case when no checkpoint exists or one just happened);
-    if the tail has no CHECKPOINT and the file is larger than `size`, falls back to a fast byte
-    search across the file. When transcript.jsonl is absent, checks SQLite `steps` only if
-    `step_type` stores text 'CHECKPOINT'."""
+    Uses a backward chunked scan with boundary-line reassembly (so a CHECKPOINT line straddling
+    any chunk boundary is never missed, and large transcripts without checkpoints aren't loaded
+    whole into memory) plus an `(ino, mtime_ns, size)` cache for O(1) repeat checks. When
+    transcript.jsonl is absent, checks SQLite `steps` only if `step_type` stores text 'CHECKPOINT'."""
     path = agy_transcript(sid)
     if path is not None:
+        sig = _agy_stat_sig(path)
+        key = str(path)
+        if sig is not None:
+            cached = _AGY_CHECKPOINT_CACHE.get(key)
+            if cached and cached[0] == sig:
+                return cached[1]
+        chunk_size = max(1, int(size or (1 << 18)))
+        found = None
         try:
             with open(path, "rb") as f:
                 end = f.seek(0, os.SEEK_END)
-                start = max(0, end - size)
-                f.seek(start)
-                chunk = f.read()
-                best = None
-                if b'"CHECKPOINT"' in chunk:
-                    for line in chunk.splitlines():
+                carry = b""
+                pos = end
+                while pos > 0:
+                    read_start = max(0, pos - chunk_size)
+                    f.seek(read_start)
+                    block = f.read(pos - read_start) + carry
+                    pos = read_start
+                    if pos > 0:
+                        nl = block.find(b"\n")
+                        if nl == -1:
+                            # Single line longer than chunk_size: keep accumulating backward.
+                            carry = block
+                            continue
+                        carry = block[:nl]
+                        complete = block[nl + 1:]
+                    else:
+                        carry = b""
+                        complete = block
+                    if b'"CHECKPOINT"' not in complete:
+                        continue
+                    best = None
+                    for line in complete.splitlines():
                         if b'"CHECKPOINT"' not in line:
                             continue
                         try:
                             entry = json.loads(line)
                         except ValueError:
                             continue
-                        if not isinstance(entry, dict) or entry.get("type") != "CHECKPOINT":
-                            continue
-                        idx = entry.get("step_index")
-                        if isinstance(idx, int) and (best is None or idx > best):
-                            best = idx
+                        if isinstance(entry, dict) and entry.get("type") == "CHECKPOINT":
+                            idx = entry.get("step_index")
+                            if isinstance(idx, int) and (best is None or idx > best):
+                                best = idx
                     if best is not None:
-                        return best
-                if start == 0:
-                    return None
-                # Tail had no real CHECKPOINT step: walk backwards through earlier bytes so
-                # mentions of "CHECKPOINT" inside message content never shadow a real step.
-                f.seek(0)
-                head = f.read(start)
-                search_end = len(head)
-                while search_end > 0:
-                    pos = head.rfind(b'"CHECKPOINT"', 0, search_end)
-                    if pos == -1:
-                        return None
-                    ls = head.rfind(b"\n", 0, pos)
-                    le = head.find(b"\n", pos)
-                    line = head[ls + 1:(le if le != -1 else len(head))]
-                    search_end = max(0, ls)
-                    try:
-                        entry = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(entry, dict) and entry.get("type") == "CHECKPOINT":
-                        idx = entry.get("step_index")
-                        if isinstance(idx, int):
-                            return idx
-                return None
+                        found = best
+                        break
         except OSError:
             return None
+        if sig is not None:
+            if len(_AGY_CHECKPOINT_CACHE) > 64:
+                _AGY_CHECKPOINT_CACHE.clear()
+            _AGY_CHECKPOINT_CACHE[key] = (sig, found)
+        return found
 
     db = agy_conversation_db(sid)
     if db is not None:

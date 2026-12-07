@@ -454,6 +454,205 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
                                env={**base_env, "CLAUDESEC_CTX_WARN_TOKENS": "0"})
         self.assertNotIn("⚠", r_off.stdout)
 
+    # ---- 5. Review-fix regressions (rv-cs20) ----
+
+    def test_checkpoint_straddling_chunk_boundary_and_oversized_line_and_cache(self):
+        # Exact boundary repro: CHECKPOINT line straddles `start = end - size`
+        sid = "conv-straddle"
+        p = self.cs.agy_dir() / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        head_line = json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "a" * 100}) + "\n"
+        cp_line = json.dumps({"step_index": 42, "type": "CHECKPOINT", "content": "b" * 180}) + "\n"
+        tail_line = json.dumps({"step_index": 43, "type": "GENERIC", "content": "c" * 100}) + "\n"
+        raw = head_line + cp_line + tail_line
+        # Verify the CHECKPOINT line genuinely straddles `end - 256`
+        start_cut = len(raw.encode()) - 256
+        cp_start = len(head_line.encode())
+        cp_end = cp_start + len(cp_line.encode())
+        self.assertLess(cp_start, start_cut)
+        self.assertLess(start_cut, cp_end)
+        p.write_text(raw)
+        self.assertEqual(self.cs.agy_latest_checkpoint(sid, size=256), 42)
+
+        # Single line longer than chunk size (size=64) is also reassembled whole
+        self.cs._AGY_CHECKPOINT_CACHE.clear()
+        self.assertEqual(self.cs.agy_latest_checkpoint(sid, size=64), 42)
+
+        # Appending a newer CHECKPOINT invalidates stat cache and returns new step
+        with open(p, "a") as f:
+            f.write(json.dumps({"step_index": 99, "type": "CHECKPOINT", "content": "newer"}) + "\n")
+        self.assertEqual(self.cs.agy_latest_checkpoint(sid, size=64), 99)
+
+    def test_corrupt_sessions_file_partial_record_and_brief_only_backfill(self):
+        # 1) Corrupt JSON values (non-dict entry + non-numeric injected_at) never crash read/update/prune
+        sessions_data = {
+            "bad-str": "not-a-dict",
+            "bad-ts": {"injected_at": "corrupt-float", "checkpoint_step": 1},
+        }
+        for i in range(self.cs.AGY_SEC_SESSIONS_MAX + 5):
+            sessions_data[f"s-{i}"] = {"injected_at": float(i + 1), "checkpoint_step": -1}
+        (self.home / self.cs.AGY_SEC_SESSIONS).write_text(json.dumps({"sessions": sessions_data}))
+        cleaned = self.cs.read_agy_secretary_sessions()
+        self.assertNotIn("bad-str", cleaned)
+        self.assertIn("bad-ts", cleaned)
+        rec = self.cs.update_agy_secretary_session("s-new", injected_at=9999.0, checkpoint_step=2)
+        self.assertEqual(rec["checkpoint_step"], 2)
+        self.assertLessEqual(len(self.cs.read_agy_secretary_sessions()), self.cs.AGY_SEC_SESSIONS_MAX)
+
+        # 2) Partial session record WITHOUT injected_at does NOT suppress full-rule injection
+        (self.home / self.cs.AGY_SEC_SESSIONS).write_text(json.dumps({
+            "sessions": {"sec-partial": {"last_active_date": "2026-12-06"}},
+        }))
+        self.cs.update_agy_secretary_state(run_pid=5005, session_id="sec-partial", status="idle", briefing_injected_run=0)
+        out = json.loads(self._run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "sec-partial", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "hi"},
+            {"CLAUDESEC_SECRETARY": "1"},
+        ))
+        joined = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out["injectSteps"])
+        self.assertIn("Antigravity CLI（agy）秘书模式说明", joined)
+        self.assertTrue(self.cs.read_agy_secretary_sessions()["sec-partial"].get("injected_at"))
+
+        # 3) agy_ctx_soft_reminder never creates a partial record when sid was not yet injected
+        self._write_transcript("sec-uninjected", [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 220_000},
+        ])
+        tip = self.cs.agy_ctx_soft_reminder("sec-uninjected")
+        self.assertIsNotNone(tip)
+        self.assertNotIn("sec-uninjected", self.cs.read_agy_secretary_sessions())
+
+        # 4) need_brief_only backfills injected_at/checkpoint_step into persistent sessions file
+        self.cs.update_agy_secretary_state(
+            run_pid=6006, session_id="sec-legacy", prompt_injected_sid="sec-legacy",
+            briefing_injected_run=0, checkpoint_step=7, status="idle",
+        )
+        out_b = json.loads(self._run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "sec-legacy", "invocationNum": 0, "initialNumSteps": 10, "lastUserInput": "ok"},
+            {"CLAUDESEC_SECRETARY": "1"},
+        ))
+        b_text = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_b["injectSteps"])
+        self.assertNotIn("Antigravity CLI（agy）秘书模式说明", b_text)
+        self.assertIn("当前状态（来自 registry", b_text)
+        saved_legacy = self.cs.read_agy_secretary_sessions()["sec-legacy"]
+        self.assertTrue(saved_legacy.get("injected_at"))
+        self.assertEqual(saved_legacy.get("checkpoint_step"), 7)
+
+    def test_run_agy_secretary_preregisters_resumed_session_before_popen(self):
+        sid = "sec-prereg"
+        (self.home / "secretary.session").write_text(sid + "\n")
+        make_agy_db(self.cs.agy_dir() / "conversations" / f"{sid}.db", [
+            (1527, "gemini-4-neon-high", time.time(), 1000, 100, 0, "r1"),
+        ])
+        seen_at_popen = {}
+
+        class FakeChild:
+            def __init__(self, argv, preexec_fn=None, env=None):
+                seen_at_popen["sessions"] = cs.read_agy_secretary_sessions()
+                self.pid = os.getpid() + 777777
+
+            def wait(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+        cs = self.cs
+        orig_cwd = os.getcwd()
+        orig_which = cs.shutil.which
+        orig_popen = cs.subprocess.Popen
+        orig_signal = cs.signal.signal
+        orig_lacking = cs.AGENTS["agy"].lacking
+        cs.shutil.which = lambda c: "/usr/bin/agy" if c == "agy" else orig_which(c)
+        cs.subprocess.Popen = FakeChild
+        cs.signal.signal = lambda *a, **kw: None
+        cs.AGENTS["agy"].lacking = lambda: ""
+        cs.install_agy_secretary_hooks = lambda: None
+        cs.stop_stale_event_watches = lambda *a, **kw: []
+        cs.has_session = lambda sess: False
+        cs.detach = lambda *a, **kw: None
+        try:
+            cs.run_agy_secretary(type("Args", (), {"new": False, "claude_extra": []})(), cs.config())
+        finally:
+            os.chdir(orig_cwd)
+            cs.shutil.which = orig_which
+            cs.subprocess.Popen = orig_popen
+            cs.signal.signal = orig_signal
+            cs.AGENTS["agy"].lacking = orig_lacking
+
+        self.assertIn(sid, seen_at_popen["sessions"])
+        self.assertTrue(seen_at_popen["sessions"][sid].get("injected_at"))
+
+    def test_dangling_gemini_symlink_new_sid_checkpoint_isolation_overnight_user_turn_and_null_config(self):
+        # 1) Dangling symlink GEMINI.md is not written through
+        dangling_target = self.root / "never-create-me.md"
+        (self.home / "GEMINI.md").symlink_to(dangling_target)
+        self.cs.ensure_agy_gemini_md()
+        self.assertFalse(dangling_target.exists())
+
+        # 2) New session does NOT inherit previous session's high checkpoint_step from AGY_SEC_STATE
+        self.cs.update_agy_secretary_state(
+            run_pid=7007, session_id="sec-old", prompt_injected_sid="sec-old",
+            briefing_injected_run=7007, checkpoint_step=500, status="idle",
+        )
+        self._write_transcript("sec-fresh-cp", [
+            {"step_index": 12, "type": "CHECKPOINT", "content": "fresh compact"},
+        ])
+        out_new_cp = json.loads(self._run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": "sec-fresh-cp", "invocationNum": 0, "initialNumSteps": 13, "lastUserInput": "hi"},
+            {"CLAUDESEC_SECRETARY": "1"},
+        ))
+        txt_new_cp = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_new_cp["injectSteps"])
+        self.assertIn("CHECKPOINT", txt_new_cp)
+        self.assertEqual(self.cs.read_agy_secretary_sessions()["sec-fresh-cp"]["checkpoint_step"], 12)
+
+        # 3) by_user=True overnight fallback still works even though first_sight_today() overwrites user-seen.date
+        sid_ov = "sec-ov-user"
+        yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+        (self.home / "user-seen.date").write_text(yesterday + "\n")
+        self.cs.update_agy_secretary_session(sid_ov, injected_at=time.time(), checkpoint_step=-1)
+        self.cs.update_agy_secretary_state(
+            run_pid=8008, session_id=sid_ov, prompt_injected_sid=sid_ov,
+            briefing_injected_run=8008, checkpoint_step=-1, status="idle",
+        )
+        self._write_transcript(sid_ov, [
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 130_000},
+        ])
+        out_ov = json.loads(self._run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"conversationId": sid_ov, "invocationNum": 0, "initialNumSteps": 6, "lastUserInput": "早上好"},
+            {"CLAUDESEC_SECRETARY": "1"},
+        ))
+        txt_ov = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_ov["injectSteps"])
+        self.assertIn("隔夜首次唤醒", txt_ov)
+        self.assertEqual((self.home / "user-seen.date").read_text().strip(), dt.date.today().isoformat())
+
+        # 4) null config falls back to default 200k; explicit 0 disables and skips reading transcript
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "zh", "secretary_agent": "agy",
+            "agy_ctx_warn_tokens": None, "agy_overnight_ctx_warn_tokens": None,
+        }))
+        self._write_transcript("sec-null-cfg", [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 210_000},
+        ])
+        self.cs.update_agy_secretary_session("sec-null-cfg", injected_at=time.time(), checkpoint_step=-1,
+                                             last_active_date=dt.date.today().isoformat(), ctx_warned_tokens=0)
+        self.assertIsNotNone(self.cs.agy_ctx_soft_reminder("sec-null-cfg"))
+
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "zh", "secretary_agent": "agy",
+            "agy_ctx_warn_tokens": 0, "agy_overnight_ctx_warn_tokens": 0,
+        }))
+        orig_ctx_fn = self.cs.agy_latest_context_tokens
+        called = []
+        self.cs.agy_latest_context_tokens = lambda *a, **k: called.append(a) or 999_999
+        try:
+            self.assertIsNone(self.cs.agy_ctx_soft_reminder("sec-null-cfg"))
+        finally:
+            self.cs.agy_latest_context_tokens = orig_ctx_fn
+        self.assertEqual(called, [])
+
 
 if __name__ == "__main__":
     unittest.main()

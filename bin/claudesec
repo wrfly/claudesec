@@ -3518,6 +3518,22 @@ def update_agy_secretary_state(**fields):
     return st
 
 
+def _safe_float(val, default=0.0):
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_nonneg_int(val, default):
+    if val is None:
+        return default
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return default
+
+
 def read_agy_secretary_sessions():
     """Persistent per-conversation records across agy secretary restarts (unlike AGY_SEC_STATE,
     which is removed on exit): tracks which conversation IDs already received the full rules,
@@ -3525,7 +3541,9 @@ def read_agy_secretary_sessions():
     try:
         data = json.loads((HOME / AGY_SEC_SESSIONS).read_text())
         sessions = data.get("sessions") if isinstance(data, dict) else None
-        return sessions if isinstance(sessions, dict) else {}
+        if not isinstance(sessions, dict):
+            return {}
+        return {k: v for k, v in sessions.items() if isinstance(k, str) and isinstance(v, dict)}
     except (OSError, ValueError):
         return {}
 
@@ -3534,30 +3552,41 @@ def update_agy_secretary_session(sid, **fields):
     if not sid:
         return {}
     path = HOME / AGY_SEC_SESSIONS
-    sessions = read_agy_secretary_sessions()
-    rec = dict(sessions.get(sid) or {})
-    rec.update(fields)
-    sessions[sid] = rec
-    if len(sessions) > AGY_SEC_SESSIONS_MAX:
-        keep = sorted(sessions.items(), key=lambda kv: float((kv[1] or {}).get("injected_at") or 0),
-                      reverse=True)[:AGY_SEC_SESSIONS_MAX]
-        sessions = dict(keep)
-    tmp = path.with_name(f".{AGY_SEC_SESSIONS}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(json.dumps({"sessions": sessions}, indent=2, ensure_ascii=False) + "\n")
-        os.replace(tmp, path)
-    finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-    return rec
+    lock_path = HOME / f".{AGY_SEC_SESSIONS}.lock"
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        try:
+            sessions = read_agy_secretary_sessions()
+            cur = sessions.get(sid)
+            rec = dict(cur) if isinstance(cur, dict) else {}
+            rec.update(fields)
+            sessions[sid] = rec
+            if len(sessions) > AGY_SEC_SESSIONS_MAX:
+                keep = sorted(
+                    sessions.items(),
+                    key=lambda kv: _safe_float(kv[1].get("injected_at") if isinstance(kv[1], dict) else 0),
+                    reverse=True,
+                )[:AGY_SEC_SESSIONS_MAX]
+                sessions = dict(keep)
+            tmp = path.with_name(f".{AGY_SEC_SESSIONS}.{os.getpid()}.tmp")
+            try:
+                tmp.write_text(json.dumps({"sessions": sessions}, indent=2, ensure_ascii=False) + "\n")
+                os.replace(tmp, path)
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+            return rec
+        finally:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
 
 
 def ensure_agy_gemini_md():
     """Seed a minimal static GEMINI.md pointer for fresh agy secretary homes without touching any
-    existing GEMINI.md. Mid-session edits to GEMINI.md invalidate agy's entire system-prompt cache,
-    so long-term memory indexes live in memory/INDEX.md instead."""
+    existing GEMINI.md (or symlink). Mid-session edits to GEMINI.md invalidate agy's entire
+    system-prompt cache, so long-term memory indexes live in memory/INDEX.md instead."""
     path = HOME / "GEMINI.md"
-    if path.exists():
+    if path.exists() or path.is_symlink():
         return path
     mem_dir = secretary_memory_dir("agy").resolve()
     content = (
@@ -4755,6 +4784,20 @@ def run_agy_secretary(args, cfg):
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         signal.signal(signal.SIGHUP, signal.SIG_DFL)
 
+    if sid:
+        existing_rec = read_agy_secretary_sessions().get(sid)
+        if not (isinstance(existing_rec, dict) and existing_rec.get("injected_at")):
+            # Pre-register an existing resumed conversation BEFORE spawning agy (avoids race with
+            # the first PreInvocation, and ensures first restart after upgrading doesn't re-inject
+            # the full 58 KB rules).
+            cp_existing = agy_latest_checkpoint(sid)
+            update_agy_secretary_session(
+                sid,
+                injected_at=time.time(),
+                checkpoint_step=cp_existing if isinstance(cp_existing, int) else -1,
+                last_active_date=dt.date.today().isoformat(),
+                ctx_warned_tokens=0,
+            )
     try:
         child = subprocess.Popen(argv, preexec_fn=default_signals, env=agy_secretary_env())
     except OSError as e:
@@ -4762,17 +4805,6 @@ def run_agy_secretary(args, cfg):
             if (HOME / "run.pid").read_text() == str(os.getpid()):
                 (HOME / "run.pid").unlink()
         sys.exit(f"claudesec: could not start {exe}: {e}. The workers were left as they are.")
-    if sid and sid not in read_agy_secretary_sessions():
-        # Pre-register an existing resumed conversation (e.g. first restart after upgrading) so
-        # PreInvocation injects only the lightweight briefing instead of re-injecting full rules.
-        cp_existing = agy_latest_checkpoint(sid)
-        update_agy_secretary_session(
-            sid,
-            injected_at=time.time(),
-            checkpoint_step=cp_existing if isinstance(cp_existing, int) else -1,
-            last_active_date=dt.date.today().isoformat(),
-            ctx_warned_tokens=0,
-        )
     update_agy_secretary_state(pid=child.pid, run_pid=os.getpid(), session_id=sid or "",
                                status="idle", updated_at=time.time(), pane=pane,
                                briefing_injected_run=0)
@@ -11535,46 +11567,54 @@ def agy_settle_user_step():
         update_agy_secretary_state(last_user_step=new, user_pending=None)
 
 
-def agy_ctx_soft_reminder(sid, rec=None):
+def agy_ctx_soft_reminder(sid, rec=None, fallback_seen_date=""):
     """Soft context-size / overnight reminder for the agy secretary (never auto-rotates sessions).
     Returns a one-paragraph hint string when ctx >= agy_ctx_warn_tokens (default 200k) or on the
-    first wake of a new day with ctx >= agy_overnight_ctx_warn_tokens (default 100k); else None."""
+    first wake of a new day with ctx >= agy_overnight_ctx_warn_tokens (default 100k); else None.
+    Explicit 0 disables each threshold; None falls back to its default (consistent with statusline)."""
     if not sid:
         return None
     cfg = config()
-    warn_tok = int(cfg.get("agy_ctx_warn_tokens", 200_000) or 0)
-    overnight_tok = int(cfg.get("agy_overnight_ctx_warn_tokens", 100_000) or 0)
+    warn_tok = _safe_nonneg_int(cfg.get("agy_ctx_warn_tokens"), 200_000)
+    overnight_tok = _safe_nonneg_int(cfg.get("agy_overnight_ctx_warn_tokens"), 100_000)
+    if warn_tok <= 0 and overnight_tok <= 0:
+        return None
     today = dt.date.today().isoformat()
-    rec = rec if isinstance(rec, dict) else (read_agy_secretary_sessions().get(sid) or {})
-    prev_date = str(rec.get("last_active_date") or "")
+    rec = rec if isinstance(rec, dict) else read_agy_secretary_sessions().get(sid)
+    has_injected_rec = isinstance(rec, dict) and bool(rec.get("injected_at"))
+    rec_dict = rec if isinstance(rec, dict) else {}
+    prev_date = str(rec_dict.get("last_active_date") or "")
     if not prev_date:
-        with contextlib.suppress(OSError):
-            seen_date = (HOME / "user-seen.date").read_text().strip()
-            if seen_date and seen_date < today:
-                prev_date = seen_date
+        seen_date = str(fallback_seen_date or "").strip()
+        if not seen_date:
+            with contextlib.suppress(OSError):
+                seen_date = (HOME / "user-seen.date").read_text().strip()
+        if seen_date and seen_date < today:
+            prev_date = seen_date
     ctx = agy_latest_context_tokens(sid)
     updates = {}
     if prev_date != today:
         updates["last_active_date"] = today
     if ctx <= 0:
-        if updates:
+        if updates and has_injected_rec:
             update_agy_secretary_session(sid, **updates)
         return None
-    prev_warned = int(rec.get("ctx_warned_tokens") or 0)
+    prev_warned = _safe_nonneg_int(rec_dict.get("ctx_warned_tokens"), 0)
     size_due = bool(warn_tok > 0 and ctx >= warn_tok and (prev_warned <= 0 or ctx >= prev_warned + 100_000))
     overnight_due = bool(
         prev_date and prev_date < today and overnight_tok > 0 and ctx >= overnight_tok
-        and rec.get("overnight_warned_date") != today
+        and rec_dict.get("overnight_warned_date") != today
     )
     if not size_due and not overnight_due:
-        if updates:
+        if updates and has_injected_rec:
             update_agy_secretary_session(sid, **updates)
         return None
     if size_due:
         updates["ctx_warned_tokens"] = ctx
     if overnight_due:
         updates["overnight_warned_date"] = today
-    update_agy_secretary_session(sid, **updates)
+    if has_injected_rec:
+        update_agy_secretary_session(sid, **updates)
     ctx_k = round(ctx / 1000)
     warn_k = round(warn_tok / 1000) if warn_tok else 200
     if overnight_due and size_due:
@@ -11619,12 +11659,16 @@ def hook_agy_secretary_prompt():
     sessions = read_agy_secretary_sessions()
     rec = sessions.get(sid) if sid else None
     cp_step = agy_latest_checkpoint(sid) if sid else None
-    prev_cp = rec.get("checkpoint_step", -1) if isinstance(rec, dict) else st.get("checkpoint_step", -1)
-    prev_cp = prev_cp if isinstance(prev_cp, int) else -1
+    if isinstance(rec, dict) and isinstance(rec.get("checkpoint_step"), int):
+        prev_cp = rec["checkpoint_step"]
+    elif sid and st.get("prompt_injected_sid") == sid and isinstance(st.get("checkpoint_step"), int):
+        prev_cp = st["checkpoint_step"]
+    else:
+        prev_cp = -1
     new_checkpoint = isinstance(cp_step, int) and cp_step > prev_cp
     if sid:
         sid_injected = bool(
-            rec is not None
+            (isinstance(rec, dict) and bool(rec.get("injected_at")))
             or st.get("prompt_injected_sid") == sid
             or (not st.get("prompt_injected_sid") and st.get("session_id") == sid
                 and run_pid and st.get("prompt_injected_run") == run_pid)
@@ -11668,8 +11712,11 @@ def hook_agy_secretary_prompt():
         brief = secretary_startup_briefing(ensure_reminder_checker())
         if brief:
             context.append(brief)
+        cp_val = cp_step if isinstance(cp_step, int) else prev_cp
+        if sid and not (isinstance(rec, dict) and rec.get("injected_at")):
+            rec = update_agy_secretary_session(sid, injected_at=time.time(), checkpoint_step=cp_val)
         state_updates.update(prompt_injected_sid=sid, prompt_injected_run=run_pid,
-                             briefing_injected_run=run_pid)
+                             briefing_injected_run=run_pid, checkpoint_step=cp_val)
 
     turn_key = f"{data.get('initialNumSteps', '')}:{data.get('lastUserInput', '')[:120]}"
     first_in_turn = agy_first_in_turn(data, was_busy=(st.get("status") == "busy"),
@@ -11693,7 +11740,10 @@ def hook_agy_secretary_prompt():
                                              "[claudesec progress] The workers' PROGRESS since your last turn. Only for you to "
                                              "know how they're doing: don't pass it on to the user, don't answer the workers, "
                                              "don't say anything about it; it's for when the user asks."), *progress]))
+        prev_user_seen_date = ""
         if by_user:
+            with contextlib.suppress(OSError):
+                prev_user_seen_date = (HOME / "user-seen.date").read_text().strip()
             try:
                 (HOME / USER_TURN).write_text(now())
                 (HOME / IDLE_NUDGES).unlink(missing_ok=True)
@@ -11704,7 +11754,7 @@ def hook_agy_secretary_prompt():
                 context.append(f"[claudesec watchdog] Could not record user activity: {e}")
         if not new_checkpoint:
             with contextlib.suppress(Exception):
-                soft_tip = agy_ctx_soft_reminder(sid, rec=rec)
+                soft_tip = agy_ctx_soft_reminder(sid, rec=rec, fallback_seen_date=prev_user_seen_date)
                 if soft_tip:
                     context.append(soft_tip)
         leaked, armed = prepare_turn_events(who=None, conv=conv_of(data), first_in_turn=True, take_new=True)

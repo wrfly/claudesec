@@ -247,14 +247,14 @@ def _read_session_db(cid):
 
 
 def _watch_lock_path():
+    bridge_sock = os.environ.get("CLAUDESEC_BRIDGE_SOCK")
+    if bridge_sock:
+        return Path(bridge_sock).parent / "events-watch.lock"
     home = os.environ.get("CLAUDESEC_HOME")
     worker = os.environ.get("CLAUDESEC_WORKER")
     if home:
         return (Path(home) / "workers" / worker / "events-watch.lock"
                 if worker else Path(home) / "events-watch.lock")
-    bridge_sock = os.environ.get("CLAUDESEC_BRIDGE_SOCK")
-    if bridge_sock:
-        return Path(bridge_sock).parent / "events-watch.lock"
     if worker:
         return Path.home() / ".claudesec-remote" / worker / "events-watch.lock"
     return None

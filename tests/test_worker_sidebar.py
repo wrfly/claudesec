@@ -370,6 +370,56 @@ class WorkerSidebarTests(unittest.TestCase):
         bad = [c for c in text_en if "\u4e00" <= c <= "\u9fff"]
         self.assertEqual(bad, [], f"unexpected Chinese in English remote sidebar: {text_en}")
 
+    def test_remote_worker_sidebar_busy_check_does_zero_sync_ssh_and_thread_error_clears_inflight(self):
+        # Load a fresh module so real worker_busy / agent_running are active (not stubbed by setUp).
+        cs = load(self.home)
+        (self.home / "config.json").write_text(json.dumps({"language": "zh"}))
+        cs._REMOTE_SIDEBAR_CACHE.clear()
+        cs._REMOTE_SIDEBAR_INFLIGHT.clear()
+
+        ssh_calls = []
+
+        def fail_host_for(*a, **kw):
+            ssh_calls.append(("host_for", a, kw))
+            raise AssertionError("sync SSH via host_for must not be called in worker_sidebar_blocks")
+
+        cs.host_for = fail_host_for
+        cs.remote_worker_sidebar_snapshot = lambda name, w, **kw: {}
+
+        w_entry = {
+            "status": "PROGRESS", "agent": "agy", "model": "gemini-4-neon-high",
+            "dir": "/home/dev/github/claudesec", "task": "Busy remote worker",
+            "window": "@14", "local_window": "@local-4",
+            "host": "dev@51.161.160.169", "host_alias": "syd",
+            "session": "conv-busy-1", "started_at": cs.now(),
+        }
+        (self.home / "registry.json").write_text(json.dumps({"focus": "rw-busy", "workers": {"rw-busy": w_entry}}))
+        wdir = self.home / "workers" / "rw-busy"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "busy").write_text("2026-12-07T14:00:00Z")
+
+        # 1) With busy file present -> renders 运行中 with ZERO sync SSH / host_for / agent_running calls
+        with mock.patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")):
+            hdr_busy, _, _ = cs.worker_sidebar_blocks("rw-busy", 46)
+        self.assertIn("运行中", "".join(t for _, t in hdr_busy))
+        self.assertEqual(ssh_calls, [])
+
+        # 2) Without busy file -> renders 空闲 with ZERO sync SSH calls
+        (wdir / "busy").unlink()
+        with mock.patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")):
+            hdr_idle, _, _ = cs.worker_sidebar_blocks("rw-busy", 46)
+        self.assertIn("空闲", "".join(t for _, t in hdr_idle))
+        self.assertEqual(ssh_calls, [])
+
+        # 3) Thread.start() failure in remote_worker_sidebar_snapshot clears _REMOTE_SIDEBAR_INFLIGHT
+        cs2 = load(self.home)
+        cs2._REMOTE_SIDEBAR_CACHE.clear()
+        cs2._REMOTE_SIDEBAR_INFLIGHT.clear()
+        with mock.patch("threading.Thread.start", side_effect=RuntimeError("cannot spawn thread")):
+            snap = cs2.remote_worker_sidebar_snapshot("rw-busy", w_entry, blocking=False)
+        self.assertEqual(snap, {})
+        self.assertEqual(cs2._REMOTE_SIDEBAR_INFLIGHT, set())
+
 
 if __name__ == "__main__":
     unittest.main()

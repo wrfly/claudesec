@@ -1621,6 +1621,10 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
             _fcntl.flock(fd, _fcntl.LOCK_SH)
             r2 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
             self.assertNotIn("1 task", r2.stdout)
+            # Even if CLAUDESEC_HOME is also exported on the remote host, CLAUDESEC_BRIDGE_SOCK wins
+            env_with_home = {**base_env, "CLAUDESEC_HOME": str(Path(self.tmp.name) / "empty-claudesec-home")}
+            r2b = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=env_with_home, check=True)
+            self.assertNotIn("1 task", r2b.stdout)
             payload2 = json.dumps({**json.loads(payload), "task_count": 2})
             r3 = subprocess.run([sys.executable, sl_bin], input=payload2, capture_output=True, text=True, env=base_env, check=True)
             self.assertIn("1 task", r3.stdout)
@@ -1631,6 +1635,39 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         # 3) After lock released -> "1 task" reappears
         r4 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
         self.assertIn("1 task", r4.stdout)
+
+    def test_status_blocks_uses_local_mirror_window_for_remote_workers(self):
+        (self.home / "registry.json").write_text(json.dumps({
+            "focus": "rw-dash",
+            "workers": {
+                "rw-dash": {
+                    "window": "@99",
+                    "local_window": "@local-7",
+                    "dir": "/srv/app",
+                    "model": "gemini-4-neon-high",
+                    "task": "remote dashboard check",
+                    "agent": "agy",
+                    "host": "dev@51.161.160.169",
+                    "host_alias": "syd",
+                    "mode": "task",
+                    "status": "PROGRESS",
+                    "started_at": "2026-12-07T14:00:00+00:00",
+                    "last_report_at": "2026-12-07T14:01:00+00:00",
+                    "last_summary": "running remotely",
+                    "pending_ask": None,
+                    "session": "conv-dash",
+                    "archived": None,
+                }
+            },
+        }))
+        self.cs.alive_windows = lambda: {"@local-7"}
+        self.cs.spend_today_line = lambda: ""
+        _, blocks, _ = self.cs.status_blocks(100)
+        w_block = next(b for b in blocks if b[0] == ("s", "rw-dash"))
+        head_text = "".join(t for _, t in w_block[1][0])
+        more_text = "\n".join("".join(t for _, t in line) for line in w_block[2])
+        self.assertNotIn("window closed", head_text)
+        self.assertIn("click to open its window", more_text)
 
 
 if __name__ == "__main__":

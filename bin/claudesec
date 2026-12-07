@@ -2027,7 +2027,7 @@ def status_blocks(cols, now=None, *, spend_cache=None):
             word += tr(" [收尾]", " [wrap up]")
         if w.get("mode") == "discuss" and group == 2:
             word, color = tr("讨论中", "discussing"), CYAN
-        if w.get("window") not in alive and group < 3 and w["status"] != "FAILED":
+        if local_worker_window(w) not in alive and group < 3 and w["status"] != "FAILED":
             word += tr(" · 窗口关了", " · window closed")
         if group == 0 or w["status"] == "API_ERROR":
             summary = w.get("pending_ask") or w.get("last_summary") or w.get("task") or tr("（无摘要）", "(no summary)")
@@ -2062,7 +2062,7 @@ def status_blocks(cols, now=None, *, spend_cache=None):
             more.append([("", "  "), (DIM, tr(f"模型 {model}", f"model {model}"))])
         if use is not None:
             more += [[("", "  ")] + line for line in wrap([(DIM, usage_detail(use))], cols - 2)]
-        if active[name].get("window") in alive:  # a click anywhere below the title goes there
+        if local_worker_window(active[name]) in alive:  # a click anywhere below the title goes there
             more.append([("", "  "), (DIM, tr("→ 点这里去它的窗口", "→ click to open its window"))])
         blocks.append((("s", name), [head], [head] + more))
     if not rows:
@@ -2669,7 +2669,11 @@ def remote_worker_sidebar_snapshot(name, w, *, max_age=REMOTE_SIDEBAR_TTL, block
 
     if blocking:
         return _fetch()
-    threading.Thread(target=_fetch, daemon=True).start()
+    try:
+        threading.Thread(target=_fetch, daemon=True).start()
+    except Exception:
+        with _REMOTE_SIDEBAR_LOCK:
+            _REMOTE_SIDEBAR_INFLIGHT.discard(key)
     return prev_data
 
 
@@ -2745,9 +2749,13 @@ def worker_sidebar_blocks(name, cols, git_cache=None, on_remote_update=None):
 
     agent = agent_of(w)
     status = w.get("status") or "STARTING"
+    is_remote = bool(w.get("host"))
     busy = False
     with contextlib.suppress(Exception):
-        busy = worker_busy(name, w)
+        if is_remote:
+            busy = (worker_dir(name) / "busy").exists()
+        else:
+            busy = worker_busy(name, w)
     if status in STATUS_LOOK:
         _, _, st_words, st_color = STATUS_LOOK[status]
         st_text = tr(*st_words)
@@ -2764,7 +2772,6 @@ def worker_sidebar_blocks(name, cols, git_cache=None, on_remote_update=None):
     blocks = []
 
     # 1. Overview
-    is_remote = bool(w.get("host"))
     remote_snap = remote_worker_sidebar_snapshot(name, w, on_update=on_remote_update) if is_remote else None
     plan = worker_live_plan(name, w, remote_snap=remote_snap)
     raw_model = (w.get("model") or "default").replace("claude-", "")

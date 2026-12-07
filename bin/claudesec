@@ -5083,8 +5083,11 @@ def secretary_jobs():
 
 def secretary_env():
     """The secretary's claude environment: as ours, plus the agents view off (disableAgentView in
-    its settings does the same; this also holds if a settings source can't set that key)."""
-    return {**os.environ, "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1"}
+    its settings does the same; this also holds if a settings source can't set that key), and
+    CLAUDESEC_HOME named, which the prompt uses to point at the memory dir (agy_secretary_env does
+    the same). It is normally inherited already; naming it makes that hold when `claudesec` was
+    started without it."""
+    return {**os.environ, "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1", "CLAUDESEC_HOME": str(HOME)}
 
 
 def bg_cli_env():

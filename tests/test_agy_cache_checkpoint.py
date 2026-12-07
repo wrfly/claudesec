@@ -330,35 +330,48 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         ))
         self.assertEqual(out_small, {})
 
-        # Crosses 200k -> soft reminder once, mentions start --new -d and /compact, never auto-switches
+        # Below 300k (e.g. 225k) -> no soft reminder under the new 300k default
         self._write_transcript(sid, [
-            {"step_index": 20, "type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 215000},
+            {"step_index": 18, "type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 215000},
         ])
         self.cs.update_agy_secretary_state(status="idle")
         out_225k = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
+            {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 19, "lastUserInput": "still ok"},
+            {"CLAUDESEC_SECRETARY": "1"},
+        ))
+        self.assertEqual(out_225k, {})
+
+        # Crosses 300k -> soft reminder once, mentions start --new -d and /compact, never auto-switches
+        self._write_transcript(sid, [
+            {"step_index": 20, "type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 315000},
+        ])
+        self.cs.update_agy_secretary_state(status="idle")
+        out_325k = json.loads(self._run_hook(
+            self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 21, "lastUserInput": "next"},
             {"CLAUDESEC_SECRETARY": "1"},
         ))
-        txt_225k = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_225k["injectSteps"])
-        self.assertIn("225k", txt_225k)
-        self.assertIn("claudesec start --new -d", txt_225k)
-        self.assertIn("/compact", txt_225k)
-        self.assertIn("不会自动切换", txt_225k)
+        txt_325k = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_325k["injectSteps"])
+        self.assertIn("325k", txt_325k)
+        self.assertIn("300k", txt_325k)
+        self.assertIn("claudesec start --new -d", txt_325k)
+        self.assertIn("/compact", txt_325k)
+        self.assertIn("不会自动切换", txt_325k)
 
-        # Next turn at 240k (< +100k growth) -> does NOT spam again
+        # Next turn at 340k (< +100k growth) -> does NOT spam again
         self._write_transcript(sid, [
-            {"step_index": 25, "type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 230000},
+            {"step_index": 25, "type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 330000},
         ])
         self.cs.update_agy_secretary_state(status="idle")
-        out_240k = json.loads(self._run_hook(
+        out_340k = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 26, "lastUserInput": "ok"},
             {"CLAUDESEC_SECRETARY": "1"},
         ))
-        self.assertEqual(out_240k, {})
+        self.assertEqual(out_340k, {})
 
-        # Overnight first wake with ctx=130k (<200k but >=100k overnight threshold) -> overnight soft reminder once
+        # Overnight first wake with ctx=130k (<300k but >=100k overnight threshold) -> overnight soft reminder once
         yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
         self.cs.update_agy_secretary_session(sid, last_active_date=yesterday, ctx_warned_tokens=0, overnight_warned_date="")
         self._write_transcript(sid, [
@@ -386,73 +399,116 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
 
     def test_statusline_soft_ctx_threshold_hint_and_narrow_fallback(self):
         sl_bin = Path(__file__).resolve().parent.parent / "bin" / "claudesec-agy-statusline"
-        base_env = {
-            **{k: v for k, v in os.environ.items() if k not in ("CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK", "CLAUDESEC_CTX_WARN_TOKENS")},
+        color_env = {
+            **{k: v for k, v in os.environ.items()
+               if k not in ("CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK", "CLAUDESEC_CTX_WARN_TOKENS", "NO_COLOR")},
             "AGY_DATA_DIR": str(self.cs.agy_dir()),
             "CLAUDESEC_HOME": str(self.home),
-            "NO_COLOR": "1",
         }
-        # Below 200k -> no soft warning hint
+        base_env = {**color_env, "NO_COLOR": "1"}
+        # Below 300k (290k / 29%) -> green, no soft warning hint
         payload_low = {
             "conversation_id": "sl-low",
             "cycle_mode": "auto",
             "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
             "context_window": {
-                "used_percentage": 15.0,
-                "current_usage": {"input_tokens": 10_000, "cache_read_input_tokens": 140_000, "output_tokens": 1000},
+                "used_percentage": 29.0,
+                "current_usage": {"input_tokens": 10_000, "cache_read_input_tokens": 280_000, "output_tokens": 1000},
             },
             "terminal_width": 140,
         }
-        r_low = subprocess.run([str(sl_bin)], input=json.dumps(payload_low), capture_output=True, text=True, env=base_env)
+        r_low = subprocess.run([str(sl_bin)], input=json.dumps(payload_low), capture_output=True, text=True, env=color_env)
         self.assertEqual(r_low.returncode, 0, r_low.stderr)
-        self.assertIn("ctx 15%", r_low.stdout)
+        self.assertIn("\033[32m29%\033[0m", r_low.stdout)
         self.assertNotIn("⚠", r_low.stdout)
 
-        # >= 200k (secretary mode, wide terminal) -> shows soft /compact·--new hint
-        payload_high = {
+        # >= 300k and < 450k (e.g. 390k / 39%, 98% cache hit) -> YELLOW (not red), shows /compact·--new
+        payload_yellow = {
             **payload_low,
-            "conversation_id": "sl-high",
+            "conversation_id": "sl-yellow",
             "context_window": {
-                "used_percentage": 24.0,
-                "current_usage": {"input_tokens": 15_000, "cache_read_input_tokens": 225_000, "output_tokens": 2000},
+                "used_percentage": 39.0,
+                "current_usage": {"input_tokens": 7_800, "cache_read_input_tokens": 382_200, "output_tokens": 2000},
             },
         }
-        r_sec = subprocess.run([str(sl_bin)], input=json.dumps(payload_high), capture_output=True, text=True, env=base_env)
-        self.assertEqual(r_sec.returncode, 0, r_sec.stderr)
-        self.assertIn("ctx 24%", r_sec.stdout)
-        self.assertIn("⚠240k /compact·--new", r_sec.stdout)
+        r_sec_c = subprocess.run([str(sl_bin)], input=json.dumps(payload_yellow), capture_output=True, text=True, env=color_env)
+        self.assertEqual(r_sec_c.returncode, 0, r_sec_c.stderr)
+        self.assertIn("\033[33m39%\033[0m", r_sec_c.stdout)
+        self.assertIn("\033[33m⚠390k /compact·--new\033[0m", r_sec_c.stdout)
+        self.assertNotIn("\033[31m39%", r_sec_c.stdout)
+        self.assertNotIn("\033[31m⚠390k", r_sec_c.stdout)
+
+        # >= 450k (45% on 1M window, near 512k auto-compact) -> RED
+        payload_red = {
+            **payload_low,
+            "conversation_id": "sl-red",
+            "context_window": {
+                "used_percentage": 45.0,
+                "current_usage": {"input_tokens": 10_000, "cache_read_input_tokens": 440_000, "output_tokens": 2000},
+            },
+        }
+        r_red = subprocess.run([str(sl_bin)], input=json.dumps(payload_red), capture_output=True, text=True, env=color_env)
+        self.assertEqual(r_red.returncode, 0, r_red.stderr)
+        self.assertIn("\033[31m45%\033[0m", r_red.stdout)
+        self.assertIn("\033[31m⚠450k /compact·--new\033[0m", r_red.stdout)
+
+        # Custom warn=200k keeps red at max(450k, 1.5*warn) = 450k; custom warn=400k scales red to 600k
+        r_custom_low = subprocess.run(
+            [str(sl_bin)], input=json.dumps(payload_yellow), capture_output=True, text=True,
+            env={**color_env, "CLAUDESEC_CTX_WARN_TOKENS": "200000"},
+        )
+        self.assertIn("\033[33m⚠390k /compact·--new\033[0m", r_custom_low.stdout)
+        r_custom_hi_y = subprocess.run(
+            [str(sl_bin)], input=json.dumps(payload_red), capture_output=True, text=True,
+            env={**color_env, "CLAUDESEC_CTX_WARN_TOKENS": "400000"},
+        )
+        self.assertIn("\033[33m⚠450k /compact·--new\033[0m", r_custom_hi_y.stdout)
+        payload_600k = {
+            **payload_low,
+            "conversation_id": "sl-600k",
+            "context_window": {
+                "used_percentage": 60.0,
+                "current_usage": {"input_tokens": 20_000, "cache_read_input_tokens": 580_000, "output_tokens": 2000},
+            },
+        }
+        r_custom_hi_r = subprocess.run(
+            [str(sl_bin)], input=json.dumps(payload_600k), capture_output=True, text=True,
+            env={**color_env, "CLAUDESEC_CTX_WARN_TOKENS": "400000"},
+        )
+        self.assertIn("\033[31m⚠600k /compact·--new\033[0m", r_custom_hi_r.stdout)
 
         # Worker mode shows /compact only (not --new)
-        r_wrk = subprocess.run([str(sl_bin)], input=json.dumps(payload_high), capture_output=True, text=True,
+        r_wrk = subprocess.run([str(sl_bin)], input=json.dumps(payload_yellow), capture_output=True, text=True,
                                env={**base_env, "CLAUDESEC_WORKER": "w1"})
-        self.assertIn("⚠240k /compact", r_wrk.stdout)
+        self.assertIn("⚠390k /compact", r_wrk.stdout)
         self.assertNotIn("--new", r_wrk.stdout)
 
         # Narrow width drops ctx_hint while preserving head + ctx + cache
-        r_narrow = subprocess.run([str(sl_bin)], input=json.dumps({**payload_high, "terminal_width": 60}),
+        r_narrow = subprocess.run([str(sl_bin)], input=json.dumps({**payload_yellow, "terminal_width": 60}),
                                   capture_output=True, text=True, env=base_env)
-        self.assertIn("ctx 24%", r_narrow.stdout)
-        self.assertIn("⛁ 94%", r_narrow.stdout)
-        self.assertNotIn("⚠240k", r_narrow.stdout)
+        self.assertIn("ctx 39%", r_narrow.stdout)
+        self.assertIn("⛁ 98%", r_narrow.stdout)
+        self.assertNotIn("⚠390k", r_narrow.stdout)
 
         # DB last_ctx fallback when current_usage is omitted
         make_agy_db(self.cs.agy_dir() / "conversations" / "sl-db-hi.db", [
-            (1527, "gemini-4-neon-high", time.time(), 20_000, 5_000, 230_000, "r-hi"),
+            (1527, "gemini-4-neon-high", time.time(), 20_000, 5_000, 330_000, "r-hi"),
         ])
         payload_db = {
             "conversation_id": "sl-db-hi",
             "cycle_mode": "auto",
             "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
-            "context_window": {"used_percentage": 25.0},
+            "context_window": {"used_percentage": 35.0},
             "terminal_width": 140,
         }
         r_db = subprocess.run([str(sl_bin)], input=json.dumps(payload_db), capture_output=True, text=True, env=base_env)
-        self.assertIn("⚠250k /compact·--new", r_db.stdout)
+        self.assertIn("⚠350k /compact·--new", r_db.stdout)
 
-        # Threshold = 0 disables soft hint
-        r_off = subprocess.run([str(sl_bin)], input=json.dumps(payload_high), capture_output=True, text=True,
-                               env={**base_env, "CLAUDESEC_CTX_WARN_TOKENS": "0"})
+        # Threshold = 0 disables soft hint and custom red override
+        r_off = subprocess.run([str(sl_bin)], input=json.dumps(payload_red), capture_output=True, text=True,
+                               env={**color_env, "CLAUDESEC_CTX_WARN_TOKENS": "0"})
         self.assertNotIn("⚠", r_off.stdout)
+        self.assertIn("\033[32m45%\033[0m", r_off.stdout)
 
     # ---- 5. Review-fix regressions (rv-cs20) ----
 
@@ -515,7 +571,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
 
         # 3) agy_ctx_soft_reminder never creates a partial record when sid was not yet injected
         self._write_transcript("sec-uninjected", [
-            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 220_000},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 320_000},
         ])
         tip = self.cs.agy_ctx_soft_reminder("sec-uninjected")
         self.assertIsNotNone(tip)
@@ -628,16 +684,20 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         self.assertIn("隔夜首次唤醒", txt_ov)
         self.assertEqual((self.home / "user-seen.date").read_text().strip(), dt.date.today().isoformat())
 
-        # 4) null config falls back to default 200k; explicit 0 disables and skips reading transcript
+        # 4) null config falls back to default 300k; explicit 0 disables and skips reading transcript
         (self.home / "config.json").write_text(json.dumps({
             "language": "zh", "secretary_agent": "agy",
             "agy_ctx_warn_tokens": None, "agy_overnight_ctx_warn_tokens": None,
         }))
         self._write_transcript("sec-null-cfg", [
-            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 210_000},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 240_000},
         ])
         self.cs.update_agy_secretary_session("sec-null-cfg", injected_at=time.time(), checkpoint_step=-1,
                                              last_active_date=dt.date.today().isoformat(), ctx_warned_tokens=0)
+        self.assertIsNone(self.cs.agy_ctx_soft_reminder("sec-null-cfg"))
+        self._write_transcript("sec-null-cfg", [
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 310_000},
+        ])
         self.assertIsNotNone(self.cs.agy_ctx_soft_reminder("sec-null-cfg"))
 
         (self.home / "config.json").write_text(json.dumps({

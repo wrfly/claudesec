@@ -530,6 +530,74 @@ class EventQueue(EventsBase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_watch_lock_dedupes_same_conversation_and_takes_over_foreign_conversation(self):
+        base_env = {**os.environ, "CLAUDESEC_HOME": str(self.home)}
+        base_env.pop("CLAUDESEC_WORKER", None)
+        base_env.pop("CLAUDESEC_BRIDGE_SOCK", None)
+        proc_old = subprocess.Popen(
+            [sys.executable, str(self.cs.SELF), "watch", "--timeout", "60"],
+            env={**base_env, "ANTIGRAVITY_CONVERSATION_ID": "conv-old-111"},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        proc_new = None
+        try:
+            deadline = time.time() + 5
+            meta_old = {}
+            while time.time() < deadline:
+                if self.cs.watcher_armed():
+                    meta_old = self.cs._read_watch_lock_meta(self.home / self.cs.EVENT_WATCH)
+                    if meta_old.get("pid") == proc_old.pid:
+                        break
+                time.sleep(0.05)
+            self.assertTrue(self.cs.watcher_armed(), "initial watch did not acquire lock")
+            self.assertEqual(meta_old.get("pid"), proc_old.pid)
+            self.assertEqual(meta_old.get("conv"), "conv-old-111")
+
+            # Duplicate watch in the SAME conversation must exit 0 without disturbing the holder
+            dup = subprocess.run(
+                [sys.executable, str(self.cs.SELF), "watch", "--timeout", "5"],
+                env={**base_env, "ANTIGRAVITY_CONVERSATION_ID": "conv-old-111"},
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(dup.returncode, 0, dup.stderr)
+            self.assertEqual(dup.stdout, "")
+            self.assertIsNone(proc_old.poll(), "same-conversation duplicate must not kill holder")
+
+            # Watch from a NEW conversation must terminate the stale old watch and take over the lock
+            proc_new = subprocess.Popen(
+                [sys.executable, str(self.cs.SELF), "watch", "--timeout", "60"],
+                env={**base_env, "ANTIGRAVITY_CONVERSATION_ID": "conv-new-222"},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            proc_old.wait(timeout=5)
+            self.assertNotEqual(proc_old.returncode, 0)
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                meta_new = self.cs._read_watch_lock_meta(self.home / self.cs.EVENT_WATCH)
+                if meta_new.get("pid") == proc_new.pid:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(meta_new.get("pid"), proc_new.pid)
+            self.assertEqual(meta_new.get("conv"), "conv-new-222")
+            self.assertIsNone(proc_new.poll())
+
+            # Events now deliver to the new conversation's watch cleanly
+            self.cs.raise_alert("worker w1 DONE after rotate")
+            out, err = proc_new.communicate(timeout=5)
+            self.assertEqual(proc_new.returncode, 0, err)
+            self.assertIn("worker w1 DONE after rotate", out)
+        finally:
+            for p in (proc_old, proc_new):
+                if p is None:
+                    continue
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+                if p.stdout:
+                    p.stdout.close()
+                if p.stderr:
+                    p.stderr.close()
+
 
 class ModeSwitch(EventsBase):
     def test_switching_to_agy_turns_waiting_alerts_into_events(self):

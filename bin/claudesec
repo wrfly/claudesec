@@ -11282,6 +11282,33 @@ def hook_agy_secretary_session_start():
     reply(agy_inject_steps(*parts))
 
 
+def agy_user_spoke(data, st):
+    """Whether this agy turn was opened by the user themselves — a message they typed — rather than
+    by a background command of an earlier turn finishing, which is how `claudesec watch` hands over
+    a report, an alert or an idle nudge, or by claudesec typing a rescue line.
+
+    `lastUserInput` alone can't tell: a watch-woken turn still carries the user's *last* message,
+    so every idle nudge looked like the user's own turn, cleared idle-nudges.json, and the 5/15/30
+    minute waits began again at 5 (12-07 10:45: a second "[闲置] 窗口闲置 5 分钟" five minutes
+    after the first, #116 still waiting). Two things do tell, either one enough:
+      - the words differ from the one the last turn started with (only the user writes this);
+      - the same words, but the transcript's newest USER_INPUT — whose words are these, so the
+        transcript has caught up with this turn — is a step later than the one recorded before
+        (the user sent the same message twice). No transcript, or one that disagrees, is neither."""
+    text = str(data.get("lastUserInput") or "")
+    if text.lstrip().startswith(NOT_USER):
+        return False
+    if text != str(st.get("last_user_input") or ""):
+        # Definitive: only the user writes `lastUserInput`. A watch-woken or rescued turn repeats
+        # the words the turn before it started with.
+        return True
+    idx, words = agy_newest_user_input(str(data.get("conversationId") or ""))
+    seen = st.get("last_user_step")
+    if isinstance(idx, int) and isinstance(seen, int) and words == text.strip():
+        return idx > seen  # the same words sent again is still a new step
+    return False
+
+
 def hook_agy_secretary_prompt():
     """agy PreInvocation hook for the secretary: marks busy, injects rules on resumed start if
     SessionStart didn't fire, and injects PROGRESS / daily review / overdue asks once per user turn."""
@@ -11304,9 +11331,19 @@ def hook_agy_secretary_prompt():
     turn_key = f"{data.get('initialNumSteps', '')}:{data.get('lastUserInput', '')[:120]}"
     first_in_turn = agy_first_in_turn(data, was_busy=(st.get("status") == "busy"),
                                       prev_turn_key=st.get("last_turn_key"))
+    # Whether the user opened this turn decides the idle waits and whether a choice box may open.
+    # Only the transcript can tell: see agy_user_spoke.
+    by_user = agy_user_spoke(data, st) if first_in_turn else False
+    seen = {"last_user_input": str(data.get("lastUserInput") or "")[:500]}
+    # The newest USER_INPUT seen is recorded every turn, not only the user's own: a turn that read
+    # the transcript a beat behind (the user's step not written yet) must not make that same step
+    # look new on the turn after, nor hide a second message with the very same words.
+    idx, _said = agy_newest_user_input(str(data.get("conversationId") or ""))
+    if isinstance(idx, int):
+        seen["last_user_step"] = idx
     update_agy_secretary_state(session_id=sid, status="busy", updated_at=time.time(),
                                prompt_injected_run=run_pid,
-                               **({"last_turn_key": turn_key} if first_in_turn else {}))
+                               **({"last_turn_key": turn_key, **seen} if first_in_turn else {}))
     if first_in_turn:
         watchdog_note = ensure_reminder_checker()
         if watchdog_note:
@@ -11319,8 +11356,7 @@ def hook_agy_secretary_prompt():
                                              "[claudesec progress] The workers' PROGRESS since your last turn. Only for you to "
                                              "know how they're doing: don't pass it on to the user, don't answer the workers, "
                                              "don't say anything about it; it's for when the user asks."), *progress]))
-        prompt_text = str(data.get("lastUserInput", ""))
-        if not prompt_text.lstrip().startswith(NOT_USER):
+        if by_user:
             try:
                 (HOME / USER_TURN).write_text(now())
                 (HOME / IDLE_NUDGES).unlink(missing_ok=True)

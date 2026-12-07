@@ -165,6 +165,48 @@ def agy_transcript(sid):
     return p if p.is_file() else None
 
 
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.S)
+
+
+def agy_user_text(content):
+    """The user's own words in a USER_INPUT step's content: the <USER_REQUEST> block, without the
+    <ADDITIONAL_METADATA> (local time, workspaces) agy wraps around every message."""
+    m = _AGY_USER_REQUEST_RE.search(str(content or ""))
+    return (m[1] if m else str(content or "")).strip()
+
+
+def agy_newest_user_input(sid, size=1 << 18):
+    """(step index, words) of the newest USER_INPUT step in an agy conversation's transcript, or
+    (None, ""): the last thing the user actually sent. A turn something else started — a background
+    command of an earlier turn finishing, which is how `claudesec watch` hands over a report, an
+    alert or an idle nudge; claudesec typing a rescue line; a timer firing — writes no USER_INPUT
+    step of its own, so the newest one stays the user's older message."""
+    path = agy_transcript(sid)
+    if path is None:
+        return None, ""
+    try:
+        with open(path, "rb") as f:
+            end = f.seek(0, os.SEEK_END)
+            # Only the tail: these grow by megabytes and the newest step is what matters. A cut-off
+            # first line simply fails to parse; a small file is read whole, where it is a real one.
+            f.seek(max(0, end - size))
+            lines = f.read().splitlines()
+    except OSError:
+        return None, ""
+    best, words = None, ""
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "USER_INPUT":
+            continue
+        idx = entry.get("step_index")
+        if isinstance(idx, int) and (best is None or idx > best):
+            best, words = idx, agy_user_text(entry.get("content"))
+    return best, words
+
+
 _AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])claudesec['\"]?\s+watch(?:\s|$)")
 _AGY_BG_START_RE = re.compile(r"\btask\s+id:\s*(\S+)", re.I)
 _AGY_BG_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.M)

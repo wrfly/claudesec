@@ -834,6 +834,19 @@ def extended_keys():
         tmux("set-option", "-as", "terminal-features", "xterm*:extkeys", check=False)
 
 
+def clipboard_forwarding():
+    """Let applications in panes set the outer terminal's clipboard: with tmux 3.5's default
+    set-clipboard=external, a bare OSC 52 from the pane is dropped on the floor — agy's
+    copy-on-select (altScreenMode) and Claude Code's copy both emit one, so the TUI shows
+    "Copied" while the clipboard stays empty. `on` stores the text in a paste buffer and passes
+    the sequence on to the attached client, whose terminal-features entry has `clipboard`
+    (built in for xterm*). allow-passthrough is not needed: it only covers \\ePtmux; wrapped
+    sequences, and agy sends a bare OSC 52. Server option, so the user's own sessions on this
+    server get it too; unlike extended-keys it needs no reattach."""
+    if tmux("show-options", "-sv", "set-clipboard", check=False).strip() != "on":
+        tmux("set-option", "-s", "set-clipboard", "on", check=False)
+
+
 def claude_extra_args(cfg):
     """Configured extra CLI arguments for Claude Code (secretary and workers)."""
     raw = cfg.get("claude_args")
@@ -1038,6 +1051,7 @@ def cmd_start(args):
             tmux("respawn-pane", "-k", "-t", pane, "-c", str(HOME), restart_run)
     tmux("set-option", "-p", "-t", pane, "@claudesec-role", "secretary", check=False)
     extended_keys()
+    clipboard_forwarding()
     arrange_dashboard(sess)
     # Keep this session out of tmux-resurrect's saved layouts (a post-save hook that honours
     # @resurrect-skip drops it): restored, its panes would be bare `claude --resume`s without

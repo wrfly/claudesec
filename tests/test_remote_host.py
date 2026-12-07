@@ -283,6 +283,27 @@ class TestRemoteSessionHost(unittest.TestCase):
         with self.assertRaises(ValueError):
             get_session_host({"host": "ssh-tmux"})
 
+    def test_spawn_turns_on_the_remote_servers_clipboard_forwarding(self):
+        # A remote worker's copy-on-select sends a bare OSC 52; tmux 3.5's default set-clipboard
+        # = external drops it, so the remote server needs `on` too. A server keeps options only
+        # once it has a session, so this runs after the window is created — and it must not
+        # swallow the window id that is spawn's return, nor touch allow-passthrough.
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append(argv[-1])
+            return _cp(stdout="@7\n")
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_run):
+            handle = self.host.spawn("w", "/tmp", "agy")
+        script = seen[0]
+        self.assertEqual(handle.id, "@7")
+        self.assertIn("tmux show-options -sv set-clipboard", script)
+        self.assertIn("tmux set-option -s set-clipboard on", script)
+        self.assertNotIn("allow-passthrough", script)
+        self.assertLess(script.index("tmux has-session"), script.index("set-clipboard on"))
+        self.assertLess(script.index("set-clipboard on"), script.index("printf"))
+
 
 class TestRemoteBridgeAndShimE2E(unittest.TestCase):
     """End-to-end test: real local UDS RemoteBridgeServer + real remote Python3 stdlib shim."""

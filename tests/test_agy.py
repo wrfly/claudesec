@@ -166,7 +166,8 @@ class AgyWorker(AgyBase):
         # Disabling all settings omits --settings; explicit --settings in agy_args is preserved
         cmd_off = self.cs.AGENTS["agy"].command(
             "w", "gemini-4-hydrogen-high", d,
-            {**cfg, "agy_secretary_statusline": False, "agy_hide_active_items": False, "agy_alt_screen_mode": False},
+            {**cfg, "agy_secretary_statusline": False, "agy_hide_active_items": False, "agy_alt_screen_mode": False,
+             "agy_copy_on_select": False},
             resume="conv-1", prompt=False,
         )
         self.assertNotIn("--settings", cmd_off)
@@ -255,6 +256,7 @@ class DualModeSecretary(AgyBase):
         settings = json.loads(settings_path.read_text())
         self.assertTrue(settings["hideActiveItems"])
         self.assertEqual(settings["altScreenMode"], "always")
+        self.assertTrue(settings["copyOnSelect"])
         self.assertEqual(settings["statusLine"]["type"], "command")
         self.assertFalse(settings["statusLine"]["stack_with_default"])
         self.assertIn("claudesec-agy-statusline", settings["statusLine"]["command"])
@@ -262,7 +264,8 @@ class DualModeSecretary(AgyBase):
         # Disabling all settings omits --settings; explicit --settings in extra_args is preserved
         (self.home / "config.json").write_text(json.dumps({
             "language": "en", "secretary_agent": "agy",
-            "agy_secretary_statusline": False, "agy_hide_active_items": False, "agy_alt_screen_mode": False}))
+            "agy_secretary_statusline": False, "agy_hide_active_items": False, "agy_alt_screen_mode": False,
+            "agy_copy_on_select": False}))
         self.cs.shutil.which = lambda c: "/usr/bin/agy" if c == "agy" else orig_which(c)
         try:
             _, argv_plain = self.cs.agy_secretary_argv(self.cs.config(), sid="conv-9")
@@ -271,7 +274,7 @@ class DualModeSecretary(AgyBase):
         self.assertEqual(argv_plain, ["/usr/bin/agy", "--mode", "auto", "--resume", "conv-9"])
 
     def test_agy_alt_screen_mode_config(self):
-        base_off = {"agy_secretary_statusline": False, "agy_hide_active_items": False}
+        base_off = {"agy_secretary_statusline": False, "agy_hide_active_items": False, "agy_copy_on_select": False}
 
         # Default (missing key) writes "always"
         p = self.cs.agy_secretary_settings_file(base_off)
@@ -290,9 +293,30 @@ class DualModeSecretary(AgyBase):
             self.assertIsNone(p, f"expected None for {off_val!r}")
             p_with_hide = self.cs.agy_secretary_settings_file({
                 "agy_secretary_statusline": False, "agy_hide_active_items": True, "agy_alt_screen_mode": off_val,
+                "agy_copy_on_select": False,
             })
             self.assertIsNotNone(p_with_hide)
             self.assertNotIn("altScreenMode", json.loads(p_with_hide.read_text()))
+
+    def test_agy_copy_on_select_config(self):
+        base_off = {"agy_secretary_statusline": False, "agy_hide_active_items": False, "agy_alt_screen_mode": False}
+
+        # Default (missing key) writes copyOnSelect: agy's alt-screen mouse selection is the only
+        # working select&copy path there (tmux forwards drags to the app), so it must stay on.
+        p = self.cs.agy_secretary_settings_file(base_off)
+        self.assertIsNotNone(p)
+        self.assertEqual(json.loads(p.read_text()), {"copyOnSelect": True})
+
+        # Explicit true / "true" keep it; off values omit the key (falls back to agy's global setting)
+        for off_val in (False, "", "   ", None, "false", "off", "no", "0"):
+            p = self.cs.agy_secretary_settings_file({**base_off, "agy_copy_on_select": off_val})
+            self.assertIsNone(p, f"expected None for {off_val!r}")
+        p = self.cs.agy_secretary_settings_file({**base_off, "agy_copy_on_select": "true"})
+        self.assertEqual(json.loads(p.read_text()), {"copyOnSelect": True})
+        p_hide = self.cs.agy_secretary_settings_file({
+            "agy_secretary_statusline": False, "agy_hide_active_items": True, "agy_alt_screen_mode": False,
+            "agy_copy_on_select": False})
+        self.assertEqual(json.loads(p_hide.read_text()), {"hideActiveItems": True})
 
     def test_run_agy_secretary_starts_clears_hold_and_cleans_up(self):
         # Seed a pending Claude alert, a previously delivered event, and an active hold-off.

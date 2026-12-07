@@ -523,6 +523,7 @@ DEFAULT_CONFIG = {
     "agy_secretary_statusline": True,  # custom agy statusLine (cache hit rate, tokens, cost, quota; subtracts watch task)
     "agy_hide_active_items": True,     # hideActiveItems: true via --settings so the routine `claudesec watch` bar stays hidden
     "agy_alt_screen_mode": "always",   # altScreenMode via --settings ("always" pins input bar to bottom; false/""/null omits)
+    "agy_copy_on_select": True,        # copyOnSelect via --settings: drag-selecting text copies it on release; false omits (uses the global agy setting)
     # What `claudesec delegate` starts unless told --agent / --model: the first of these available here.
     "delegate_agent": ["cursor", "ttadk", "codex"],
     "delegate_model": None,           # None: the picked agent's default model
@@ -833,6 +834,19 @@ def extended_keys():
         tmux("set-option", "-as", "terminal-features", "xterm*:extkeys", check=False)
 
 
+def clipboard_forwarding():
+    """Let applications in panes set the outer terminal's clipboard: with tmux 3.5's default
+    set-clipboard=external, a bare OSC 52 from the pane is dropped on the floor — agy's
+    copy-on-select (altScreenMode) and Claude Code's copy both emit one, so the TUI shows
+    "Copied" while the clipboard stays empty. `on` stores the text in a paste buffer and passes
+    the sequence on to the attached client, whose terminal-features entry has `clipboard`
+    (built in for xterm*). allow-passthrough is not needed: it only covers \\ePtmux; wrapped
+    sequences, and agy sends a bare OSC 52. Server option, so the user's own sessions on this
+    server get it too; unlike extended-keys it needs no reattach."""
+    if tmux("show-options", "-sv", "set-clipboard", check=False).strip() != "on":
+        tmux("set-option", "-s", "set-clipboard", "on", check=False)
+
+
 def claude_extra_args(cfg):
     """Configured extra CLI arguments for Claude Code (secretary and workers)."""
     raw = cfg.get("claude_args")
@@ -1034,9 +1048,11 @@ def cmd_start(args):
             tmux("set-option", "-p", "-t", pane, "@claudesec-role", "secretary", check=False)
             with contextlib.suppress(Exception):
                 arrange_dashboard(sess)
+            clipboard_forwarding()  # server option, and this process may not outlive the respawn
             tmux("respawn-pane", "-k", "-t", pane, "-c", str(HOME), restart_run)
     tmux("set-option", "-p", "-t", pane, "@claudesec-role", "secretary", check=False)
     extended_keys()
+    clipboard_forwarding()
     arrange_dashboard(sess)
     # Keep this session out of tmux-resurrect's saved layouts (a post-save hook that honours
     # @resurrect-skip drops it): restored, its panes would be bare `claude --resume`s without
@@ -4550,11 +4566,20 @@ def agy_secretary_env():
 
 
 def agy_secretary_settings_file(cfg):
-    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems + altScreenMode)
-    without touching the user's global ~/.gemini/antigravity-cli/settings.json. Returns Path or None."""
+    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems + altScreenMode +
+    copyOnSelect) without touching the user's global ~/.gemini/antigravity-cli/settings.json.
+    Returns Path or None."""
     settings = {}
     if not setting_off(cfg.get("agy_hide_active_items", True)):
         settings["hideActiveItems"] = True
+    # agy's alt-screen mode enables mouse reporting, so tmux forwards drags to agy instead of
+    # entering copy-mode; selection&copy then works only through agy's own mouse selection, which
+    # a global copyOnSelect=false (the user's pick for interactive agy) would silently disable.
+    copy_sel = cfg.get("agy_copy_on_select", True)
+    if isinstance(copy_sel, str):
+        copy_sel = copy_sel.strip()
+    if copy_sel and not setting_off(copy_sel):
+        settings["copyOnSelect"] = True
     alt = cfg.get("agy_alt_screen_mode", "always")
     if alt is True:
         alt = "always"

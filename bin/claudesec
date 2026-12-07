@@ -4754,7 +4754,7 @@ def requeue_inflight_alerts(backoff=15, mark_again=True):
     return True
 
 def agy_secretary_env():
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDESEC_WORKER"}
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK")}
     env["CLAUDESEC_SECRETARY"] = "1"
     env["CLAUDESEC_SECRETARY_AGENT"] = "agy"
     env["CLAUDESEC_HOME"] = str(HOME)

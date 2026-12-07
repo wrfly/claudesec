@@ -441,7 +441,7 @@ class DualModeSecretary(AgyBase):
         self.assertIn("Antigravity CLI（agy）秘书模式说明", sys_msg)
         self.assertIn("claudesec send", sys_msg)
         self.assertIn("GEMINI.md", sys_msg)
-        self.assertIn("memory/", sys_msg)
+        self.assertIn(str(self.cs.secretary_memory_dir("agy").resolve()), sys_msg)
         self.assertIn("Current state", sys_msg)
 
         # PreInvocation injects PROGRESS once on invocationNum=1, not on invocationNum=2

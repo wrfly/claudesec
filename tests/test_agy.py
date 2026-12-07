@@ -867,7 +867,7 @@ class AgyUsageQuotaAndCost(AgyBase):
             },
         }
         env = {
-            **{k: v for k, v in os.environ.items() if k != "CLAUDESEC_WORKER"},
+            **{k: v for k, v in os.environ.items() if k not in ("CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK")},
             "AGY_DATA_DIR": str(self.cs.agy_dir()),
             "CLAUDESEC_HOME": str(self.home),
             "NO_COLOR": "1",
@@ -964,7 +964,7 @@ class AgyUsageQuotaAndCost(AgyBase):
     def test_agy_statusline_quota_used_pct_edges_and_color_thresholds(self):
         sl_bin = Path(__file__).resolve().parent.parent / "bin" / "claudesec-agy-statusline"
         color_env = {
-            **{k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "CLAUDESEC_WORKER")},
+            **{k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK")},
             "AGY_DATA_DIR": str(self.cs.agy_dir()),
             "CLAUDESEC_HOME": str(self.home),
         }

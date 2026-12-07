@@ -304,6 +304,122 @@ class WorkerSidebarTests(unittest.TestCase):
         self.cs.tmux = lambda *args, **kw: "%10||0|agy\n" if args[0] == "list-panes" else ""
         self.assertEqual(self.cs.resolve_worker_pane("@5"), "@5")
 
+    def test_worker_sidebar_blocks_renders_remote_worker_plan_git_and_host_without_local_git(self):
+        local_git_calls = []
+        self.cs.worker_git_summary = lambda d, cache=None, ttl=8.0: local_git_calls.append(d) or ("wrong-local", 99)
+        self.cs._REMOTE_SIDEBAR_CACHE.clear()
+        self.cs._REMOTE_SIDEBAR_INFLIGHT.clear()
+
+        (self.home / "registry.json").write_text(json.dumps({"focus": "rw1", "workers": {
+            "rw1": {
+                "status": "PROGRESS", "agent": "agy", "model": "default",
+                "dir": "/home/dev/github/claudesec", "task": "Fix remote sidebar",
+                "window": "@14", "local_window": "@local-4",
+                "host": "dev@51.161.160.169", "host_alias": "syd",
+                "session": "conv-remote-1", "started_at": self.cs.now(),
+            },
+        }}))
+        self.cs.append_log("rw1", "worker→secretary", "TYPE: PROGRESS\nDID: synced statusline\nNEXT: 1) patch sidebar; 2) test\n")
+
+        # 1) Before remote probe finishes, falls back cleanly to PROGRESS NEXT and never runs local git
+        self.cs.remote_worker_sidebar_snapshot = lambda name, w, **kw: {}
+        hdr0, blocks0, _ = self.cs.worker_sidebar_blocks("rw1", 46)
+        text0 = "".join(t for _, t in hdr0) + "\n" + _plain_lines(blocks0, 46)
+        self.assertEqual(local_git_calls, [])
+        self.assertIn("[syd]", text0)
+        self.assertIn("patch sidebar", text0)
+        self.assertIn("synced statusline", text0)
+        self.assertNotIn("wrong-local", text0)
+
+        # 2) With remote probe snapshot, renders remote update_steps, thinking, actions, model, and remote git
+        snap = {
+            "plan": {
+                "steps": [
+                    {"status": "done", "title": "Audit remote spawn"},
+                    {"status": "in_progress", "title": "Add remote sidebar"},
+                ],
+                "source": "update_steps",
+                "thinking": "Wiring remote sidebar snapshot.",
+                "actions": [{"tool": "edit_file", "detail": "remote_bridge.py", "status": "RUNNING"}],
+                "model": "gemini-4-neon-high",
+                "step_count": 7,
+            },
+            "git": ["fix/remote-ui", 3],
+        }
+        self.cs.remote_worker_sidebar_snapshot = lambda name, w, **kw: snap
+        hdr, blocks, _ = self.cs.worker_sidebar_blocks("rw1", 46)
+        text = "".join(t for _, t in hdr) + "\n" + _plain_lines(blocks, 46)
+        self.assertEqual(local_git_calls, [])
+        self.assertIn("gemini-4-neon-high", text)
+        self.assertIn("[syd]", text)
+        self.assertIn("fix/remote-ui · 3Δ", text)
+        self.assertIn("计划与步骤 (1/2)", text)
+        self.assertIn("Audit remote spawn", text)
+        self.assertIn("Add remote sidebar", text)
+        self.assertIn("edit_file", text)
+
+        # 3) English mode contains no Chinese
+        (self.home / "config.json").write_text(json.dumps({"language": "en"}))
+        self.cs.lang.cache_clear()
+        hdr_en, blocks_en, footer_en = self.cs.worker_sidebar_blocks("rw1", 46)
+        text_en = "".join(t for _, t in hdr_en) + "\n" + _plain_lines(blocks_en, 46) + "\n" + "".join(
+            t for line in footer_en for _, t in line
+        )
+        self.assertIn("Plan & steps (1/2)", text_en)
+        self.assertIn("[syd]", text_en)
+        bad = [c for c in text_en if "\u4e00" <= c <= "\u9fff"]
+        self.assertEqual(bad, [], f"unexpected Chinese in English remote sidebar: {text_en}")
+
+    def test_remote_worker_sidebar_busy_check_does_zero_sync_ssh_and_thread_error_clears_inflight(self):
+        # Load a fresh module so real worker_busy / agent_running are active (not stubbed by setUp).
+        cs = load(self.home)
+        (self.home / "config.json").write_text(json.dumps({"language": "zh"}))
+        cs._REMOTE_SIDEBAR_CACHE.clear()
+        cs._REMOTE_SIDEBAR_INFLIGHT.clear()
+
+        ssh_calls = []
+
+        def fail_host_for(*a, **kw):
+            ssh_calls.append(("host_for", a, kw))
+            raise AssertionError("sync SSH via host_for must not be called in worker_sidebar_blocks")
+
+        cs.host_for = fail_host_for
+        cs.remote_worker_sidebar_snapshot = lambda name, w, **kw: {}
+
+        w_entry = {
+            "status": "PROGRESS", "agent": "agy", "model": "gemini-4-neon-high",
+            "dir": "/home/dev/github/claudesec", "task": "Busy remote worker",
+            "window": "@14", "local_window": "@local-4",
+            "host": "dev@51.161.160.169", "host_alias": "syd",
+            "session": "conv-busy-1", "started_at": cs.now(),
+        }
+        (self.home / "registry.json").write_text(json.dumps({"focus": "rw-busy", "workers": {"rw-busy": w_entry}}))
+        wdir = self.home / "workers" / "rw-busy"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "busy").write_text("2026-12-07T14:00:00Z")
+
+        # 1) With busy file present -> renders 运行中 with ZERO sync SSH / host_for / agent_running calls
+        with mock.patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")):
+            hdr_busy, _, _ = cs.worker_sidebar_blocks("rw-busy", 46)
+        self.assertIn("运行中", "".join(t for _, t in hdr_busy))
+        self.assertEqual(ssh_calls, [])
+
+        # 2) Without busy file -> renders 空闲 with ZERO sync SSH calls
+        (wdir / "busy").unlink()
+        with mock.patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")):
+            hdr_idle, _, _ = cs.worker_sidebar_blocks("rw-busy", 46)
+        self.assertIn("空闲", "".join(t for _, t in hdr_idle))
+        self.assertEqual(ssh_calls, [])
+
+        # 3) Thread.start() failure in remote_worker_sidebar_snapshot clears _REMOTE_SIDEBAR_INFLIGHT
+        cs2 = load(self.home)
+        cs2._REMOTE_SIDEBAR_CACHE.clear()
+        cs2._REMOTE_SIDEBAR_INFLIGHT.clear()
+        with mock.patch("threading.Thread.start", side_effect=RuntimeError("cannot spawn thread")):
+            snap = cs2.remote_worker_sidebar_snapshot("rw-busy", w_entry, blocking=False)
+        self.assertEqual(snap, {})
+        self.assertEqual(cs2._REMOTE_SIDEBAR_INFLIGHT, set())
+
 
 if __name__ == "__main__":
     unittest.main()

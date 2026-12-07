@@ -246,14 +246,23 @@ def _read_session_db(cid):
     return rec
 
 
-def _watch_lock_held():
+def _watch_lock_path():
+    bridge_sock = os.environ.get("CLAUDESEC_BRIDGE_SOCK")
+    if bridge_sock:
+        return Path(bridge_sock).parent / "events-watch.lock"
     home = os.environ.get("CLAUDESEC_HOME")
-    if not home:
-        return False
     worker = os.environ.get("CLAUDESEC_WORKER")
-    lock_path = (Path(home) / "workers" / worker / "events-watch.lock"
-                 if worker else Path(home) / "events-watch.lock")
-    if not lock_path.exists():
+    if home:
+        return (Path(home) / "workers" / worker / "events-watch.lock"
+                if worker else Path(home) / "events-watch.lock")
+    if worker:
+        return Path.home() / ".claudesec-remote" / worker / "events-watch.lock"
+    return None
+
+
+def _watch_lock_held():
+    lock_path = _watch_lock_path()
+    if not lock_path or not lock_path.exists():
         return False
     fd = None
     try:

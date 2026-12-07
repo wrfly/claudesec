@@ -387,7 +387,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
     def test_statusline_soft_ctx_threshold_hint_and_narrow_fallback(self):
         sl_bin = Path(__file__).resolve().parent.parent / "bin" / "claudesec-agy-statusline"
         base_env = {
-            **{k: v for k, v in os.environ.items() if k not in ("CLAUDESEC_WORKER", "CLAUDESEC_CTX_WARN_TOKENS")},
+            **{k: v for k, v in os.environ.items() if k not in ("CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK", "CLAUDESEC_CTX_WARN_TOKENS")},
             "AGY_DATA_DIR": str(self.cs.agy_dir()),
             "CLAUDESEC_HOME": str(self.home),
             "NO_COLOR": "1",

@@ -22,7 +22,7 @@ TYPE: PROGRESS | WAITING | BLOCKED | NEED_DECISION | DONE | FAILED
 DID: 一两句，做了什么
 RESULT: 改了哪些文件 / 结论 / 测试结果            （DONE 必填）
 ISSUE: 遇到的问题                                 （BLOCKED、FAILED 必填）
-ASK: 需要用户回答的问题，附 ≤4 个选项，每个写清做法和代价，标出推荐   （NEED_DECISION 必填）
+ASK: 需要用户回答的问题，附 ≤4 个选项，每个写清做法和代价（不估工时），标出推荐   （NEED_DECISION 必填）
 NEXT: 接下来做什么                                 （PROGRESS、WAITING 必填）
 NOTIFY: 需立刻告知秘书的节点事件（如「PR #123 已合，可开下一个 PR」） （可选；不写则静默不打扰）
 DECISIONS: 你自己做的取舍，每条「选了 X 而非 Y，因为 Z」 （DONE、FAILED 必填，可写「无」）

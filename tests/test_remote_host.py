@@ -38,10 +38,14 @@ from core.remote_bridge import (
     RemoteBridgeServer,
     _HOST_CHECK_SCRIPT,
     _REMOTE_HOOKS_INSTALLER,
+    _REMOTE_SIDEBAR_PROBE_SCRIPT,
     bridge_socket_path,
     bridge_token_path,
+    cleanup_remote_worker_files,
+    deploy_remote_worker_files,
     ensure_bridge_token,
     remote_host_check,
+    remote_sidebar_probe,
     start_remote_bridge,
     validate_worker_name,
 )
@@ -668,6 +672,44 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         s.close()
         self.assertIsNotNone(tracked_proc.poll())
 
+    def test_remote_shim_watch_holds_lock_file_for_statusline(self):
+        # Launch the real remote shim `watch` against RemoteBridgeServer and verify it holds
+        # events-watch.lock beside bridge.sock so claudesec-agy-statusline subtracts the watch task.
+        env = dict(os.environ)
+        env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        env.pop("CLAUDESEC_HOME", None)
+        env["CLAUDESEC_WORKER"] = "r1"
+        env["CLAUDESEC_BRIDGE_SOCK"] = str(self.sock_path)
+        env["CLAUDESEC_BRIDGE_TOKEN"] = self.token
+        env["NO_COLOR"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, str(self.shim_path), "watch", "--timeout", "10", "--once"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        try:
+            lock_path = self.sock_path.parent / "events-watch.lock"
+            deadline = os.times().elapsed + 3.0
+            while os.times().elapsed < deadline and not lock_path.exists():
+                import time as _t
+                _t.sleep(0.05)
+            self.assertTrue(lock_path.exists(), "shim watch did not create events-watch.lock")
+            payload = json.dumps({
+                "conversation_id": "conv-none",
+                "cycle_mode": "auto",
+                "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+                "context_window": {"used_percentage": 12},
+                "task_count": 1,
+                "terminal_width": 120,
+            })
+            sl = subprocess.run(
+                [sys.executable, str(REPO / "bin" / "claudesec-agy-statusline")],
+                input=payload, capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("1 task", sl.stdout)
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=5)
+
 
 class TestClaudesecRemoteIntegration(unittest.TestCase):
     def setUp(self):
@@ -737,13 +779,21 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
             def is_alive(self, handle):
                 return True
 
+        deployed_calls = []
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
-        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, install_agy_hooks=True: {
-            "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
-            "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
-        }
+
+        def fake_deploy(h, name, initial, tok, **kw):
+            deployed_calls.append(kw)
+            return {
+                "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
+                "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
+                "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
+                "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
+                "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
+            }
+
+        self.cs.deploy_remote_worker_files = fake_deploy
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.arrange_worker_sidebar = lambda *a, **k: sidebar_called.append(a)
         self.cs.stuck_on_dialog = lambda name, win, agent, wait=8, host=None: False
@@ -766,9 +816,15 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
 
         self.assertEqual(sidebar_called, [])
         self.assertEqual(len(spawned_cmds), 1)
+        self.assertEqual(len(deployed_calls), 1)
+        self.assertTrue(deployed_calls[0].get("statusline_script"))
+        self.assertEqual(
+            deployed_calls[0]["agy_settings"]["statusLine"]["command"],
+            "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
+        )
         _, cwd, cmd = spawned_cmds[0]
         self.assertEqual(cwd, "/srv/remote-repo")
-        self.assertNotIn("--settings", cmd)
+        self.assertIn("--settings /home/ubuntu/.claudesec-remote/rw/agy-settings.json", cmd)
         self.assertIn("/home/ubuntu/.claudesec-remote/rw/initial.md", cmd)
         self.assertIn("CLAUDESEC_BRIDGE_SOCK=/home/ubuntu/.claudesec-remote/rw/bridge.sock", cmd)
         self.assertNotIn("CLAUDESEC_BRIDGE_TOKEN", cmd)
@@ -925,10 +981,12 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
 
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
-        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, install_agy_hooks=True: {
+        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
             "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
+            "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
             "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
             "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: actions.append(("stop_bridge", name))
@@ -974,7 +1032,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         spawns = [a for a in actions if a[0] == "spawn"]
         self.assertEqual(len(spawns), 1)
         self.assertIn("--resume conv-90", spawns[0][3])
-        self.assertNotIn("--settings", spawns[0][3])
+        self.assertIn("--settings /home/ubuntu/.claudesec-remote/rw2/agy-settings.json", spawns[0][3])
         self.assertNotIn("CLAUDESEC_BRIDGE_TOKEN", spawns[0][3])
 
         # Rename refuses remote worker cleanly
@@ -997,10 +1055,12 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
 
         fake_host = FailingRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
-        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, install_agy_hooks=True: {
+        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
             "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
+            "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
             "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
             "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: rolled_back.append(("stop_bridge", name))
@@ -1081,10 +1141,12 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
 
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
-        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, install_agy_hooks=True: {
+        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
             "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
+            "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
             "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
             "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: None
@@ -1200,10 +1262,12 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
 
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
-        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, install_agy_hooks=True: {
+        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
             "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
+            "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
             "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
             "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: None
@@ -1278,6 +1342,295 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
                         discuss=False, agent="agy", for_worker=None, budget=None, effort=None,
                         profile=None, task="t",
                     ))
+
+    def test_deploy_remote_worker_files_uploads_statusline_and_agy_settings_and_cleanup(self):
+        uploads = []
+        cmds = []
+
+        class RecordingHost(RemoteSessionHost):
+            def remote_home(self):
+                return "/home/dev"
+
+            def ensure_remote_dir(self, path, mode=None):
+                pass
+
+            def upload_text(self, remote_path, content, *, mode="0600", dir_mode="0700"):
+                uploads.append((remote_path, content, mode))
+
+            def run_remote(self, remote_cmd, **kw):
+                cmds.append(remote_cmd)
+                return _cp()
+
+        host = RecordingHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        settings = {
+            "hideActiveItems": True,
+            "copyOnSelect": True,
+            "altScreenMode": "always",
+            "statusLine": {
+                "type": "command",
+                "command": "/home/dev/.claudesec-remote/bin/claudesec-agy-statusline",
+                "enabled": True,
+                "stack_with_default": False,
+            },
+        }
+        paths = deploy_remote_worker_files(
+            host,
+            "rw-sl",
+            "task body\n",
+            "tok123",
+            install_agy_hooks=True,
+            statusline_script="#!/usr/bin/env python3\nprint('ok')\n",
+            agy_settings=settings,
+        )
+        by_path = {p: (content, mode) for p, content, mode in uploads}
+        self.assertEqual(by_path[paths["statusline_bin"]][1], "0755")
+        self.assertIn("print('ok')", by_path[paths["statusline_bin"]][0])
+        self.assertEqual(by_path[paths["agy_settings"]][1], "0600")
+        parsed = json.loads(by_path[paths["agy_settings"]][0])
+        self.assertTrue(parsed["copyOnSelect"])
+        self.assertEqual(parsed["statusLine"]["command"], paths["statusline_bin"])
+
+        cleanup_remote_worker_files(host, "rw-sl")
+        rm_cmd = cmds[-1]
+        self.assertIn("agy-settings.json", rm_cmd)
+        self.assertIn("events-watch.lock", rm_cmd)
+        self.assertIn("bridge.sock", rm_cmd)
+
+    def test_remote_agy_settings_respects_disabled_config_explicit_flag_and_ctx_warn(self):
+        spawned = []
+        deployed = []
+
+        class FakeRemoteHost(RemoteSessionHost):
+            def remote_home(self):
+                return "/home/dev"
+
+            def remote_dir_exists(self, path):
+                return True
+
+            def spawn(self, name, cwd, cmd, env=None, *, target=None):
+                spawned.append((name, cmd, env))
+                return SessionHandle(id="@201", name=name, backend="ssh-tmux")
+
+        fake_host = FakeRemoteHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
+        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: (
+            deployed.append(kw),
+            {
+                "claudesec_bin": "/home/dev/.claudesec-remote/bin/claudesec",
+                "statusline_bin": "/home/dev/.claudesec-remote/bin/claudesec-agy-statusline",
+                "bridge_sock": f"/home/dev/.claudesec-remote/{name}/bridge.sock",
+                "initial_md": f"/home/dev/.claudesec-remote/{name}/initial.md",
+                "agy_settings": f"/home/dev/.claudesec-remote/{name}/agy-settings.json",
+            },
+        )[1]
+        self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
+        self.cs.stuck_on_dialog = lambda name, win, agent, wait=8, host=None: False
+
+        # 1) All agy settings disabled -> no statusline uploaded, no --settings passed
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "en",
+            "hosts": {"syd": "dev@51.161.160.169"},
+            "agy_hide_active_items": False,
+            "agy_copy_on_select": False,
+            "agy_alt_screen_mode": False,
+            "agy_secretary_statusline": False,
+        }))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_spawn(SimpleNamespace(
+                name="rw-off", dir="/srv/app", host="syd", model="gemini-4-neon-high",
+                discuss=False, agent="agy", for_worker=None, budget=None, effort=None,
+                profile=None, task="t",
+            ))
+        self.assertNotIn("statusline_script", deployed[-1])
+        self.assertNotIn("agy_settings", deployed[-1])
+        self.assertNotIn("--settings", spawned[-1][1])
+
+        # 2) Explicit --settings in agy_args is preserved without duplicate, and custom ctx_warn forwarded
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "en",
+            "hosts": {"syd": "dev@51.161.160.169"},
+            "agy_args": ["--mode", "auto", "--settings", "/etc/custom-agy.json"],
+            "agy_ctx_warn_tokens": 150000,
+        }))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_spawn(SimpleNamespace(
+                name="rw-custom", dir="/srv/app", host="syd", model="gemini-4-neon-high",
+                discuss=False, agent="agy", for_worker=None, budget=None, effort=None,
+                profile=None, task="t",
+            ))
+        self.assertEqual(spawned[-1][1].count("--settings"), 1)
+        self.assertIn("/etc/custom-agy.json", spawned[-1][1])
+        self.assertEqual(spawned[-1][2]["CLAUDESEC_CTX_WARN_TOKENS"], "150000")
+
+    def test_remote_mirror_tab_arranges_sidebar_and_arrange_all_uses_local_window(self):
+        sidebar_calls = []
+        tmux_calls = []
+        local_alive = {"@local-unrelated", "@local-mirror"}
+
+        def fake_tmux(*args, **kw):
+            tmux_calls.append(args)
+            if args and args[0] == "new-window":
+                local_alive.add("@local-mirror")
+                return "@local-mirror\n"
+            return ""
+
+        self.cs.tmux = fake_tmux
+        self.cs.has_session = lambda sess: True
+        self.cs.alive_windows = lambda: set(local_alive)
+        self.cs.window_target = lambda sess, place=None: []
+        self.cs.keep_secretary_first = lambda sess: None
+        self.cs.arrange_worker_sidebar = lambda win, name, main_pane=None: sidebar_calls.append((win, name))
+
+        # Registry has a remote worker whose remote window ID collides with an unrelated local window ID
+        (self.home / "registry.json").write_text(json.dumps({
+            "focus": "rw-sb",
+            "workers": {
+                "rw-sb": {
+                    "window": "@local-unrelated",
+                    "local_window": "@local-mirror",
+                    "dir": "/srv/app",
+                    "model": "gemini-4-neon-high",
+                    "task": "remote task",
+                    "agent": "agy",
+                    "host": "dev@51.161.160.169",
+                    "host_alias": "syd",
+                    "mode": "task",
+                    "status": "PROGRESS",
+                },
+                "lw-sb": {
+                    "window": "@local-unrelated",
+                    "dir": "/tmp/local",
+                    "model": "gemini-4-neon-high",
+                    "task": "local task",
+                    "agent": "agy",
+                    "mode": "task",
+                    "status": "PROGRESS",
+                },
+            },
+        }))
+
+        # 1) arrange_all_worker_sidebars targets local_window for remote worker, window for local worker
+        self.cs.arrange_all_worker_sidebars()
+        self.assertEqual(sidebar_calls, [("@local-mirror", "rw-sb"), ("@local-unrelated", "lw-sb")])
+
+        # 2) open_remote_view_tab arranges sidebar both when creating new mirror tab and when reusing it
+        sidebar_calls.clear()
+        local_alive.discard("@local-mirror")
+        reg = json.loads((self.home / "registry.json").read_text())
+        lw = self.cs.open_remote_view_tab("rw-sb", reg["workers"]["rw-sb"], select=False)
+        self.assertEqual(lw, "@local-mirror")
+        self.assertEqual(sidebar_calls, [("@local-mirror", "rw-sb")])
+
+        sidebar_calls.clear()
+        lw2 = self.cs.open_remote_view_tab("rw-sb", {"window": "@99", "host": "dev@51.161.160.169", "local_window": "@local-mirror"}, select=True)
+        self.assertEqual(lw2, "@local-mirror")
+        self.assertEqual(sidebar_calls, [("@local-mirror", "rw-sb")])
+        self.assertTrue(any(c[0] == "select-window" and "@local-mirror" in c for c in tmux_calls))
+
+        # 3) cmd_discuss on opens/focuses the remote worker's local mirror tab with sidebar
+        sidebar_calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_discuss(SimpleNamespace(name="rw-sb", state="on"))
+        self.assertEqual(sidebar_calls, [("@local-mirror", "rw-sb")])
+
+    def test_remote_sidebar_probe_extracts_agy_plan_and_git_and_rejects_traversal(self):
+        agy_data = Path(self.tmp.name) / "remote-agy"
+        sid = "conv-remote-sb-1"
+        tpath = agy_data / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True)
+        tpath.write_text("\n".join([
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon-high",
+                "thinking": "Checking remote repo status.",
+                "tool_calls": [
+                    {"name": "update_steps", "args": {"steps": json.dumps([
+                        {"status": "done", "title": "Fetch origin"},
+                        {"status": "in_progress", "title": "Fix remote sidebar"},
+                    ])}},
+                    {"name": "read_file", "args": {"Path": '"/srv/app/bin/claudesec"'}},
+                ],
+            }),
+            json.dumps({"step_index": 2, "type": "GENERIC", "status": "RUNNING", "content": "running"}),
+        ]) + "\n")
+
+        repo_dir = Path(self.tmp.name) / "remote-git-repo"
+        repo_dir.mkdir()
+        subprocess.run(["git", "init", "-b", "feat/remote-ui", str(repo_dir)], check=True, capture_output=True)
+        (repo_dir / "dirty.txt").write_text("hi\n")
+
+        env = dict(os.environ, AGY_DATA_DIR=str(agy_data))
+        proc = subprocess.run(
+            [sys.executable, "-", sid, str(repo_dir), "agy"],
+            input=_REMOTE_SIDEBAR_PROBE_SCRIPT,
+            capture_output=True, text=True, env=env, check=True,
+        )
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["plan"]["source"], "update_steps")
+        self.assertEqual(len(data["plan"]["steps"]), 2)
+        self.assertEqual(data["plan"]["steps"][1]["title"], "Fix remote sidebar")
+        self.assertEqual(data["plan"]["model"], "gemini-4-neon-high")
+        self.assertIn("Checking remote repo", data["plan"]["thinking"])
+        self.assertEqual(data["plan"]["actions"][-1]["tool"], "read_file")
+        self.assertEqual(data["plan"]["actions"][-1]["status"], "RUNNING")
+        self.assertEqual(data["git"], ["feat/remote-ui", 1])
+
+        # Path traversal session id is rejected cleanly
+        proc_bad = subprocess.run(
+            [sys.executable, "-", "../../etc/passwd", str(repo_dir), "agy"],
+            input=_REMOTE_SIDEBAR_PROBE_SCRIPT,
+            capture_output=True, text=True, env=env, check=True,
+        )
+        bad_data = json.loads(proc_bad.stdout)
+        self.assertEqual(bad_data["plan"]["steps"], [])
+
+    def test_remote_shim_watch_lock_recognized_by_statusline(self):
+        import fcntl as _fcntl
+
+        sock_dir = Path(self.tmp.name) / "remote-w"
+        sock_dir.mkdir()
+        sock_path = sock_dir / "bridge.sock"
+        lock_path = sock_dir / "events-watch.lock"
+
+        payload = json.dumps({
+            "conversation_id": "conv-none",
+            "cycle_mode": "auto",
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {"used_percentage": 10},
+            "task_count": 1,
+            "terminal_width": 120,
+        })
+        base_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(Path(self.tmp.name)),
+            "NO_COLOR": "1",
+            "CLAUDESEC_WORKER": "rw-sl",
+            "CLAUDESEC_BRIDGE_SOCK": str(sock_path),
+        }
+        sl_bin = str(REPO / "bin" / "claudesec-agy-statusline")
+
+        # 1) Without active watch lock -> task_count=1 renders "1 task"
+        r1 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
+        self.assertIn("1 task", r1.stdout)
+
+        # 2) While remote shim holds LOCK_SH on events-watch.lock -> watch task is subtracted
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_SH)
+            r2 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
+            self.assertNotIn("1 task", r2.stdout)
+            payload2 = json.dumps({**json.loads(payload), "task_count": 2})
+            r3 = subprocess.run([sys.executable, sl_bin], input=payload2, capture_output=True, text=True, env=base_env, check=True)
+            self.assertIn("1 task", r3.stdout)
+        finally:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            os.close(fd)
+
+        # 3) After lock released -> "1 task" reappears
+        r4 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
+        self.assertIn("1 task", r4.stdout)
 
 
 if __name__ == "__main__":

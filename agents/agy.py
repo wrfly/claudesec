@@ -1017,8 +1017,8 @@ class Agy(Agent):
         agy_args = (["--mode", "auto"] if raw_args is None
                     else (shlex.split(raw_args) if isinstance(raw_args, str) else [str(a) for a in raw_args]))
         args += agy_args
-        if not remote and not _has_cli_flag(agy_args, "--settings"):
-            settings_path = agy_secretary_settings_file(cfg)
+        if not _has_cli_flag(agy_args, "--settings"):
+            settings_path = remote.get("agy_settings") if remote else agy_secretary_settings_file(cfg)
             if settings_path:
                 args += ["--settings", str(settings_path)]
         if resume:

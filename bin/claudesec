@@ -127,6 +127,7 @@ from core.remote_bridge import (  # noqa: E402
     deploy_remote_worker_files,
     ensure_bridge_token,
     remote_host_check,
+    remote_sidebar_probe,
     remote_worker_paths,
     start_remote_bridge,
     stop_remote_bridge,
@@ -209,9 +210,13 @@ def _strip_protected_worker_env(env):
     return {k: v for k, v in env.items() if k not in _PROTECTED_WORKER_ENV}
 
 
-def _merge_remote_worker_env(host_env, name, bridge_sock):
+def _merge_remote_worker_env(host_env, name, bridge_sock, extra_env=None):
     """Merge host-level env with worker identity env; core worker vars always win."""
     clean = _strip_protected_worker_env(host_env)
+    if extra_env:
+        for k, v in extra_env.items():
+            if k not in clean and v is not None:
+                clean[k] = str(v)
     if not clean:
         return None
     clean["CLAUDESEC_WORKER"] = name
@@ -287,9 +292,18 @@ def host_for(w, cfg=None):
     return session_host(cfg)
 
 
+def local_worker_window(w):
+    """The local tmux window displaying worker `w`: its local mirror tab (`local_window`)
+    for remote workers, or `window` for local workers."""
+    if not isinstance(w, dict):
+        return None
+    return w.get("local_window") if w.get("host") else w.get("window")
+
+
 def open_remote_view_tab(name, w, cfg=None, *, select=False):
     """Open (or reuse) a local tmux mirror tab for remote worker `name` without stealing focus
-    (unless `select=True`). Returns the local tmux window id, or None if no local tmux session."""
+    (unless `select=True`), and attach the live worker sidebar when configured. Returns the local
+    tmux window id, or None if no local tmux session."""
     if not isinstance(w, dict) or not w.get("host") or not w.get("window"):
         return None
     c = cfg if cfg is not None else config()
@@ -298,8 +312,10 @@ def open_remote_view_tab(name, w, cfg=None, *, select=False):
         return None
     existing = w.get("local_window")
     if existing and existing in alive_windows():
+        arrange_worker_sidebar(existing, name)
         if select:
             tmux("select-window", "-t", existing, check=False)
+            tmux("select-pane", "-t", resolve_worker_pane(existing), check=False)
         return existing
     host_label = str(w.get("host_alias") or w.get("host") or "remote")
     tab_name = f"{name}@{host_label}"
@@ -322,8 +338,10 @@ def open_remote_view_tab(name, w, cfg=None, *, select=False):
     with registry() as reg:
         if name in reg["workers"]:
             reg["workers"][name]["local_window"] = local_win
+    arrange_worker_sidebar(local_win, name)
     if select:
         tmux("select-window", "-t", local_win, check=False)
+        tmux("select-pane", "-t", resolve_worker_pane(local_win), check=False)
     return local_win
 
 
@@ -2104,7 +2122,7 @@ def jump_window(key):
     if not (isinstance(key, tuple) and len(key) == 2 and key[0] == "s"):
         return None
     w = read_registry()[1].get(key[1]) or {}
-    window = w.get("local_window") if w.get("host") else w.get("window")
+    window = local_worker_window(w)
     return window if window in alive_windows() else None
 
 
@@ -2408,11 +2426,12 @@ def arrange_worker_sidebar_locked(window, name, main_pane=None):
 
 
 def arrange_all_worker_sidebars(sess=None):
-    """Re-layout sidebars for all live workers (e.g. on terminal resize or `claudesec sidebar on|off`)."""
+    """Re-layout sidebars for all live workers (including local mirror tabs of remote workers)."""
     alive = alive_windows()
     for name, w in read_registry()[1].items():
-        if w.get("status") != "SHELVED" and w.get("window") in alive:
-            arrange_worker_sidebar(w["window"], name)
+        win = local_worker_window(w)
+        if w.get("status") != "SHELVED" and win and win in alive:
+            arrange_worker_sidebar(win, name)
 
 
 def _split_next_steps(text):
@@ -2603,12 +2622,67 @@ def log_and_task_plan(name):
     return {"steps": steps, "source": source, "thinking": "", "actions": []}
 
 
-def worker_live_plan(name, w):
+REMOTE_SIDEBAR_TTL = 5.0
+_REMOTE_SIDEBAR_CACHE = {}
+_REMOTE_SIDEBAR_INFLIGHT = set()
+_REMOTE_SIDEBAR_LOCK = threading.Lock()
+
+
+def remote_worker_sidebar_snapshot(name, w, *, max_age=REMOTE_SIDEBAR_TTL, blocking=False, on_update=None):
+    """Cached remote probe returning `{"plan": {...}, "git": [branch, changed] | None}` for a
+    remote worker. Non-blocking mode returns the cached snapshot immediately and refreshes in a
+    background daemon thread over the SSH ControlMaster so sidebar scrolling never stalls."""
+    if not isinstance(w, dict) or not w.get("host"):
+        return {}
+    sid = str(w.get("session") or "")
+    rdir = str(w.get("dir") or "")
+    agent_name = agent_of(w).name
+    key = (name, str(w.get("host")), sid, rdir, agent_name)
+    now_m = time.monotonic()
+    with _REMOTE_SIDEBAR_LOCK:
+        rec = _REMOTE_SIDEBAR_CACHE.get(key)
+        if rec and now_m - rec["fetched_at"] < max_age:
+            return dict(rec["data"])
+        prev_data = dict(rec["data"]) if rec else {}
+        if not blocking:
+            if key in _REMOTE_SIDEBAR_INFLIGHT:
+                return prev_data
+            _REMOTE_SIDEBAR_INFLIGHT.add(key)
+
+    def _fetch():
+        data = None
+        try:
+            data = remote_sidebar_probe(host_for(w), session_id=sid, remote_dir=rdir, agent=agent_name)
+        except Exception:
+            data = None
+        with _REMOTE_SIDEBAR_LOCK:
+            existing = _REMOTE_SIDEBAR_CACHE.get(key)
+            kept = data if isinstance(data, dict) else (existing["data"] if existing else {})
+            if len(_REMOTE_SIDEBAR_CACHE) > 64:
+                _REMOTE_SIDEBAR_CACHE.clear()
+            _REMOTE_SIDEBAR_CACHE[key] = {"fetched_at": time.monotonic(), "data": kept}
+            _REMOTE_SIDEBAR_INFLIGHT.discard(key)
+        if on_update and isinstance(data, dict):
+            with contextlib.suppress(Exception):
+                on_update()
+        return dict(kept)
+
+    if blocking:
+        return _fetch()
+    threading.Thread(target=_fetch, daemon=True).start()
+    return prev_data
+
+
+def worker_live_plan(name, w, remote_snap=None):
     """Unified live plan/steps/actions extractor for agy, Claude Code, and other workers."""
     agent = agent_of(w)
     sid = w.get("session")
     plan = {"steps": [], "source": "", "thinking": "", "actions": []}
-    if agent.name == "agy" and "agy_live_plan" in globals():
+    if isinstance(w, dict) and w.get("host"):
+        snap = remote_snap if remote_snap is not None else remote_worker_sidebar_snapshot(name, w)
+        if isinstance(snap, dict) and isinstance(snap.get("plan"), dict):
+            plan = dict(snap["plan"])
+    elif agent.name == "agy" and "agy_live_plan" in globals():
         plan = agy_live_plan(sid)
     elif not agent.external:
         plan = claude_live_plan(sid)
@@ -2661,7 +2735,7 @@ def _step_glyph(status):
     return DIM, "○"
 
 
-def worker_sidebar_blocks(name, cols, git_cache=None):
+def worker_sidebar_blocks(name, cols, git_cache=None, on_remote_update=None):
     """Build (header, blocks, footer) for a worker's right-side live plan/details sidebar."""
     _, workers = read_registry()
     w = workers.get(name)
@@ -2690,15 +2764,17 @@ def worker_sidebar_blocks(name, cols, git_cache=None):
     blocks = []
 
     # 1. Overview
-    plan = worker_live_plan(name, w)
+    is_remote = bool(w.get("host"))
+    remote_snap = remote_worker_sidebar_snapshot(name, w, on_update=on_remote_update) if is_remote else None
+    plan = worker_live_plan(name, w, remote_snap=remote_snap)
     raw_model = (w.get("model") or "default").replace("claude-", "")
     if raw_model == "default" and plan.get("model"):
         raw_model = str(plan["model"])
     elapsed = ago(w.get("started_at")) if w.get("started_at") else ""
     sid = w.get("session")
-    buckets = session_buckets({sid}) if (sid and session_countable(w)) else {}
-    use = _call_with_buckets(worker_usage, {name: w}, buckets).get(name)
-    money_str = _call_with_buckets(worker_moneys, {name: w}, buckets).get(name) or ""
+    buckets = session_buckets({sid}) if (sid and not is_remote and session_countable(w)) else {}
+    use = _call_with_buckets(worker_usage, {name: w}, buckets).get(name) if not is_remote else None
+    money_str = (_call_with_buckets(worker_moneys, {name: w}, buckets).get(name) or "") if not is_remote else ""
     tok_parts = []
     if use:
         u_word = usage_word(use)
@@ -2715,15 +2791,23 @@ def worker_sidebar_blocks(name, cols, git_cache=None):
 
     d_path = w.get("dir") or ""
     d_name = Path(d_path).name if d_path else "-"
-    git_info = worker_git_summary(d_path, cache=git_cache)
+    if is_remote:
+        rgit = (remote_snap or {}).get("git")
+        git_info = (str(rgit[0]), int(rgit[1])) if (isinstance(rgit, (list, tuple)) and len(rgit) == 2) else None
+    else:
+        git_info = worker_git_summary(d_path, cache=git_cache)
     dir_line = d_name
     if git_info:
         branch, changed = git_info
         delta = f" · {changed}Δ" if changed else ""
         dir_line = f"{d_name} ({branch}{delta})" if branch else f"{d_name}{delta}"
 
+    agent_line = [(CYAN, f" {agent.label}"), (DIM, f" · {raw_model}")]
+    if is_remote:
+        host_label = str(w.get("host_alias") or w.get("host"))
+        agent_line.append((DIM, f" · [{host_label}]"))
     overview_lines = [
-        [(CYAN, f" {agent.label}"), (DIM, f" · {raw_model}")],
+        agent_line,
         [(DIM, " " + tr("目录 ", "dir ")), ("", dir_line)],
     ]
     if tok_parts:
@@ -2807,6 +2891,13 @@ def show_worker_sidebar(name):
     sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
     top, shown, content, due, main_pane = 0, None, None, 0, None
     git_cache = {}
+    remote_dirty = [False]
+
+    def _on_remote_update():
+        remote_dirty[0] = True
+        with contextlib.suppress(OSError):
+            os.write(waker, b"r")
+
     code, reload = code_stamp(), False
     try:
         while True:
@@ -2814,7 +2905,8 @@ def show_worker_sidebar(name):
             if time.monotonic() >= due and code_changed(code):
                 reload = True
                 break
-            if time.monotonic() >= due or content is None or content[0] != size:
+            if time.monotonic() >= due or content is None or content[0] != size or remote_dirty[0]:
+                remote_dirty[0] = False
                 if me:
                     panes = window_panes(me)
                     main_pane = next((p for p, role, _ in panes if role == WORKER_MAIN_ROLE), None)
@@ -2828,11 +2920,19 @@ def show_worker_sidebar(name):
                     my_win = tmux("display-message", "-p", "-t", me, "#{window_id}", check=False).strip()
                     if my_win:
                         for n, w in read_registry()[1].items():
-                            if w.get("window") == my_win:
+                            if local_worker_window(w) == my_win:
                                 cur_name = n
                                 break
                 try:
-                    content = (size, *worker_sidebar_blocks(cur_name, max(16, size.columns - 1), git_cache=git_cache))
+                    content = (
+                        size,
+                        *worker_sidebar_blocks(
+                            cur_name,
+                            max(16, size.columns - 1),
+                            git_cache=git_cache,
+                            on_remote_update=_on_remote_update,
+                        ),
+                    )
                 except Exception as e:
                     content = (size, bar(f" {cur_name}", "err ", max(16, size.columns - 1)),
                                [fixed([("", repr(e))])], ())
@@ -4654,10 +4754,9 @@ def agy_secretary_env():
     return env
 
 
-def agy_secretary_settings_file(cfg):
-    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems + altScreenMode +
-    copyOnSelect) without touching the user's global ~/.gemini/antigravity-cli/settings.json.
-    Returns Path or None."""
+def agy_settings_dict(cfg, statusline_cmd=None):
+    """Build session-scoped agy --settings JSON dict (statusLine + hideActiveItems + altScreenMode +
+    copyOnSelect) without touching ~/.gemini/antigravity-cli/settings.json."""
     settings = {}
     if not setting_off(cfg.get("agy_hide_active_items", True)):
         settings["hideActiveItems"] = True
@@ -4676,15 +4775,48 @@ def agy_secretary_settings_file(cfg):
         alt = alt.strip()
     if alt and not setting_off(alt):
         settings["altScreenMode"] = str(alt)
-    if not setting_off(cfg.get("agy_secretary_statusline", True)):
-        sl = SELF.parent / "claudesec-agy-statusline"
-        if sl.exists():
-            settings["statusLine"] = {
-                "type": "command",
-                "command": shlex.quote(str(sl)),
-                "enabled": True,
-                "stack_with_default": False,
-            }
+    if not setting_off(cfg.get("agy_secretary_statusline", True)) and statusline_cmd:
+        settings["statusLine"] = {
+            "type": "command",
+            "command": shlex.quote(str(statusline_cmd)),
+            "enabled": True,
+            "stack_with_default": False,
+        }
+    return settings
+
+
+def _remote_agy_deploy_payload(cfg, rpaths_preview, agent):
+    """Return `(statusline_script, agy_settings)` to sync for remote agy workers; `(None, None)` otherwise."""
+    if getattr(agent, "protocol", None) != "agy":
+        return None, None
+    sl_path = SELF.parent / "claudesec-agy-statusline"
+    sl_script = None
+    if not setting_off(cfg.get("agy_secretary_statusline", True)) and sl_path.is_file():
+        with contextlib.suppress(OSError):
+            sl_script = sl_path.read_text(encoding="utf-8")
+    settings = agy_settings_dict(cfg, statusline_cmd=rpaths_preview["statusline_bin"] if sl_script else None)
+    return sl_script, (settings or None)
+
+
+def _remote_agy_extra_env(cfg, agent):
+    """Extra env vars for remote agy workers when local config overrides statusline defaults."""
+    if getattr(agent, "protocol", None) != "agy":
+        return None
+    raw = cfg.get("agy_ctx_warn_tokens")
+    if raw is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            val = max(0, int(raw))
+            if val != 200_000:
+                return {"CLAUDESEC_CTX_WARN_TOKENS": str(val)}
+    return None
+
+
+def agy_secretary_settings_file(cfg):
+    """Write session-scoped agy --settings JSON (statusLine + hideActiveItems + altScreenMode +
+    copyOnSelect) without touching the user's global ~/.gemini/antigravity-cli/settings.json.
+    Returns Path or None."""
+    sl = SELF.parent / "claudesec-agy-statusline"
+    settings = agy_settings_dict(cfg, statusline_cmd=sl if sl.exists() else None)
     if not settings:
         return None
     HOME.mkdir(parents=True, exist_ok=True)
@@ -5724,9 +5856,15 @@ def cmd_spawn(args):
     remote_ctx = None
     if remote_host is not None:
         bridge_token = ensure_bridge_token(HOME, name, rotate=True)
+        rpaths_preview = remote_worker_paths(remote_host.remote_home(), name)
+        sl_script, remote_agy_settings = _remote_agy_deploy_payload(cfg, rpaths_preview, agent)
+        deploy_kw = {"install_agy_hooks": (agent.protocol == "agy")}
+        if sl_script is not None:
+            deploy_kw["statusline_script"] = sl_script
+        if remote_agy_settings is not None:
+            deploy_kw["agy_settings"] = remote_agy_settings
         rpaths = deploy_remote_worker_files(
-            remote_host, name, initial, bridge_token,
-            install_agy_hooks=(agent.protocol == "agy"),
+            remote_host, name, initial, bridge_token, **deploy_kw
         )
         start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
         try:
@@ -5734,6 +5872,8 @@ def cmd_spawn(args):
                 "initial_md": rpaths["initial_md"],
                 "claudesec_bin": rpaths["claudesec_bin"],
                 "bridge_sock": rpaths["bridge_sock"],
+                **({"agy_settings": rpaths["agy_settings"]}
+                   if remote_agy_settings and rpaths.get("agy_settings") else {}),
             }
             d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
                                mode="discuss" if args.discuss else "task",
@@ -5744,7 +5884,9 @@ def cmd_spawn(args):
             host = remote_host
             target = None
             cmd = agent.spawn_command(name, model, d, cfg, remote=remote_ctx)
-            spawn_env = _merge_remote_worker_env(host_env, name, rpaths["bridge_sock"])
+            spawn_env = _merge_remote_worker_env(
+                host_env, name, rpaths["bridge_sock"], extra_env=_remote_agy_extra_env(cfg, agent)
+            )
             window = host.spawn(name, project, cmd, env=spawn_env).id
         except BaseException:
             stop_remote_bridge(HOME, name)
@@ -8299,9 +8441,15 @@ def cmd_wake(args):
         append_log(name, "task", "; ".join(filter(None, [moved, followed])) or f"now in {cwd}")
     if is_remote:
         bridge_token = ensure_bridge_token(HOME, name, rotate=True)
+        rpaths_preview = remote_worker_paths(remote_host.remote_home(), name)
+        sl_script, remote_agy_settings = _remote_agy_deploy_payload(cfg, rpaths_preview, agent)
+        deploy_kw = {"install_agy_hooks": (agent.protocol == "agy")}
+        if sl_script is not None:
+            deploy_kw["statusline_script"] = sl_script
+        if remote_agy_settings is not None:
+            deploy_kw["agy_settings"] = remote_agy_settings
         rpaths = deploy_remote_worker_files(
-            remote_host, name, initial, bridge_token,
-            install_agy_hooks=(agent.protocol == "agy"),
+            remote_host, name, initial, bridge_token, **deploy_kw
         )
         start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
         try:
@@ -8309,6 +8457,8 @@ def cmd_wake(args):
                 "initial_md": rpaths["initial_md"],
                 "claudesec_bin": rpaths["claudesec_bin"],
                 "bridge_sock": rpaths["bridge_sock"],
+                **({"agy_settings": rpaths["agy_settings"]}
+                   if remote_agy_settings and rpaths.get("agy_settings") else {}),
             }
             d = prepare_worker(name, cfg, initial, cwd, fresh_log=False, agent=agent, memory=w.get("memory"),
                                mode=w.get("mode") or "task", delegated=by_cmd,
@@ -8317,7 +8467,9 @@ def cmd_wake(args):
             set_effort(d, effort or w.get("effort"))
             cmd = agent.command(name, model, d, cfg, resume=None if fresh_text is not None else sid,
                                 prompt=not quiet, remote=remote_ctx)
-            spawn_env = _merge_remote_worker_env(host_env, name, rpaths["bridge_sock"])
+            spawn_env = _merge_remote_worker_env(
+                host_env, name, rpaths["bridge_sock"], extra_env=_remote_agy_extra_env(cfg, agent)
+            )
             window = remote_host.spawn(name, cwd, cmd, env=spawn_env).id
         except BaseException:
             stop_remote_bridge(HOME, name)
@@ -10008,10 +10160,13 @@ def cmd_discuss(args):
             reg["workers"][args.name]["mode"] = mode
         (worker_dir(args.name) / "mode").write_text(mode)  # for its plugins' claude_args, at its next wake
         append_log(args.name, "mode", mode)
-        if mode == "discuss" and w.get("window") in alive_windows():
-            arrange_worker_sidebar(w["window"], args.name)
-            tmux("select-window", "-t", w["window"], check=False)
-            tmux("select-pane", "-t", worker_pane(w), check=False)
+        if mode == "discuss":
+            if w.get("host"):
+                open_remote_view_tab(args.name, w, select=True)
+            elif w.get("window") in alive_windows():
+                arrange_worker_sidebar(w["window"], args.name)
+                tmux("select-window", "-t", w["window"], check=False)
+                tmux("select-pane", "-t", worker_pane(w), check=False)
     mode = read_registry()[1][args.name].get("mode") or "task"
     print(tr(f"{args.name}：{'讨论模式' if mode == 'discuss' else '任务模式'}",
              f"{args.name}: {'discussion' if mode == 'discuss' else 'task'} mode"))

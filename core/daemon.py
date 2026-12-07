@@ -447,7 +447,7 @@ def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
         for idx, rep in enumerate(reports):
             st = "done" if rep["type"] in ("DONE", "PROGRESS") else ("failed" if rep["type"] == "FAILED" else "in_progress")
             steps.append({"title": rep["did"][:100], "status": st, "kind": rep["type"], "index": idx + 1})
-        if reports[-1].get("next") and reports[-1]["type"] == "PROGRESS":
+        if reports[-1].get("next") and reports[-1]["type"] in ("PROGRESS", "WAITING"):
             steps.append({"title": reports[-1]["next"][:100], "status": "in_progress", "kind": "NEXT", "index": len(steps) + 1})
 
     return {

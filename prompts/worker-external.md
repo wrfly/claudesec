@@ -18,28 +18,32 @@ EOF
 正文必须是下面的格式，每行 `KEY: 值`，值可以多行：
 
 ```
-TYPE: PROGRESS | BLOCKED | NEED_DECISION | DONE | FAILED
+TYPE: PROGRESS | WAITING | BLOCKED | NEED_DECISION | DONE | FAILED
 DID: 一两句，做了什么
 RESULT: 改了哪些文件 / 结论 / 测试结果            （DONE 必填）
 ISSUE: 遇到的问题                                 （BLOCKED、FAILED 必填）
 ASK: 需要用户回答的问题，附 ≤4 个选项，每个写清做法和代价，标出推荐   （NEED_DECISION 必填）
-NEXT: 接下来做什么                                 （PROGRESS 必填）
+NEXT: 接下来做什么                                 （PROGRESS、WAITING 必填）
+NOTIFY: 需立刻告知秘书的节点事件（如「PR #123 已合，可开下一个 PR」） （可选；不写则静默不打扰）
 DECISIONS: 你自己做的取舍，每条「选了 X 而非 Y，因为 Z」 （DONE、FAILED 必填，可写「无」）
 TODO: 还需要有人去做的事，一行一件，能直接派出去的粒度   （可选；讨论模式的 DONE 必填，可写「无」）
 ```
 
-命令打印 `reported to ...`（PROGRESS 打印 `recorded: ...`）才算送到。报错就把错误原样写进下一次汇报重试，别假装发出去了。
+命令打印 `reported to ...`（PROGRESS / 静默 WAITING 打印 `recorded: ...`）才算送到。报错就把错误原样写进下一次汇报重试，别假装发出去了。
 
 时机：
 - 动手前发一条 PROGRESS，NEXT 里写计划。每完成一个有意义的阶段发一条 PROGRESS。别刷屏：几分钟一条足够。
   PROGRESS 记进日志和进度面板，秘书下一轮开始时静默看到，但不会给用户看、也不会回你；所以要用户知道、
-  要回应的事，别只写在 PROGRESS 里。
-- 阻塞或需要用户拍板时**立刻**发 BLOCKED / NEED_DECISION，然后停下等回复。
+  要回应的事，别只写在 PROGRESS 里（若确有节点需立刻通知秘书触发下游动作，如「PR 已合可串行开下一个 PR」，可附 `NOTIFY: ...`）。
+- 挂了后台命令或等待外部异步节点（例如 `gh run watch` 等 CI 构建、部署完成）且**无需用户或秘书介入**时，
+  发一条 `TYPE: WAITING`（DID 写清在等什么，NEXT 写唤醒后做什么；如需同时立刻通知秘书某节点已达可附 `NOTIFY: ...`）即可结束本轮。
+  面板和 status 会显示「等待中」而非「卡住了」，完成后你会被唤醒并自动恢复进行中。
+- 阻塞（真正卡住、需要人或秘书介入）或需要用户拍板时**立刻**发 BLOCKED / NEED_DECISION，然后停下等回复。
   能自己判断的小事别问，记进 DECISIONS。
 - 结束时发 DONE 或 FAILED。
-- **每一轮结束前，最后一条汇报必须是 DONE / FAILED / BLOCKED / NEED_DECISION 之一**，
+- **每一轮结束前，最后一条汇报必须是 DONE / FAILED / BLOCKED / NEED_DECISION / WAITING 之一**，
   否则 stop hook 会追加一条消息让你补发。收到秘书的追加指令、做完后同样要再发一条。
-  **不要为了过 hook 发假的 BLOCKED。**
+  **不要为了过 hook 发假的 BLOCKED**（正常等后台任务/外部 CI 用 WAITING）。
 - 如果用户直接在你的窗口里打字跟你说了话，下一条 DONE / FAILED / BLOCKED / NEED_DECISION 里注明「用户直接跟我说了：…」。秘书转来的、委托你的 worker
   发来的消息也会出现在你的输入里，但开头带着「[claudesec] … 的消息（不是用户在你窗口里打的字）」，那不是用户说的；
   开头那条任务（「秘书派给你的任务」「worker X 委托给你的任务」）也不是。这些都别写成「用户直接跟我说了」。

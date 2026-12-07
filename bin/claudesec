@@ -562,10 +562,14 @@ DEFAULT_CONFIG = {
     "language": None,                 # what the panes, status and queue say: "zh", "en"; None = see lang()
 }
 TERMINAL = {"DONE", "FAILED", "BLOCKED", "NEED_DECISION"}
+# Reports that legitimately end a turn: WAITING satisfies the stop hook and resumes to PROGRESS
+# on the next turn, without acting as a terminal result for `claudesec wait`, focus, or shelve.
+TURN_ENDED = TERMINAL | {"WAITING"}
 CURSOR_REPORT = "（通知）{} worker 的汇报，经通知通道送达，按普通汇报处理"
 CURSOR_REPORT_EN = "(a notice, not an error) {} worker report, come by the notice channel; handle it as an ordinary report"
-WAITING = {"BLOCKED", "NEED_DECISION", "WAITING_PERMISSION"}
-LABELS = {"WAITING_PERMISSION": "等你批权限", "API_ERROR": "API 出错"}  # English: STATUS_LOOK
+NEEDS_USER = {"BLOCKED", "NEED_DECISION", "WAITING_PERMISSION"}
+WAITING = NEEDS_USER  # backward-compatible alias; distinct from the "WAITING" worker status
+LABELS = {"WAITING_PERMISSION": "等你批权限", "API_ERROR": "API 出错", "WAITING": "等待中"}  # English: STATUS_LOOK
 
 
 def settled(status):
@@ -676,12 +680,21 @@ def parse_report(text):
 
 
 def unfinished_progress(name):
-    """The worker's last report when it is a PROGRESS, nothing final (DONE / FAILED / BLOCKED /
-    NEED_DECISION) after it; else None."""
+    """The worker's last report when it is a PROGRESS or WAITING, with nothing final (DONE / FAILED /
+    BLOCKED / NEED_DECISION) after it; else None."""
     for header, body in reversed(read_log(name)):
         if header.endswith("worker→secretary"):
-            return body if report_type(parse_report(body)) == "PROGRESS" else None
+            return body if report_type(parse_report(body)) in ("PROGRESS", "WAITING") else None
     return None
+
+
+def report_notify_text(r):
+    """Non-empty NOTIFY text when a PROGRESS/WAITING report asks to wake the secretary right away
+    (e.g. a milestone reached like a merged PR while continuing to wait on post-merge CI)."""
+    val = (r.get("NOTIFY") or "").strip()
+    if not val or val.lower() in ("no", "false", "none", "0", "n/a", "无", "否"):
+        return ""
+    return val
 
 
 def report_type(r):
@@ -1833,6 +1846,7 @@ STATUS_LOOK = {
     "FAILED": (1, "✗", ("失败了", "failed"), RED),
     "STARTING": (2, "▸", ("启动中", "starting"), CYAN),
     "PROGRESS": (2, "▸", ("进行中", "working"), GREEN),
+    "WAITING": (2, "◌", ("等待中", "waiting"), CYAN),
     "DONE": (3, "✓", ("做完了", "done"), DIM),
 }
 
@@ -2543,7 +2557,7 @@ def log_and_task_plan(name):
         if header.endswith("worker→secretary"):
             fields = parse_report(body)
             rtype = fields.get("TYPE", "").strip().upper()
-            if rtype == "PROGRESS" and fields.get("NEXT"):
+            if rtype in ("PROGRESS", "WAITING") and fields.get("NEXT"):
                 items = _split_next_steps(fields["NEXT"])
                 if items:
                     steps = [{"status": "in_progress" if i == 0 else "pending", "title": t}
@@ -5337,7 +5351,7 @@ def shelve_all(run_pid):
                 if not w or w["status"] == "SHELVED":
                     pending.discard(name)
                     continue
-                if worker_busy(name, w):
+                if worker_busy(name, w) or w.get("status") == "WAITING":
                     continue
                 err = quietly(cmd_shelve, name=name, note=None, as_name=None, force=False, by="exit",
                               place=places.get(name))
@@ -5656,6 +5670,8 @@ def agy_worker_addendum(name, claudesec_cmd=None):
         "它阻塞到你有下一条消息，打印出来就退出；agy 把输出交给你并叫醒你。挂一次就够，重复挂的会自己退出。"
         "处理完这一轮该做的之后**再挂一次**，否则下一条消息没人送。已读的不会重复给你：一轮正常结束后自动记成已读；"
         "那一轮因 API 错误中断的，会重新算未读、稍后再给一次。\n"
+        "挂了后台命令（如 `gh run watch` 等 CI）要结束本轮等它唤醒时，先发 `TYPE: WAITING`（不要发 `BLOCKED`），"
+        "同时确保 `claudesec watch` 也已挂起。\n"
         "消息开头写着来源（秘书转来的 / claudesec 系统消息 / 委托你的 worker），都**不是用户在你窗口里打的字**。\n"
     ).replace("{{CLAUDESEC}}", claudesec_cmd or hook_cmd())
 
@@ -7953,10 +7969,17 @@ def cmd_shelve(args):
         # for the secretary's exit (wake-all brings it back) or a model switch (woken at once).
         last = unfinished_progress(name)
         if last and not args.force and getattr(args, "by", "user") not in ("exit", "model"):
-            sys.exit(f"{name} isn't done: its last report is a PROGRESS, with no DONE / FAILED / BLOCKED / "
+            last_type = report_type(parse_report(last))
+            sys.exit(f"{name} isn't done: its last report is a {last_type}, with no DONE / FAILED / BLOCKED / "
                      f"NEED_DECISION after it, so shelving it now would leave that work hanging. Its last "
                      f"report:\n{cut(last, 1500)}\nAsk it to finish and report first, or pass --force if it "
                      f"should stop anyway. Not shelved.")
+        if w.get("status") == "WAITING" and not args.force and getattr(args, "by", "user") not in ("exit", "model"):
+            summary = w.get("last_summary") or w.get("task") or ""
+            detail = f" ({summary})" if summary else ""
+            sys.exit(f"{name} is waiting on a background task / external step{detail}, so shelving it now "
+                     f"would cut that wait short. Wait for it to finish, or pass --force if it should stop "
+                     f"anyway. Not shelved.")
         if is_external(w) and worker_busy(name, w) and not args.force:
             sys.exit(f"{name} is busy; shelving would cut it off mid-task. Wait for it, or pass --force")
         holder = None if (is_external(w) or is_remote) else live_holder(sid)
@@ -8699,7 +8722,7 @@ def print_workers(focus, workers):
         host_tag = f" [{w.get('host_alias') or w['host']}]" if w.get("host") else ""
         rows.append(("*" if name == focus else "", f"{name}{host_tag}", model,
                      status, age, usage_word(usage[name]), moneys[name],
-                     summary[:48], tr("← 是", "← yes") if w["status"] in WAITING else ""))
+                     summary[:48], tr("← 是", "← yes") if w["status"] in NEEDS_USER else ""))
     print_rows(rows)
     for line in wrong:
         print(line)
@@ -8726,7 +8749,16 @@ def cmd_peek(args):
     if not _worker_alive(w):
         sys.exit(f"{args.name} has no window (status {w['status']})")
     if is_external(w):
-        state = ("busy" if worker_busy(args.name, w) else "idle") if agent_running(w) else "no live agent"
+        if not agent_running(w):
+            state = "no live agent"
+        elif worker_busy(args.name, w):
+            state = "busy"
+        elif w.get("status") == "WAITING":
+            bgs = (agy_background_tasks(w.get("session"), since_iso=w.get("started_at"))
+                   if (agent_of(w).protocol == "agy" and not w.get("host")) else [])
+            state = tr(f"等待中（后台任务×{len(bgs)}）", f"waiting (bg tasks ×{len(bgs)})") if bgs else "waiting"
+        else:
+            state = "idle"
     else:
         holder = live_holder(w.get("session"))
         state = status_label(holder) if holder else "no live claude"
@@ -10193,15 +10225,17 @@ def hook_worker_send(name):
                 f"From now on send reports in Bash: `{how}`, the report, `EOF`.")}},
             ensure_ascii=False))
         return
-    if not str(inp.get("to", "")).startswith(config()["secretary_name"]) or typ != "PROGRESS":
+    if not str(inp.get("to", "")).startswith(config()["secretary_name"]) or typ not in ("PROGRESS", "WAITING"):
         return
+    if report_notify_text(r):
+        return  # milestone notification: let SendMessage deliver to the secretary immediately
     record_report(name, text)
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": tr(
-            f"[claudesec] 这条 PROGRESS 已经替你记下，秘书下一轮会看到，不要重发，接着干活。"
-            f"以后 PROGRESS 别用 SendMessage，在 Bash 里跑 `{how}` + 汇报原文 + `EOF`。",
-            f"[claudesec] This PROGRESS is recorded for you and the secretary sees it on its next turn: don't "
-            f"resend it, carry on. From now on send PROGRESS not with SendMessage but in Bash: `{how}`, "
+            f"[claudesec] 这条 {typ} 已经替你记下，秘书下一轮会看到，不要重发，接着干活。"
+            f"以后 {typ} 别用 SendMessage，在 Bash 里跑 `{how}` + 汇报原文 + `EOF`。",
+            f"[claudesec] This {typ} is recorded for you and the secretary sees it on its next turn: don't "
+            f"resend it, carry on. From now on send {typ} not with SendMessage but in Bash: `{how}`, "
             f"the report, `EOF`.")}},
         ensure_ascii=False))
 
@@ -10231,15 +10265,16 @@ def record_report(name, text):
             reg["focus"] = name
         discussion_over = w is not None and w.get("mode") == "discuss" and typ in ("DONE", "FAILED")
     (worker_dir(name) / "waiting-permission").unlink(missing_ok=True)
-    if typ in TERMINAL:
+    if typ in TURN_ENDED:
         (worker_dir(name) / "reported").write_text(typ)
     if typ == "DONE":
         (HOME / "stale-due").touch()  # what it was waiting on may be settled now; the sweep looks soon
-    if typ == "PROGRESS" and w is not None and not w.get("delegated_by"):
+    notify_now = bool(report_notify_text(r)) and secretary_alive()
+    if typ in ("PROGRESS", "WAITING") and w is not None and not w.get("delegated_by") and not notify_now:
         with open(HOME / PROGRESS_INBOX, "a") as f:
             f.write(json.dumps({"at": now(), "name": name, "text": text}, ensure_ascii=False) + "\n")
     after = worker_dir(name) / AFTER_REPORT
-    if typ in TERMINAL:
+    if typ in TURN_ENDED:
         after.write_text("reported")  # "idle" once that turn ends; see back_at_work
     else:
         after.unlink(missing_ok=True)
@@ -10289,6 +10324,8 @@ def report_digest(name, text, typ, r):
         lines.append("ASK: " + (r.get("ASK") or "").strip())  # a decision needs its options whole
     if typ in ("BLOCKED", "FAILED") and r.get("ISSUE"):
         lines.append("ISSUE: " + "\n".join((r.get("ISSUE") or "").strip().splitlines()[:8])[:1000])
+    if r.get("NOTIFY"):
+        lines.append("NOTIFY: " + "\n".join((r.get("NOTIFY") or "").strip().splitlines()[:4])[:500])
     if r.get("TODO"):
         lines.append("TODO: " + "\n".join((r.get("TODO") or "").strip().splitlines()[:8])[:1000])
     lines.append(tr(f"（全文 {len(text)} 字在 {path}；要看细节再读，别整段转给用户）",
@@ -10308,8 +10345,8 @@ def cmd_report(args):
     text = sys.stdin.read().strip() or sys.exit("empty report: pass it on stdin")
     w = read_registry()[1][args.name]
     if secretary_is_claude_code() and not is_external(w) and not w.get("delegated_by") \
-            and claude_model(w.get("model")) and report_type(parse_report(text)) != "PROGRESS":
-        sys.exit(f"NOT REPORTED: `report` takes only a PROGRESS from a Claude Code worker. Send a "
+            and claude_model(w.get("model")) and report_type(parse_report(text)) not in ("PROGRESS", "WAITING"):
+        sys.exit(f"NOT REPORTED: `report` takes only a PROGRESS or WAITING from a Claude Code worker. Send a "
                  f"{report_type(parse_report(text))} with SendMessage(to: \"{config()['secretary_name']}\").")
     # Cursor's and agy's subagents inherit the worker's environment and rules, and may try to send
     # reports of their own. Only the worker's counts: a subagent's DONE ends the delegator's
@@ -10330,6 +10367,7 @@ def cmd_report(args):
             router_breaker().record_success(w.get("agent") or "claude", w.get("model"))
     repeat_done = no_new_done(args.name, text, typ)  # before recording: the log's last is the previous report
     record_report(args.name, text)
+    notify_msg = report_notify_text(r)
     boss = read_registry()[1][args.name].get("delegated_by")
     if boss:
         # Straight back to the delegator, whose `claudesec wait` reads it off the log. The
@@ -10339,9 +10377,14 @@ def cmd_report(args):
             receipt(tr(f"{args.name}（为 {boss}）{typ}：{why}", f"{args.name} (for {boss}) {typ}: {why}"))
         if typ == "DONE":
             (worker_dir(args.name) / "finish").write_text(now())  # archived and closed when the turn ends
-        print(f"reported to {boss}")
-    elif typ == "PROGRESS":  # not to wake the secretary for: it reads them at its next turn
+        if typ in TERMINAL:
+            print(f"reported to {boss}")
+        else:
+            print(f"recorded: {typ} (not final for {boss})")
+    elif typ == "PROGRESS" and not notify_msg:  # not to wake the secretary for: it reads them at its next turn
         print("recorded: the secretary sees this PROGRESS on its next turn, without the user being shown it")
+    elif typ == "WAITING" and not notify_msg:  # silent wait: visible in status/dashboard, read on next turn
+        print("recorded: status set to WAITING; the secretary sees it in status/dashboard and on its next turn")
     elif repeat_done:
         append_log(args.name, "duplicate", tr("上一条最终汇报之后的「无新增」DONE，不叫醒秘书",
                                               "a 'no new changes' DONE after an earlier final report; secretary not woken"))
@@ -10991,18 +11034,40 @@ def hook_agent_stop(protocol):
             w = dict(w)
     marker = d / "reported"
     nobody = not w.get("delegated_by") and not secretary_alive()
+    bg_tasks = []
+    if proto.protocol == "agy" and status == "completed" and not marker.exists():
+        bg_tasks = agy_payload_background_tasks(data)
+        if not bg_tasks and not w.get("host"):
+            bg_tasks = agy_background_tasks(conv or w.get("session"), since_iso=w.get("started_at"))
+    bg_waiting = bool(bg_tasks)
+    if bg_waiting and w.get("mode") != "discuss":
+        # Active non-watch background task (e.g. `gh run watch` for CI): let the turn end without
+        # forcing a fake BLOCKED report, and reflect WAITING in registry/status/dashboard.
+        with registry() as reg:
+            rw = reg["workers"].get(name)
+            if rw is not None and rw["status"] in ("STARTING", "PROGRESS"):
+                rw["status"] = "WAITING"
+                rw["last_report_at"] = now()
+                if not rw.get("last_summary"):
+                    rw["last_summary"] = tr(f"等待后台任务：{bg_tasks[0][:120]}",
+                                            f"waiting on background task: {bg_tasks[0][:120]}")
+                w = dict(rw)
+        (d / AFTER_REPORT).write_text("idle")
     if status == "completed" and w.get("mode") != "discuss" and not nobody and not marker.exists() \
-            and nagged < proto.nags:
+            and not bg_waiting and nagged < proto.nags:
         return reply(proto.stop_reply(
             tr(f"结束本轮前必须用 shell 执行 `{SELF} report {name}`（stdin 传入汇报正文）给秘书发一条汇报，"
-               "TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算），格式见规则里的「汇报」。"
+               "TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）；"
+               "若只是挂了后台命令/在等外部 CI 等异步节点完成且无需秘书介入，发 TYPE: WAITING（不要发假的 BLOCKED），"
+               "格式见规则里的「汇报」。"
                + ("" if w.get("delegated_by") else "若用户刚在你的窗口直接打字跟你说过话，汇报里注明。"),
                f"Before ending this turn, run `{SELF} report {name}` in a shell (the report on stdin) to send the "
                "secretary a report whose TYPE is DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count); "
-               "the format is under \"Reporting\" in your rules."
+               "if you are waiting on a background command or external async step (like CI) with no intervention "
+               "needed, send TYPE: WAITING instead of a fake BLOCKED; the format is under \"Reporting\" in your rules."
                + ("" if w.get("delegated_by") else " If the user just typed to you in your window, say so in the report."))))
-    # Reported, aborted by the user, a discussion turn, nobody to tell, or asked enough times.
-    if not marker.exists():
+    # Reported, waiting on background task, aborted by the user, a discussion turn, nobody to tell, or asked enough times.
+    if not marker.exists() and not bg_waiting:
         (d / "ended-unreported").write_text(now())
         if status == "completed" and nagged >= proto.nags and not nobody and not w.get("delegated_by") \
                 and w.get("mode") != "discuss":  # a delegator's wait reports it
@@ -11010,16 +11075,20 @@ def hook_agent_stop(protocol):
                            f"{agent.label} worker {name} stopped without reporting after {proto.nags} reminder(s); "
                            f"have a look with `claudesec peek {name}`."))
     # Stop Hook missed-watch self-heal for agy workers (design.md §1.2.2): if the turn ended
-    # normally after reporting, is not in discuss mode, has not been nudged yet, and forgot to
-    # re-arm `claudesec watch`, ask it to arm the watch in 0s instead of waiting 2 min for rescue.
+    # normally after reporting (or while waiting on a background task), is not in discuss mode,
+    # has not been nudged yet, and forgot to re-arm `claudesec watch`, ask it to arm the watch
+    # in 0s instead of waiting 2 min for rescue.
     if (proto.protocol == "agy" and status == "completed" and w.get("mode") != "discuss"
-            and marker.exists() and not (d / "finish").exists() and nagged == 0
+            and (marker.exists() or bg_waiting) and not (d / "finish").exists() and nagged == 0
             and agy_worker_events() and agy_worker_watch_rules(name)
             and config().get("watch_stop_heal", True) and not watcher_armed(name)):
         return reply(proto.stop_reply(
             tr(f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），不用输出多余文字。",
                f"Before ending this turn, arm `{SELF} watch` as a background command (do not wait for it); "
                "no extra text needed.")))
+    after = d / AFTER_REPORT
+    if after.exists():
+        after.write_text("idle")
     marker.unlink(missing_ok=True)
     idle()
     if (d / "finish").exists() and status == "completed":
@@ -11057,17 +11126,23 @@ def hook_worker_stop(name):
         return
     if w.get("delegated_by") or not claude_model(w.get("model")):
         reason = tr(f"结束本轮前必须用 shell 执行 `{SELF} report {name}`（stdin 传入汇报正文）发一条汇报，"
-                    "TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算），格式见规则里的「汇报」。",
+                    "TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）；"
+                    "若在等后台命令或外部 CI 等异步节点且无需秘书介入，发 TYPE: WAITING（不要发假的 BLOCKED），"
+                    "格式见规则里的「汇报」。",
                     f"Before ending this turn, run `{SELF} report {name}` in a shell (the report on stdin) to send "
                     "a report whose TYPE is DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count); "
-                    "the format is under \"Reporting\" in your rules.")
+                    "if you are waiting on a background command or external async step (like CI) with no intervention "
+                    "needed, send TYPE: WAITING instead of a fake BLOCKED; the format is under \"Reporting\" in your rules.")
     else:
         sec = config()["secretary_name"]
         reason = tr(f"结束本轮前必须用 SendMessage(to: \"{sec}\") 发一条汇报，TYPE 为 "
-                    "DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）。"
+                    "DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）；"
+                    f"若在等外部 CI 等异步节点且无需秘书介入，在 Bash 里跑 `{SELF} report {name}` 发 TYPE: WAITING（不要发假的 BLOCKED）。"
                     "若用户刚在你的窗口直接跟你说过话，汇报里注明。",
                     f"Before ending this turn, send a report with SendMessage(to: \"{sec}\") whose TYPE is "
-                    "DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count). "
+                    "DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count); "
+                    f"if you are waiting on an external async step (like CI) with no intervention needed, "
+                    f"run `{SELF} report {name}` with TYPE: WAITING instead of a fake BLOCKED. "
                     "If the user just talked to you in your window, say so in the report.")
     print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
 
@@ -11365,9 +11440,11 @@ def take_progress():
     lines = []
     for e in entries:
         r = parse_report(str(e.get("text", "")))
+        typ = report_type(r)
         parts = [r.get(k, "").replace("\n", " ") for k in ("DID", "NEXT")]
         body = tr("；下一步：", "; next: ").join(p for p in parts if p) or str(e.get("text", "")).replace("\n", " ")
-        lines.append(f"- [{e.get('name')} {str(e.get('at', ''))[11:16]}] {body[:300]}")
+        tag = tr("（等待中）", "(waiting) ") if typ == "WAITING" else ""
+        lines.append(f"- [{e.get('name')} {str(e.get('at', ''))[11:16]}] {tag}{body[:300]}")
     if len(lines) > PROGRESS_KEEP:
         lines = [tr(f"- （更早的 {len(lines) - PROGRESS_KEEP} 条略，见 `claudesec log 名字`）",
                     f"- ({len(lines) - PROGRESS_KEEP} earlier ones left out; see `claudesec log NAME`)"),
@@ -11987,12 +12064,15 @@ def back_at_work(name, new_turn=False):
     marker.unlink(missing_ok=True)
     with registry() as reg:
         w = reg["workers"].get(name)
-        if w is None or w["status"] not in TERMINAL:
+        if w is None or w["status"] not in TURN_ENDED:
             return
         was, old = w["status"], " ".join((w.get("last_summary") or "").split())
         if was in ("NEED_DECISION", "BLOCKED"):
             summary = old if old.startswith(("已答，在处理", "answered, working")) else \
                 tr(f"收到回复，在处理：{old}", f"got an answer, working on it: {old}")
+        elif was == "WAITING":
+            summary = tr(f"等待结束，继续处理：{old}", f"resumed after waiting: {old}") if old else \
+                tr("等待结束，继续处理", "resumed after waiting")
         else:
             summary = tr(f"在做新的一轮（上次 {was}：{old}）", f"on a new turn (last {was}: {old})")
         w.update(status="PROGRESS", pending_ask=None, last_summary=summary[:200])

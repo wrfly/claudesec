@@ -1002,9 +1002,9 @@ class AgyUsageQuotaAndCost(AgyBase):
                 self.assertIn("ctx 22%", lines[0])
                 self.assertIn("⛁ 90%", lines[0])
                 self.assertNotIn("task", lines[0])  # secretary watch task subtracted out
-                # Line 2: 5h/7d quota bars (used = 1 - remaining) + cumulative tokens + cost ($0.885 -> $0.89)
-                self.assertIn("5h ▰▰▰▰▰▱▱▱ 58% ⟳30m", lines[1])
-                self.assertIn("7d ▰▰▱▱▱▱▱▱ 29%", lines[1])
+                # Line 2: 5h/7d quota bars (remaining, agy native) + cumulative tokens + cost ($0.885 -> $0.89)
+                self.assertIn("5h ▰▰▰▱▱▱▱▱ 42% ⟳30m", lines[1])
+                self.assertIn("7d ▰▰▰▰▰▰▱▱ 71%", lines[1])
                 self.assertIn("↑100k ↓30k ⛁900k", lines[1])
                 self.assertIn("$0.89", lines[1])
 
@@ -1017,8 +1017,8 @@ class AgyUsageQuotaAndCost(AgyBase):
                 self.assertEqual(len(l87), 2, r87.stdout)
                 self.assertIn("ctx 22%", l87[0])
                 self.assertIn("⛁ 90%", l87[0])
-                self.assertIn("58% ⟳30m", l87[1])
-                self.assertIn("29%", l87[1])
+                self.assertIn("42% ⟳30m", l87[1])
+                self.assertIn("71%", l87[1])
                 self.assertIn("↑100k ↓30k ⛁900k", l87[1])
                 self.assertIn("$0.89", l87[1])
 
@@ -1036,8 +1036,8 @@ class AgyUsageQuotaAndCost(AgyBase):
                 l3 = r3.stdout.splitlines()
                 self.assertEqual(len(l3), 2, r3.stdout)
                 self.assertIn("⛁ 90%", l3[0])
-                self.assertIn("5h 58% ⟳30m", l3[1])
-                self.assertIn("7d 29%", l3[1])
+                self.assertIn("5h 42% ⟳30m", l3[1])
+                self.assertIn("7d 71%", l3[1])
                 self.assertIn("$1.66", l3[1])
 
                 # Worker mode checks workers/<name>/events-watch.lock (NOT secretary's lock)
@@ -1059,8 +1059,8 @@ class AgyUsageQuotaAndCost(AgyBase):
                 rw1 = subprocess.run([str(sl_bin)], input=json.dumps(worker_payload),
                                      capture_output=True, text=True, env=worker_env)
                 self.assertIn("1 task", rw1.stdout)
-                self.assertIn("35%", rw1.stdout)
-                self.assertIn("20%", rw1.stdout)
+                self.assertIn("65%", rw1.stdout)
+                self.assertIn("80%", rw1.stdout)
                 # With worker's own watch lock held, task_count=1 IS subtracted
                 w_lock = self.home / "workers" / "w1" / "events-watch.lock"
                 w_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -1076,7 +1076,11 @@ class AgyUsageQuotaAndCost(AgyBase):
             finally:
                 fcntl.flock(lf, fcntl.LOCK_UN)
 
-    def test_agy_statusline_quota_used_pct_edges_and_color_thresholds(self):
+    def test_statusline_claude_ctx_used_vs_agy_quota_remaining(self):
+        """Claude's bottom bar is native and shows context used %. This script is agy-only:
+        `ctx` keeps that used reading, while 5h/7d quota shows remaining (agy native).
+        Remaining alerts when the number is low: >=40 green, >=15 yellow, <15 red.
+        100% remaining must stay green; 0% and 10% remaining are red."""
         sl_bin = Path(__file__).resolve().parent.parent / "bin" / "claudesec-agy-statusline"
         color_env = {
             **{k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK")},
@@ -1084,7 +1088,7 @@ class AgyUsageQuotaAndCost(AgyBase):
             "CLAUDESEC_HOME": str(self.home),
         }
 
-        def run_case(rem_5h, rem_7d):
+        def run_case(rem_5h, rem_7d, used_ctx=None):
             payload = {
                 "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon"},
                 "terminal_width": 140,
@@ -1093,29 +1097,49 @@ class AgyUsageQuotaAndCost(AgyBase):
                     "gemini-weekly": {"remaining_fraction": rem_7d, "reset_in_seconds": 500_000},
                 },
             }
+            if used_ctx is not None:
+                payload["context_window"] = {"used_percentage": used_ctx}
             r = subprocess.run([str(sl_bin)], input=json.dumps(payload),
                                capture_output=True, text=True, env=color_env)
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout
 
-        # 0% used (remaining=1.0 -> green, empty bar) and 100% used (remaining=0.0 -> red, full bar)
-        out_edges = run_case(1.0, 0.0)
-        self.assertIn("\033[2m▱▱▱▱▱▱▱▱\033[0m \033[32m0%\033[0m", out_edges)
-        self.assertIn("\033[31m▰▰▰▰▰▰▰▰\033[0m\033[2m\033[0m \033[31m100%\033[0m", out_edges)
+        # ctx stays used (Claude's reading): 10% used is "ctx 10%", not the 90% left in the window.
+        # Quota on the same line pair stays remaining: 90% and 100% left, both green and full-ish.
+        out_used_ctx = run_case(0.90, 1.0, used_ctx=10)
+        lines = out_used_ctx.splitlines()
+        self.assertEqual(len(lines), 2, out_used_ctx)
+        self.assertIn("ctx ", lines[0])
+        self.assertIn("\033[32m10%\033[0m", lines[0])
+        self.assertNotIn("90%", lines[0])
+        self.assertIn("\033[32m▰▰▰▰▰▰▰\033[0m\033[2m▱\033[0m \033[32m90%\033[0m", lines[1])
+        self.assertIn("\033[32m▰▰▰▰▰▰▰▰\033[0m\033[2m\033[0m \033[32m100%\033[0m", lines[1])
 
-        # Out-of-bounds remaining_fraction clamped to 0..100%
+        # 0% remaining (red, empty bar) and 100% remaining (green, full bar). Not the used-scale colors.
+        out_edges = run_case(0.0, 1.0)
+        self.assertIn("\033[2m▱▱▱▱▱▱▱▱\033[0m \033[31m0%\033[0m", out_edges)
+        self.assertNotIn("\033[32m0%\033[0m", out_edges)
+        self.assertIn("\033[32m▰▰▰▰▰▰▰▰\033[0m\033[2m\033[0m \033[32m100%\033[0m", out_edges)
+        self.assertNotIn("\033[31m100%\033[0m", out_edges)
+
+        # 10% remaining is under the 15% line: red, one cell of an 8-cell bar.
+        out_10 = run_case(0.10, 0.10)
+        self.assertEqual(out_10.count("\033[31m▰\033[0m\033[2m▱▱▱▱▱▱▱\033[0m \033[31m10%\033[0m"), 2)
+
+        # Out-of-bounds remaining_fraction clamped to 0..100% remaining (not inverted to used).
         out_clamped = run_case(1.25, -0.2)
-        self.assertIn("\033[32m0%\033[0m", out_clamped)
-        self.assertIn("\033[31m100%\033[0m", out_clamped)
+        self.assertIn("\033[32m100%\033[0m", out_clamped)
+        self.assertIn("\033[31m0%\033[0m", out_clamped)
+        self.assertNotIn("\033[31m100%\033[0m", out_clamped)
+        self.assertNotIn("\033[32m0%\033[0m", out_clamped)
 
-        # Color thresholds aligned with statusline: <60 green (32), 60..84 yellow (33), >=85 red (31)
-        out_59_60 = run_case(0.41, 0.40)  # 59% used (green), 60% used (yellow)
-        self.assertIn("\033[32m▰▰▰▰▰\033[0m\033[2m▱▱▱\033[0m \033[32m59%\033[0m", out_59_60)
-        self.assertIn("\033[33m▰▰▰▰▰\033[0m\033[2m▱▱▱\033[0m \033[33m60%\033[0m", out_59_60)
-
-        out_84_85 = run_case(0.16, 0.15)  # 84% used (yellow), 85% used (red)
-        self.assertIn("\033[33m▰▰▰▰▰▰▰\033[0m\033[2m▱\033[0m \033[33m84%\033[0m", out_84_85)
-        self.assertIn("\033[31m▰▰▰▰▰▰▰\033[0m\033[2m▱\033[0m \033[31m85%\033[0m", out_84_85)
+        # Threshold edges: 40 remaining green, 39 yellow; 15 yellow, 14 red.
+        out_40_39 = run_case(0.40, 0.39)
+        self.assertIn("\033[32m▰▰▰\033[0m\033[2m▱▱▱▱▱\033[0m \033[32m40%\033[0m", out_40_39)
+        self.assertIn("\033[33m▰▰▰\033[0m\033[2m▱▱▱▱▱\033[0m \033[33m39%\033[0m", out_40_39)
+        out_15_14 = run_case(0.15, 0.14)
+        self.assertIn("\033[33m▰\033[0m\033[2m▱▱▱▱▱▱▱\033[0m \033[33m15%\033[0m", out_15_14)
+        self.assertIn("\033[31m▰\033[0m\033[2m▱▱▱▱▱▱▱\033[0m \033[31m14%\033[0m", out_15_14)
 
     def test_agy_screen_up_and_confirm_resume_with_two_line_statusline(self):
         running_screen = (

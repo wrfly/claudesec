@@ -198,7 +198,7 @@ tmux pane id，`SendMessage` 可互发。
 
 ```
 <repo>/bin/claudesec            python3 单文件：秘书用的命令 + 全部 hook 逻辑
-<repo>/prompts/secretary.md  秘书宪法（--append-system-prompt-file 追加到默认系统提示）
+<repo>/prompts/secretary.md  秘书工作手册（--append-system-prompt-file 追加到默认系统提示）
 <repo>/prompts/worker.md     worker 规则，{{NAME}} {{SECRETARY}} 在 spawn 时替换
 <repo>/install.sh            只做一件事：软链 bin/claudesec 到 ~/.local/bin
 ~/.claudesec/                     状态目录（CLAUDESEC_HOME 可改）
@@ -411,10 +411,10 @@ subagent 完成的任务没有第三层，所以 subagent 的返回值要秘书�
 | 层 | 内容 | 机制 | 审批 |
 |---|---|---|---|
 | **经验** | 事实、偏好、别名（「用户说 perf 指性能那个 worker」） | Claude Code 自带 memory：纠错即写一条 feedback memory，下次会话自动加载 | 不需要 |
-| **宪法** | `secretary.md` 的规则 | 秘书在 `~/.claudesec/lessons.md` 攒教训，不自己改宪法；三天一次（hook 在满三天后用户第一次发消息时提示，或用户说「复盘」）跑 `claudesec review`，开一个当天的复盘 worker 归类、提 diff（同时提出删什么）；用户点头后落盘，下次启动生效。对谁都适用的约定进宪法跟着 repo 走，机器/项目专属的留在 memory | 用户看 diff |
+| **工作手册** | `secretary.md` 的规则 | 秘书在 `~/.claudesec/lessons.md` 攒教训，不自己改工作手册；三天一次（hook 在满三天后用户第一次发消息时提示，或用户说「复盘」）跑 `claudesec review`，开一个当天的复盘 worker 归类、提 diff（同时提出删什么）；用户点头后落盘，下次启动生效。对谁都适用的约定进工作手册跟着 repo 走，机器/项目专属的留在 memory | 用户看 diff |
 | **铁律** | 2.5 节四条 | 永不自改 | — |
 
-为什么宪法层要门槛和审批：
+为什么工作手册层要门槛和审批：
 - 漂移：规则只加不减会撑爆秘书自己的上下文——正是最防的事。所以提 diff 时必须同时提议删掉什么
 - 过拟合：纠正一次就写「从此所有 X 都给 B」
 - 没有回归测试：改坏了自己没人发现
@@ -432,7 +432,7 @@ subagent 完成的任务没有第三层，所以 subagent 的返回值要秘书�
   复盘用不到昨天的上下文，长期 worker 会把每天的复盘都背在上下文里。
 - 记忆（经验层）直接整理落盘。`claudesec review` 派 worker 前自己把目录拷到 `~/.claudesec/reviews/<日期>-memory-before/`，
   并把秘书的 memory 目录设成这个 worker 的 auto memory 目录（`autoMemoryDirectory`），改记忆不弹框（见下「memory 不弹框」）。
-- 宪法层只出 diff：分支 `review/<日期>` 不 push，`git diff origin/main` 存到 `~/.claudesec/reviews/<日期>.diff`，
+- 工作手册层只出 diff：分支 `review/<日期>` 不 push，`git diff origin/main` 存到 `~/.claudesec/reviews/<日期>.diff`，
   NEED_DECISION 一行一处改动，进秘书的决策队列；用户决定后 worker 自己 rebase、push，把教训移到「已处理」。
 
 ### 3.4 数据流
@@ -672,7 +672,7 @@ Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude C
 需要多次交互 → ttadk + Claude Code + deepseek-v4.1-flash（`spawn_agent`/`spawn_model` = `ttadk`/`deepseek-v4.1-flash`，
 `ttadk_worker_model` = `deepseek-v4.1-flash`，不再默认 gpt-6.1-sol 的 Codex）；ttadk 没 token → 普通 Claude Code + sonnet-5.5
 （`worker_model` = `claude-sonnet-5-5`）。`spawn_default_agent` 里配置的 agent 在这台机器上不可用时退回普通 Claude Code，
-不至于因默认值变化把没装 ttadk 的机器卡住。秘书的宪法「派活」一节写的是同样三条，ferry 作为可选的一家。
+不至于因默认值变化把没装 ttadk 的机器卡住。秘书的工作手册「派活」一节写的是同样三条，ferry 作为可选的一家。
 
 已验证：单测（`agents/ferry.py` 的命令、settings env、模型判定、spawn/wake 路由、`--model ferry`）；本机真开了一个
 `claude-deepseek-v4-1-flash` 的 ferry worker，收到它的汇报后关掉。
@@ -912,8 +912,8 @@ headless Chrome（各约 750MB，记为「可能」），rcqueue 在跑所以它
      和 `Stop` 用 `agy_settle_user_step()` 把随后出现的相符步号补记下来，下一轮 watch 就不会把这次落盘当成用户又来了一句（rvp16）。
   两者都没法判断时（老版本 agy、transcript 还没落盘、同一句且步号未落盘）保守判「不是用户发言」：宁可少重置一次，
   也不误重置。`user-turn`（能否弹选择框）用同一个判断。
-- 「别打扰我」：`claudesec dnd on` 写 `dnd`，有它就不叫；`dnd off` 删掉。以前「别打扰我」只是宪法里的一句，没有状态。
-- 提醒是一条「[闲置]」告警，经告警监听叫醒秘书；那一轮不是用户开的，选择框会被拒，所以宪法写明用文字问。
+- 「别打扰我」：`claudesec dnd on` 写 `dnd`，有它就不叫；`dnd off` 删掉。以前「别打扰我」只是工作手册里的一句，没有状态。
+- 提醒是一条「[闲置]」告警，经告警监听叫醒秘书；那一轮不是用户开的，选择框会被拒，所以工作手册写明用文字问。
 
 已验证（单测 tests/test_idle.py）：闲置不够不叫、够了叫一次且不重复、退避到 15 分钟、三次后停、用户说话重置、新条目重置、
 忙着 / 没在跑不叫、只有搁置不叫、dnd、`idle_ask_minutes: []`。agy 秘书下（tests/test_agy_events.py 的 IdleBackoff）：

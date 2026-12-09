@@ -142,7 +142,7 @@ What you occasionally do:
 - If it forwarded something to the wrong worker, say "that wasn't for A, it was for B".
 - It asks one thing at a time; what you have no time for, it keeps for later.
 - The first time you talk to it on a day three or more days after its last review, it runs one (`claudesec review`): it tidies its memory,
-  turns the lessons it collected into a constitution diff, and asks you about it as one decision, yes or no.
+  turns the lessons it collected into a work manual diff, and asks you about it as one decision, yes or no.
   Say "review" to have one right away.
 
 When you exit the secretary (`/exit`, or just close the window), claudesec puts all workers away and leaves
@@ -156,7 +156,7 @@ once it stops". Adopting restarts that session in its window, with its conversat
 
 ## Taking it to another machine
 
-What's in the repo applies to anyone: `prompts/secretary.md` (the secretary's constitution, including the
+What's in the repo applies to anyone: `prompts/secretary.md` (the secretary's work manual, including the
 conventions settled in reviews), and `prompts/worker.md`.
 
 These are not in the repo:

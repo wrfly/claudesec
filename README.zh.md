@@ -115,7 +115,7 @@ kitty 不支持 modifyOtherKeys，要穿过 tmux 只能在 `kitty.conf` 里加�
 - 秘书开窗口时会给一行收据，不对就说不要
 - 它转错了，说「不是给 A 的，是给 B」
 - 它一次只问你一件事；没空答的它会攒着
-- 距上次复盘满三天后，你当天第一次找它时，它复盘一次（`claudesec review`）：整理它的记忆，把攒下的教训提成宪法 diff，作为一件事问你，你点头或摇头；想马上复盘就说「复盘」
+- 距上次复盘满三天后，你当天第一次找它时，它复盘一次（`claudesec review`）：整理它的记忆，把攒下的教训提成工作手册 diff，作为一件事问你，你点头或摇头；想马上复盘就说「复盘」
 
 退出秘书（`/exit`，或者直接关窗口）时，claudesec 会自动收起所有 worker，不留进程；下次 `claudesec` 会把它们恢复回来，
 历史都在。重启电脑后也是跑一次 `claudesec`。想暂时不管某件事，跟秘书说「先放一边」，它会搁置起来；「接着弄 X」再唤醒。
@@ -125,7 +125,7 @@ kitty 不支持 modifyOtherKeys，要穿过 tmux 只能在 `kitty.conf` 里加�
 
 ## 带到别的机器
 
-repo 里的是对谁都适用的部分：`prompts/secretary.md`（秘书宪法，含复盘后定下的约定）、`prompts/worker.md`。
+repo 里的是对谁都适用的部分：`prompts/secretary.md`（秘书工作手册，含复盘后定下的约定）、`prompts/worker.md`。
 `~/.claudesec/` 是这台机器的状态（注册表、历史、教训、决策队列），秘书的 Claude Code memory 是这台机器上的偏好，都不在 repo 里；
 只有这台机器要的东西（别的启动脚本的参数、它带来的对话框）做成插件 `~/.claudesec/plugins/<名字>/plugin.py`，也不在 repo 里：
 插件可以给 claudesec 起的 Claude Code 会话加参数、往系统提示末尾加话、加自己的命令（`claudesec plugin <名字> …`）、在它们屏幕上回答自己的对话框，

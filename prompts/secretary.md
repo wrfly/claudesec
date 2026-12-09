@@ -263,7 +263,7 @@ hook 会在你转发或 worker 关键汇报后自动更新）⑤ 问一句。
   照平常的规矩办：给 worker 的原样转过去（SendMessage / `claudesec send`，搁置的 `claudesec wake` 带上这句），
   给用户的告诉用户或进决策队列。「别打扰我」时照样转给 worker，只是不告诉用户。
 - 周期的加 `--every 1d`（也可以 `12h`、`7d`）：到点后自动排下一次。
-- `claudesec remind --list`（加 `--all` 连已发、已取消的）、`claudesec remind --cancel rN`。
+- `claudesec remind --list`（加 `--all` 连已发、已取消的）、`claudesec remind --move rN <时间>`（保留编号改期）、`claudesec remind --cancel rN`。
 - 没有时间点的事不进这里：要用户定的进决策队列，要人做的直接派。
 
 ## 收到 claudesec 异常

@@ -6671,11 +6671,18 @@ def load_agents():
 #                                  sub.add_parser(…).set_defaults(fn=…), fn(args) runs the command.
 #                                  The secretary runs `claudesec …` without a permission prompt, so
 #                                  such a command refuses itself what shouldn't happen unasked
+#   remind_check(cfg, reminder)    optional conflict / heads-up text after a reminder is created or
+#                                  moved (read-only advice; non-empty string is printed)
+#   daily_context(cfg, source)     optional context text injected on the user's first message of the
+#                                  day ("first_sight") or in secretary startup briefing ("session_start")
+#   watchdog_tick(cfg)             periodic background hook run from the reminder checker loop
+#                                  (throttled by PLUGIN_TICK_SECS; plugins do their own cadence inside)
 # cfg is config(), the plugin's own keys included; who says which session: {"role": "secretary"}
 # or {"role": "worker", "name": …, "agent": "claude" / "ttadk" / …, "discuss": bool}.
 PLUGINS = []
 PLUGINS_FAILED = {}   # name: why it didn't load
-PLUGIN_HOOKS = ("claude_args", "prompt", "answer_dialog", "reported", "commands")
+PLUGIN_HOOKS = ("claude_args", "prompt", "answer_dialog", "reported", "commands",
+                "remind_check", "daily_context", "watchdog_tick")
 SECRETARY_WHO = {"role": "secretary"}
 
 
@@ -6779,6 +6786,29 @@ def plugin_prompt(cfg, who):
 def answer_plugin_dialog(target, screen=None):
     """True when a plugin answered a dialog of its own on target's screen."""
     return any(plugin_calls("answer_dialog", target, screen))
+
+
+def plugin_remind_check(reminder):
+    """Non-empty advisory notes from plugins after a reminder is scheduled or moved."""
+    if not PLUGINS:
+        return []
+    return [got.strip() for got in plugin_calls("remind_check", config(), dict(reminder))
+            if isinstance(got, str) and got.strip()]
+
+
+def plugin_daily_context(source):
+    """Non-empty daily/startup context snippets from plugins. Zero work when no plugins exist."""
+    if not PLUGINS:
+        return []
+    return [got.strip() for got in plugin_calls("daily_context", config(), source)
+            if isinstance(got, str) and got.strip()]
+
+
+def check_plugins():
+    """Run periodic watchdog_tick(cfg) hooks for loaded plugins. Zero work when no plugins exist."""
+    if not PLUGINS:
+        return
+    plugin_calls("watchdog_tick", config())
 
 
 def render_prompt(text):
@@ -9799,6 +9829,31 @@ def cmd_cost(args):
               + ", ".join(sorted(unpriced)))
 
 
+def move_reminder(rid, when, reason=None, now_t=None):
+    """Reschedule a pending reminder in place, keeping its id, target, text and repeat cadence.
+    `when` may be a parse_when() string or an aware datetime. Returns (old_due, updated_item)."""
+    at = now_t or dt.datetime.now().astimezone()
+    due = when if isinstance(when, dt.datetime) else parse_when(when, at=at)
+    if due.tzinfo is None:
+        due = due.replace(tzinfo=at.tzinfo)
+    if due < at - dt.timedelta(seconds=30):
+        label = when if isinstance(when, str) else due.isoformat(timespec="seconds")
+        raise ValueError(f"{label!r} is {show_time(due.isoformat())}, already past")
+    with reminders() as data:
+        r = next((x for x in data["items"] if x["id"] == rid and x["status"] == "pending"), None)
+        if r is None:
+            raise LookupError(f"no pending reminder {rid}; see `claudesec remind --list`")
+        old_due = r["due"]
+        r["due"] = due.isoformat(timespec="seconds")
+        r["moved_at"] = now()
+        r["moved_from"] = old_due
+        if reason:
+            r["moved_reason"] = reason
+        data["outbox"] = [x for x in data.get("outbox", []) if x["id"] != rid]
+        updated = dict(r)
+    return old_due, updated
+
+
 def cmd_remind(args):
     if args.cancel:
         with reminders() as data:
@@ -9808,6 +9863,18 @@ def cmd_remind(args):
             r.update(status="cancelled", done_at=now())
             data["outbox"] = [x for x in data.get("outbox", []) if x["id"] != args.cancel]
         print(f"cancelled {r['id']}: {r['text']}")
+        return
+    if getattr(args, "move", None):
+        rid = args.move[0]
+        when = " ".join([args.move[1], *(args.words or [])]).strip()
+        try:
+            old_due, updated = move_reminder(rid, when)
+        except (LookupError, ValueError) as e:
+            sys.exit(str(e))
+        print(tr(f"已改期 {rid}：{show_time(old_due)} → {show_time(updated['due'])}（给 {updated['target']}：{updated['text']}）",
+                 f"moved {rid}: {show_time(old_due)} -> {show_time(updated['due'])} (for {updated['target']}: {updated['text']})"))
+        for note in plugin_remind_check(updated):
+            print(note)
         return
     if args.list or not args.words:
         items = read_reminders() if args.all else [r for r in read_reminders() if r["status"] == "pending"]
@@ -9836,13 +9903,16 @@ def cmd_remind(args):
     with reminders() as data:
         rid = f"r{data['next_id']}"
         data["next_id"] += 1
-        data["items"].append({"id": rid, "due": due.isoformat(timespec="seconds"), "target": target, "text": text,
-                              "every": every, "status": "pending", "created_at": now()})
+        created = {"id": rid, "due": due.isoformat(timespec="seconds"), "target": target, "text": text,
+                   "every": every, "status": "pending", "created_at": now()}
+        data["items"].append(created)
     note = "" if target in workers or target == "secretary" else tr(f"（注意：{target} 现在不是 worker）",
                                                                      f" (note: {target} is not a worker now)")
     repeat = tr(f"起，{show_every(every)}", f" on, {show_every(every)}") if every else ""
     print(tr(f"{rid}: {show_time(due.isoformat())}{repeat} 叫醒秘书，给 {target}：{text}{note}",
              f"{rid}: {show_time(due.isoformat())}{repeat} wakes the secretary, for {target}: {text}{note}"))
+    for advice in plugin_remind_check(created):
+        print(advice)
 
 
 def deliver_reminder(r):
@@ -10093,11 +10163,14 @@ def cmd_watchdog(args):
         print(path.read_text().strip())
 
 
+PLUGIN_TICK_SECS = 60
+
+
 def check_reminders(run_pid):
     """Runs alongside the secretary, for as long as its `claudesec run` is the current one.
     The lock hands over from an older checker whose secretary is gone. Runaway spending is
     looked at here too, less often."""
-    last_runaway = last_stale = last_leftovers = 0.0
+    last_runaway = last_stale = last_leftovers = last_plugin = 0.0
     code, health = code_stamp(), WatchdogHealth()
     if run_pid is None:
         lifecycle_note("No run pid supplied; background checker was not started.")
@@ -10133,6 +10206,9 @@ def check_reminders(run_pid):
             if time.monotonic() - last_leftovers >= LEFTOVER_CHECK_SECS:
                 if health.check("leftovers", check_leftovers):
                     last_leftovers = time.monotonic()
+            if PLUGINS and time.monotonic() - last_plugin >= PLUGIN_TICK_SECS:
+                if health.check("plugins", check_plugins):
+                    last_plugin = time.monotonic()
             health.check("idle reminders", check_idle)
             health.publish(run_pid)
             time.sleep(REMINDER_CHECK_SECS)
@@ -11713,6 +11789,8 @@ def secretary_startup_briefing(watchdog_note=""):
                       for l in lines[-BRIEFING_HISTORY_LIMIT:]]
             out += ["", tr(f"历史索引最近 {len(recent)} 条（全部见 {index}）：",
                            f"The last {len(recent)} lines of the history index (all of it: {index}):"), *recent]
+    for snippet in plugin_daily_context("session_start"):
+        out += ["", snippet]
     return "\n".join(out)[:9500]
 
 
@@ -12256,6 +12334,8 @@ def first_sight_today():
         context += ("\n\n" if context else "") + "\n".join([tr("[巡检] 决策队列和待办事项里可能过期的条目，回应用户之前先清一遍：",
                                             "[sweep] Queue items and to-dos that may be out of date; clear them before "
                                             "answering the user:"), *stale_lines(found), tr(STALE_ADVICE, STALE_ADVICE_EN)])
+    for snippet in plugin_daily_context("first_sight"):
+        context += ("\n\n" if context else "") + snippet
     return context or None
 
 
@@ -13773,7 +13853,8 @@ def main():
     s = sub.add_parser("rename"); s.add_argument("old"); s.add_argument("new"); s.set_defaults(fn=cmd_rename)
     s = sub.add_parser("remind"); s.add_argument("words", nargs="*")
     s.add_argument("--list", action="store_true"); s.add_argument("--all", action="store_true")
-    s.add_argument("--cancel"); s.add_argument("--every", metavar="PERIOD"); s.set_defaults(fn=cmd_remind)
+    s.add_argument("--cancel"); s.add_argument("--move", nargs=2, metavar=("ID", "WHEN"))
+    s.add_argument("--every", metavar="PERIOD"); s.set_defaults(fn=cmd_remind)
     s = sub.add_parser("watchdog"); s.add_argument("--repair", action="store_true"); s.set_defaults(fn=cmd_watchdog)
     s = sub.add_parser(
         "watch",

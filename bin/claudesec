@@ -11725,8 +11725,8 @@ def _secretary_notes_summary(path, max_chars=BRIEFING_NOTES_MAX):
 
 
 def secretary_startup_briefing(watchdog_note=""):
-    out = [tr(f"[claudesec] 状态目录 {HOME}；你的宪法文件 {PROMPTS / 'secretary.md'}",
-              f"[claudesec] State directory {HOME}; your constitution {PROMPTS / 'secretary.md'}")]
+    out = [tr(f"[claudesec] 状态目录 {HOME}；你的工作手册文件 {PROMPTS / 'secretary.md'}",
+              f"[claudesec] State directory {HOME}; your work manual {PROMPTS / 'secretary.md'}")]
     if watchdog_note:
         out.append(watchdog_note)
     import io

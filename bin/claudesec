@@ -2061,7 +2061,7 @@ def status_blocks(cols, now=None, *, spend_cache=None):
     counts = [sum(1 for r in rows if r[0] == g) for g in range(4)]
     labels = tr(("等你", "出错", "在做", "做完", "搁置"), ("you", "errors", "working", "done", "shelved"))
     right = "".join(f"{label} {n}  " for label, n in zip(labels, counts) if n)
-    title = bar(tr(" 任务进展 $今天", " Workers $today"), right + f"{labels[4]} {len(shelved)} ", cols)
+    title = bar(tr(" 任务进展", " Workers"), right + f"{labels[4]} {len(shelved)} ", cols)
     blocks = []
     name_w = min(max((width(r[2]) for r in rows), default=0), 16)
     word_w = max((width(r[4]) for r in rows), default=0)

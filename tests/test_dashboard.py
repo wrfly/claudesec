@@ -368,6 +368,22 @@ class Dashboard(unittest.TestCase):
 
     # ---- the progress pane
 
+    def test_progress_title_omits_spend_marker_but_preserves_the_spend_footer(self):
+        spend = self.cs.tr("今天花费：秘书 $1.0 · 全部 $3.0", "Spent today: secretary $1.0 · total $3.0")
+        self.cs.spend_today_line = lambda: spend
+        for cols in (48, 100):
+            with self.subTest(cols=cols):
+                title, blocks, footer = self.cs.status_blocks(cols)
+                self.assertEqual(plain(title).split(), self.cs.tr(
+                    ["任务进展", "搁置", "0"], ["Workers", "shelved", "0"]))
+                self.assertNotIn("$今天", plain(title))
+                self.assertNotIn("$today", plain(title))
+                self.assertEqual(footer, [[(self.cs.DIM, spend)]])
+                body, _ = self.cs.unfold(blocks, set())
+                lines, _, rowmap = self.cs.dash_view(title, body, 8, 0, footer)
+                self.assertEqual(plain(lines[-1]), spend)
+                self.assertIsNone(rowmap[-1])
+
     def test_progress_pane_lists_what_needs_the_user_first(self):
         now = dt.datetime.now().astimezone()
         at = lambda mins: (now - dt.timedelta(minutes=mins)).isoformat()
@@ -636,7 +652,7 @@ class English(Dashboard):
             "asks": {"status": "NEED_DECISION", "task": "t", "pending_ask": "A or B?", "window": "@1"},
             "zz": {"status": "SHELVED", "task": "t"}}}))
         title, blocks, _ = self.cs.status_blocks(48)
-        self.assertEqual(plain(title).split(), ["Workers", "$today", "you", "1", "shelved", "1"])  # $ is today's
+        self.assertEqual(plain(title).split(), ["Workers", "you", "1", "shelved", "1"])
         body = [plain(l) for l in self.cs.unfold(blocks, set())[0]]
         self.assertIn("needs your call", body[0])
         self.assertTrue(body[-1].startswith("▸ Shelved (1)"))

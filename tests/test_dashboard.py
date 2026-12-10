@@ -312,22 +312,23 @@ class Dashboard(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.queue("move", "9", to="todo")
 
-    def test_the_pane_keeps_the_backlog_to_one_line(self):
+    def test_the_pane_gives_each_backlog_item_its_own_line(self):
         self.queue("add", "[a] 现在问")
         for i in range(3):
             self.queue("add", f"[t] 以后再说 {i}", later=True)
         title, blocks = self.cs.queue_blocks(40)
-        self.assertIn("待问 1  待答 0", plain(title))
+        self.assertIn(self.cs.tr("待问 1  待答 0", "To ask 1  Waiting 0"), plain(title))
         text = [plain(l) for l in self.cs.unfold(blocks, set())[0]]
-        self.assertEqual(text[-1][:4], "搁置 3")
-        self.assertEqual(len([l for l in text if "以后再说" in l]), 1)
-        self.assertFalse([l for l in text if l.startswith("待答") or "（无）" in l], text)  # an empty group isn't shown
+        self.assertTrue(text[-4].startswith(self.cs.tr("搁置 3", "Backlog 3")))
+        self.assertEqual(text[-3:], [f"#{i + 2} [t] 以后再说 {i}" for i in range(3)])
+        self.assertFalse([l for l in text if l.startswith(self.cs.section_name("doing"))], text)
 
     def test_only_the_backlog_left(self):
         self.queue("add", "[t] 以后再说", later=True)
         body = [plain(l) for l in self.cs.unfold(self.cs.queue_blocks(40)[1], set())[0]]
-        self.assertEqual(body[0], "没有要你定的事。")
-        self.assertTrue(body[-1].startswith("搁置 1"))
+        self.assertEqual(body[0], self.cs.tr("没有要你定的事。", "Nothing for you to decide."))
+        self.assertTrue(body[-2].startswith(self.cs.section_name("backlog") + " 1"))
+        self.assertEqual(body[-1], "#1 [t] 以后再说")
 
     def test_add_asked_dates_it_once(self):
         today = dt.date.today().isoformat()
@@ -612,7 +613,8 @@ class English(Dashboard):
         self.assertTrue(moved[1].startswith("Ask the user next: #1 [a] first"), moved)  # what is next
         title, blocks = self.cs.queue_blocks(40)
         body = [plain(l) for l in self.cs.unfold(blocks, set())[0]]
-        self.assertEqual(body[-1][:9], "Backlog 1")
+        self.assertTrue(body[-2].startswith("Backlog 1"))
+        self.assertEqual(body[-1], "#3 [c] some day")
         self.assertEqual(blocks[1][1][0][0][0], f"{self.cs.BOLD};{self.cs.RED}")  # (high) is red
 
     def test_a_chinese_file_gets_chinese_headings(self):
@@ -639,7 +641,6 @@ class English(Dashboard):
     # Chinese text throughout; covered by the base class
     test_queue_items_with_any_numbering = test_add_never_hands_out_a_number_twice = None
     test_an_old_file_gets_the_new_sections_and_keeps_every_item = test_move_through_the_flow = None
-    test_the_pane_keeps_the_backlog_to_one_line = test_only_the_backlog_left = None
     test_empty_queue = test_add_asked_dates_it_once = test_an_asked_item_without_a_date_doesnt_break_the_pane = None
 
 

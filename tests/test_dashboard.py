@@ -397,7 +397,7 @@ class Dashboard(unittest.TestCase):
         self.assertIn("(A or B?)", heads[0])  # the question, in brackets after the name
         self.assertIn("窗口关了", heads[4])
         self.assertIn("讨论中", heads[5])
-        self.assertTrue(heads[9].startswith("搁置 1"))
+        self.assertTrue(heads[9].startswith("▸ 搁置 (1)"))
         body, _ = self.cs.unfold(blocks, {("s", "asks")})
         self.assertEqual(plain(body[1]).strip(), "A or B?")
         self.assertTrue(all(self.cs.width(plain(l)) <= 48 for l in body))
@@ -639,7 +639,7 @@ class English(Dashboard):
         self.assertEqual(plain(title).split(), ["Workers", "$today", "you", "1", "shelved", "1"])  # $ is today's
         body = [plain(l) for l in self.cs.unfold(blocks, set())[0]]
         self.assertIn("needs your call", body[0])
-        self.assertTrue(body[-1].startswith("shelved 1"))
+        self.assertTrue(body[-1].startswith("▸ Shelved (1)"))
 
     def test_view_fits_and_scrolls(self):
         body = [[("", str(i))] for i in range(30)]

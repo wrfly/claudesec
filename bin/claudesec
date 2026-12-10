@@ -1805,8 +1805,8 @@ def item_age(num, section, note, meta=None):
 
 
 # A pane's body is a list of blocks (key, folded, unfolded): the lines of one item folded to one
-# line, and all of them. A qgroup's full value contains nested blocks, starting with its open
-# heading. Headings and spacing have key None and don't fold. Everything starts folded;
+# line, and all of them. A qgroup/sgroup's full value contains nested blocks, starting with its
+# open heading. Headings and spacing have key None and don't fold. Everything starts folded;
 # a click on an item or group unfolds it, Tab does all of them, and a click on the title bar
 # maximizes that pane (collapsing the others to 1 row) or restores equal heights.
 
@@ -2085,10 +2085,19 @@ def status_blocks(cols, now=None, *, spend_cache=None):
     if not rows:
         blocks.append(fixed([(DIM, tr("没有在跑的 worker。", "No workers running."))]))
     if shelved:
-        segs = [(BOLD, f"{labels[4]} {len(shelved)}"), ("", "  "), (DIM, tr("、", ", ").join(shelved))]
-        lines = wrap(segs, cols, cols - 2)
-        blocks += [fixed([]), foldable(("shelved",), [lines[0]] + [[("", "  ")] + l for l in lines[1:]],
-                                       fit(segs, cols))]
+        label = tr(f"搁置 ({len(shelved)})", f"Shelved ({len(shelved)})")
+        children = [fixed(fit(heading(f"▾ {label}", cols), cols))]
+        for name in shelved:
+            w = workers[name]
+            stamp = (w.get("shelved_at") or "")[:16].replace("T", " ")
+            summary = w.get("note") or w.get("shelf_summary") or w.get("last_summary") or w.get("task") or ""
+            detail = "  ".join(part for part in (w.get("dir"), stamp, " ".join(summary.split())) if part)
+            segs = [(BOLD, name), (DIM, "  " + detail)] if detail else [(BOLD, name)]
+            lines = wrap(segs, cols, max(1, cols - 2))
+            full = [lines[0]] + [[("", "  ")] + line for line in lines[1:]]
+            children.append(foldable(("shelved", name), full, fit(segs, cols)))
+        short = [(BOLD, f"▸ {label}"), ("", "  "), (DIM, tr("、", ", ").join(shelved))]
+        blocks += [fixed([]), (("sgroup", "shelved"), [fit(short, cols)], children)]
     spend = _cached_spend_today_line(spend_cache) if spend_cache is not None else spend_today_line()
     return title, blocks, [[(DIM, cut(spend, cols))]] if spend else []
 
@@ -2115,7 +2124,7 @@ def visible_blocks(blocks, opened):
     """Yield (key, lines) in screen order. None opens all groups, including hidden children."""
     for key, folded, full in blocks:
         is_open = opened is None or key in opened
-        if key and key[0] == "qgroup" and is_open:
+        if key and key[0] in ("qgroup", "sgroup") and is_open:
             yield key, full[0][1]  # the open heading belongs to the group, not its first item
             yield from visible_blocks(full[1:], opened)
         else:

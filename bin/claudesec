@@ -5048,8 +5048,9 @@ def run_agy_secretary(args, cfg):
             (HOME / "secretary.session").unlink(missing_ok=True)
         if sid:
             record_secretary_session(sid)
-    auto_watch = bool(getattr(args, "auto_watch", False) and getattr(args, "new", False) and not sid)
-    initial_prompt = tr(AGY_NEW_WATCH_BOOT, AGY_NEW_WATCH_BOOT_EN) if auto_watch else None
+    # Every launch needs a turn, including resume/restart and automatic recovery with no events.
+    # --auto-watch remains accepted for older launch commands, but no longer gates initialization.
+    initial_prompt = tr(AGY_NEW_WATCH_BOOT, AGY_NEW_WATCH_BOOT_EN)
     exe, argv = agy_secretary_argv(cfg, sid=sid, extra_args=getattr(args, "claude_extra", None) or (),
                                    initial_prompt=initial_prompt)
     os.chdir(HOME)
@@ -11778,7 +11779,8 @@ def _briefing_queue_lines(items, max_chars=600):
 
 def secretary_startup_briefing(watchdog_note=""):
     out = [tr(f"[claudesec] 状态目录 {HOME}；你的工作手册文件 {PROMPTS / 'secretary.md'}",
-              f"[claudesec] State directory {HOME}; your work manual {PROMPTS / 'secretary.md'}")]
+              f"[claudesec] State directory {HOME}; your work manual {PROMPTS / 'secretary.md'}"),
+           tr(SECRETARY_STARTUP_REPORT, SECRETARY_STARTUP_REPORT_EN)]
     if watchdog_note:
         out.append(watchdog_note)
     import io
@@ -11851,6 +11853,13 @@ def hook_secretary_session_start():
         except OSError as e:
             watchdog_note = (watchdog_note or "") + f"\n[claudesec watchdog] Could not record secretary session: {e}"
     print(secretary_startup_briefing(watchdog_note))
+    # SessionStart context alone does not open a model turn. Use the existing asyncRewake
+    # watcher so a fresh/resumed Claude Code (including ttadk) reports without user input.
+    # Compact/clear also run SessionStart: deduplicate by wrapper process identity, not session id.
+    run_pid = current_run() or os.getppid()
+    stat = process_stat(run_pid)
+    key = f"secretary-startup-{run_pid}-{stat[1] if stat else data.get('session_id', '')}"
+    raise_alert_file(tr(SECRETARY_STARTUP_REPORT, SECRETARY_STARTUP_REPORT_EN), key=key)
 
 
 def agy_secretary_guard():
@@ -13095,15 +13104,28 @@ WATCH_LOST = ("[claudesec] 告警监听断了（上一轮没有正常结束）�
               "什么都不用做、不用回复，直接结束这一轮；积压的告警随后就到。")
 WATCH_LOST_EN = ("[claudesec] The alert watcher was lost (the last turn didn't end normally); claudesec typed this to "
                  "re-arm it, the user didn't: do nothing and don't reply, just end this turn; the waiting alerts follow.")
+SECRETARY_STARTUP_REPORT = (
+    "[claudesec] 秘书启动 / 重启 / 恢复后的状态汇报要求（不是用户说的话）："
+    "监听挂好后，无论有无待处理事件，都要主动用极简几行向用户报告当前状态："
+    "在跑 worker 的进展、待问 / 待答队列、待办事项、最近节点；没有的写无。"
+    "以本轮状态简报及 registry、queue、notices、secretary-notes.md、最近历史为准；"
+    "不要只说已启动或静默待命。若有待处理事件，一并照常处理。"
+)
+SECRETARY_STARTUP_REPORT_EN = (
+    "[claudesec] Status report after secretary startup / restart / recovery (not from the user): "
+    "once the watcher is armed, proactively report the current status to the user in just a few short lines, "
+    "whether or not there are pending events: running workers' progress, To ask / Waiting decision queues, "
+    "to-dos, and recent milestones; say none for empty sections. "
+    "Use this turn's briefing and registry, queue, notices, secretary-notes.md, and recent history as the source of truth. "
+    "Do not merely announce startup or remain silently on standby. Handle any pending events as usual too."
+)
 AGY_NEW_WATCH_BOOT = (
-    "[claudesec] 这是 `claudesec start --new -d` 拉起的新秘书会话初始化（不是用户说的话）："
-    "立刻用后台命令挂上 `claudesec watch`（不要等它）。"
-    "若本轮注入了待处理事件则照常处理；若无待处理事件，不要汇报或寒暄，直接静默结束本轮待命。"
+    "[claudesec] 秘书会话启动 / 重启 / 恢复初始化（不是用户说的话）："
+    "立刻用后台命令挂上 `claudesec watch`（不要等它）。" + SECRETARY_STARTUP_REPORT
 )
 AGY_NEW_WATCH_BOOT_EN = (
-    "[claudesec] Fresh secretary session started by `claudesec start --new -d` (not from the user): "
-    "arm `claudesec watch` in the background immediately (do not wait on it). "
-    "Handle any events injected into this turn; if there are none, say nothing extra and end this turn quietly on standby."
+    "[claudesec] Secretary session startup / restart / recovery initialization (not from the user): "
+    "arm `claudesec watch` in the background immediately (do not wait on it). " + SECRETARY_STARTUP_REPORT_EN
 )
 AGY_WATCH_LOST = ("[claudesec] 你有未读事件但没有 `claudesec watch` 在等，这一条是 claudesec 打进来起一轮的，"
                   "不是用户说的话：按本轮注入的事件处理，处理完结束前记得用后台命令挂上 `claudesec watch`。")

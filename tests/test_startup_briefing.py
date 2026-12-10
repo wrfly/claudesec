@@ -11,6 +11,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_external_sessions import load
 
@@ -118,6 +119,86 @@ class StartupBriefing(unittest.TestCase):
         self.assertIn("truncated", brief)
         bad = [c for c in brief if "\u4e00" <= c <= "\u9fff"]
         self.assertEqual(bad, [], f"unexpected Chinese in English briefing: {brief}")
+
+    def test_startup_instructions_require_a_report_even_without_events_in_both_languages(self):
+        for language, report, boot, required in (
+            ("zh", self.cs.SECRETARY_STARTUP_REPORT, self.cs.AGY_NEW_WATCH_BOOT,
+             ("无论有无待处理事件", "主动", "极简几行", "worker", "待问 / 待答", "待办事项", "最近节点")),
+            ("en", self.cs.SECRETARY_STARTUP_REPORT_EN, self.cs.AGY_NEW_WATCH_BOOT_EN,
+             ("whether or not there are pending events", "proactively", "few short lines",
+              "workers", "To ask / Waiting", "to-dos", "recent milestones")),
+        ):
+            with self.subTest(language=language):
+                (self.home / "config.json").write_text(json.dumps({"language": language}))
+                self.cs.lang.cache_clear()
+                brief = self.cs.secretary_startup_briefing()
+                self.assertIn(report, brief)
+                self.assertTrue(report.startswith(self.cs.NOT_USER))
+                for phrase in required:
+                    self.assertIn(phrase, report)
+                self.assertLess(boot.index("claudesec watch"), boot.index(report))
+                self.assertNotIn("不要汇报或寒暄", boot)
+                self.assertNotIn("say nothing extra", boot)
+
+    def test_claude_startup_report_wakes_an_idle_session_once_per_run(self):
+        cs = self.cs
+        data = {"hook_event_name": "SessionStart", "session_id": "sec-start", "source": "startup"}
+        with mock.patch.object(cs, "in_secretary_pane", return_value=True), \
+                mock.patch.object(cs, "hook_input", side_effect=lambda: dict(data)), \
+                mock.patch.object(cs, "ensure_reminder_checker", return_value=""), \
+                mock.patch.object(cs, "record_secretary_session"), \
+                mock.patch.object(cs, "claude_sessions", return_value=[]), \
+                mock.patch.object(cs, "current_run", return_value=123) as run, \
+                mock.patch.object(cs, "process_stat", return_value=("S", "456")) as stat:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cs.hook_secretary_session_start()
+            alerts = self.home / "alerts"
+            files = list(alerts.glob("*.txt"))
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].read_text().strip(), cs.SECRETARY_STARTUP_REPORT)
+            # SessionStart's existing asyncRewake watcher must actually deliver this notice,
+            # including on startup with no user input, worker events, or queue items.
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+                cs.hook_secretary_watch()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn(cs.SECRETARY_STARTUP_REPORT, err.getvalue())
+            self.assertEqual(list(alerts.glob("*.txt")), [])
+            # /compact and /clear can run SessionStart again (with a different conversation).
+            data.update(source="compact", session_id="sec-cleared")
+            with contextlib.redirect_stdout(io.StringIO()):
+                cs.hook_secretary_session_start()
+            self.assertEqual(list(alerts.glob("*.txt")), [])
+            # --restart / recovery may resume the same conversation but launch a new process.
+            data.update(source="resume")
+            run.return_value = 789
+            with contextlib.redirect_stdout(io.StringIO()):
+                cs.hook_secretary_session_start()
+            self.assertEqual(len(list(alerts.glob("*.txt"))), 1)
+            # PID reuse must not suppress a later startup report.
+            stat.return_value = ("S", "999")
+            with contextlib.redirect_stdout(io.StringIO()):
+                cs.hook_secretary_session_start()
+            self.assertEqual(len(list(alerts.glob("*.txt"))), 2)
+
+    def test_claude_startup_report_in_english_also_applies_to_ttadk(self):
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "secretary_agent": "ttadk"}))
+        with mock.patch.object(self.cs, "in_secretary_pane", return_value=True), \
+                mock.patch.object(self.cs, "hook_input", return_value={"source": "resume"}), \
+                mock.patch.object(self.cs, "ensure_reminder_checker", return_value=""), \
+                mock.patch.object(self.cs, "current_run", return_value=123), \
+                mock.patch.object(self.cs, "process_stat", return_value=("S", "456")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.cs.hook_secretary_session_start()
+        alert, = (self.home / "alerts").glob("*.txt")
+        self.assertEqual(alert.read_text().strip(), self.cs.SECRETARY_STARTUP_REPORT_EN)
+
+    def test_work_manual_requires_startup_reports_for_both_engines(self):
+        for agent in ("claude", "ttadk", "agy"):
+            with self.subTest(agent=agent):
+                text = self.cs.secretary_prompt(agent=agent).read_text()
+                self.assertIn("每次启动、新建会话、重启或自动恢复后都主动报告当前状态", text)
+                self.assertIn("无论有无待处理事件都要报告", text)
+                self.assertNotIn("换新会话，不用告诉用户", text)
 
 
 if __name__ == "__main__":

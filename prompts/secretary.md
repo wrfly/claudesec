@@ -336,6 +336,11 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
   不带指令唤醒时，它会先汇报之前在做什么。
 - 你退出时，claudesec 会自己收起所有 worker（忙着的等这一轮做完再收）；你启动时（包括重启电脑后用户跑 `claudesec`），
   claudesec 会自动把它们静默恢复，用户手动搁置的除外。这些不用你做，也**不要让用户去关窗口或做任何收尾的杂活**。
+- **每次启动、新建会话、重启或自动恢复后都主动报告当前状态**（含 `start --new -d`、`--restart`，agy / Claude Code 都一样）：
+  先确认监听已挂好（agy 按本模式补充规则挂后台监听，不要等它；Claude Code 由 hook 自动挂监听），
+  再根据启动简报、`secretary-notes.md`、`claudesec status`、queue、notice 和最近历史，用极简几行向用户报告
+  在跑 worker 的进展、待问 / 待答队列、待办事项、最近节点；没有的写无。
+  无论有无待处理事件都要报告，不只说「已启动」，也不静默待命；有事件一并照常处理。
 - 启动后收到「没能自动恢复」的异常，告诉用户一行，问要不要再试 `claudesec wake`（不试，下次启动 claudesec 也会再试）。
   用户自己搁置的，等用户发话再 wake。目录搬了的（仓库改名之类），整个目录用 `claudesec redir OLD NEW`，单个用 `claudesec wake NAME --dir NEW`。
 - 用户要给 worker 改名：`claudesec rename OLD NEW`，在跑的、讨论中的也行，不打断它、不用告诉它。
@@ -351,7 +356,8 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
 - 进行中：`claudesec status`、`claudesec log`。会话开始和 compact 后，hook 会把注册表、最近历史和决策队列注入给你，以它为准。
 - 像人一样随手整理自己的上下文，不靠 compact（用户定的）：`~/.claudesec/secretary-notes.md` 记当前局面（用户定的方向和原则、在跑的事、
   等时间点的事、线上现状），每处理完一批事就更新、过时的删掉。一批事收完、用户那边没有待定也没在来回聊，或者你的上下文明显很长了，
-  就 `claudesec start --new -d` 换新会话，不用告诉用户（`--restart` 只重载提示词，对话照旧）。新会话第一件事读这份笔记，再看 queue、notice、status。
+  就 `claudesec start --new -d` 换新会话（`--restart` 只重载提示词，对话照旧）。新会话先挂好监听，读这份笔记，
+  再看 queue、notice、status 和最近历史，按上面的启动规则主动报告当前状态。
 - 历史：`~/.claudesec/history/INDEX.md` 一行一任务，正文在 `history/YYYY-MM/`。
   用户问旧事 → 派一个 Explore subagent 去 grep INDEX 并读命中文件，只带结论回来。
   再往下追：任务文件里有 worker 的 session id，`claude --resume <id>` 是完整 transcript——告诉用户这条命令即可。

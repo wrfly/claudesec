@@ -386,6 +386,7 @@ class DualModeSecretary(AgyBase):
             "/usr/bin/agy", "--mode", "auto",
             "--settings", str(self.home / "agy-secretary-settings.json"),
             "--model", "gemini-4-hydrogen-high",
+            "-i", self.cs.AGY_NEW_WATCH_BOOT_EN,
         ])
         self.assertEqual(spawned["env"]["CLAUDESEC_SECRETARY"], "1")
         self.assertEqual(spawned["env"]["CLAUDESEC_SECRETARY_AGENT"], "agy")
@@ -425,8 +426,8 @@ class DualModeSecretary(AgyBase):
         self.assertIn(" run --new --replace --auto-watch", respawn[-1])
         self.assertEqual(len(stopped), 1)
 
-        # Foreground start --new (detach=False) must NOT auto-watch (don't disturb interactive start),
-        # but still cleans stale watches before starting the fresh session.
+        # Legacy --auto-watch is only passed for detached new starts, but all launches now
+        # initialize/report inside run_agy_secretary, independently of this flag.
         tmux_calls.clear()
         stopped.clear()
         with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1/default,1,0"}):
@@ -436,7 +437,7 @@ class DualModeSecretary(AgyBase):
         self.assertNotIn("--auto-watch", respawn_fg[-1])
         self.assertEqual(len(stopped), 1)
 
-        # --restart -d must NOT auto-watch and must NOT trigger cmd_start's --new cleanup
+        # --restart -d does not need the legacy flag or cmd_start's --new cleanup.
         tmux_calls.clear()
         stopped.clear()
         with contextlib.redirect_stdout(io.StringIO()):
@@ -453,7 +454,7 @@ class DualModeSecretary(AgyBase):
         new_sess = next(c for c in tmux_calls if c[0] == "new-session")
         self.assertIn(" run --new --auto-watch", new_sess[-1])
 
-    def test_run_agy_secretary_auto_watch_prompt_not_user_and_exit_cleanup(self):
+    def test_every_agy_launch_reports_without_user_input_and_cleans_up(self):
         # Bootstrap prompt starts with NOT_USER in both languages so PreInvocation never mistakes it for user input
         for text in (self.cs.AGY_NEW_WATCH_BOOT, self.cs.AGY_NEW_WATCH_BOOT_EN):
             self.assertTrue(text.startswith(self.cs.NOT_USER), text)
@@ -461,7 +462,7 @@ class DualModeSecretary(AgyBase):
             self.assertFalse(by_user)
             self.assertEqual(updates, {})
 
-        # run_agy_secretary with new=True, auto_watch=True injects -i bootstrap prompt and cleans stale watches on exit
+        # Bootstrap applies to new, foreground, resumed, and recovered sessions, not only --new -d.
         spawned = []
         stop_calls = []
         fake_pid = os.getpid() + 777111
@@ -497,8 +498,15 @@ class DualModeSecretary(AgyBase):
             cs.run_agy_secretary(SimpleNamespace(new=True, auto_watch=True, claude_extra=[]), cs.config())
             # Explicit -i in claude_extra is preserved without adding a duplicate -i
             cs.run_agy_secretary(SimpleNamespace(new=True, auto_watch=True, claude_extra=["-i", "custom"]), cs.config())
-            # auto_watch=False does NOT add -i
+            # Foreground new starts initialize too, without the legacy flag.
             cs.run_agy_secretary(SimpleNamespace(new=True, auto_watch=False, claude_extra=[]), cs.config())
+            # --restart and automatic recovery use a resumed conversation.
+            with mock.patch.object(cs, "secretary_resume_id", return_value=("resumed-secretary", None)):
+                cs.run_agy_secretary(SimpleNamespace(new=False, replace=True, claude_extra=[]), cs.config())
+                cs.run_agy_secretary(SimpleNamespace(new=False, claude_extra=[]), cs.config())
+            # An empty stale conversation falls back to fresh startup, still without user input.
+            with mock.patch.object(cs, "secretary_resume_id", return_value=(None, "stale-secretary")):
+                cs.run_agy_secretary(SimpleNamespace(new=False, claude_extra=[]), cs.config())
         finally:
             os.chdir(orig_cwd)
             cs.shutil.which = orig_which
@@ -514,9 +522,13 @@ class DualModeSecretary(AgyBase):
         self.assertEqual(spawned[0][spawned[0].index("-i") + 1], cs.AGY_NEW_WATCH_BOOT_EN)
         self.assertEqual(spawned[1].count("-i"), 1)
         self.assertEqual(spawned[1][spawned[1].index("-i") + 1], "custom")
-        self.assertNotIn("-i", spawned[2])
-        # Each run called stop_stale_event_watches on startup AND on clean exit (3 runs * 2 = 6)
-        self.assertEqual(len(stop_calls), 6)
+        for i in (0, 2, 3, 4, 5):
+            with self.subTest(launch=i):
+                self.assertEqual(spawned[i][spawned[i].index("-i") + 1], cs.AGY_NEW_WATCH_BOOT_EN)
+        for i in (3, 4):
+            self.assertEqual(spawned[i][spawned[i].index("--resume") + 1], "resumed-secretary")
+        # Each run cleans stale watches on startup AND on clean exit (6 runs * 2).
+        self.assertEqual(len(stop_calls), 12)
 
     def test_no_undefined_global_names_in_claudesec_and_agents(self):
         repo = Path(__file__).resolve().parent.parent

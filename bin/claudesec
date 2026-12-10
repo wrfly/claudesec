@@ -1870,15 +1870,17 @@ def queue_blocks(cols):
                 short += [("", " " * (cols - sum(width(t) for _, t in short) - len(age))), (age_color, age)]
             # with an age the folded line differs from the full one even when the item fits on one
             blocks.append((("q", num, tag, text), [short], full) if age else foldable(("q", num, tag, text), full, short))
-    for key, group in (("backlog", later), ("ideas", ideas)):  # not questions: one line each until opened
+    # Keep questions first; passive sections use the remaining scrollable space, one row per item.
+    for key, group in (("backlog", later), ("ideas", ideas)):
         if not group:
             continue
-        names = tr("；", "; ").join(f"{f'#{n} ' if n else ''}{f'[{tag}] ' if tag else ''}{text}"
-                                   for _, n, tag, text, _ in group)
-        segs = [(BOLD, f"{section_name(key)} {len(group)}"), ("", "  "), (DIM, names)]
-        lines = wrap(segs, cols, cols - 2)
-        blocks += [fixed([]), foldable((key,), [lines[0]] + [[("", "  ")] + l for l in lines[1:]],
-                                       fit(segs, cols))]
+        blocks += [fixed([]), fixed(fit(heading(f"{section_name(key)} {len(group)}", cols), cols))]
+        for _, num, tag, text, note in group:
+            prefix = (f"#{num} " if num else "· ") + (f"[{tag}] " if tag else "")
+            segs = [(DIM, prefix + text + (paren(note) if note else ""))]
+            lines = wrap(segs, cols, max(1, cols - 2))
+            full = [lines[0]] + [[("", "  ")] + line for line in lines[1:]]
+            blocks.append(foldable(("q", num, tag, text), full, fit(segs, cols)))
     return title, blocks
 
 
@@ -11724,6 +11726,24 @@ def _secretary_notes_summary(path, max_chars=BRIEFING_NOTES_MAX):
     )
 
 
+def _briefing_queue_lines(items, max_chars=600):
+    """Keep passive queue items on separate lines within the section's startup budget."""
+    out, used = [], 0
+    for line in items:
+        line = line.strip()
+        if used + len(line) > max_chars:
+            if not out:
+                out.append(line[:max_chars - 1].rstrip() + "…")
+            break
+        out.append(line)
+        used += len(line) + 1
+    more = len(items) - len(out)
+    if more:
+        out.append(tr(f"…（另有 {more} 条，用 `claudesec queue list` 查看）",
+                      f"… ({more} more; see `claudesec queue list` for the full list)"))
+    return out
+
+
 def secretary_startup_briefing(watchdog_note=""):
     out = [tr(f"[claudesec] 状态目录 {HOME}；你的工作手册文件 {PROMPTS / 'secretary.md'}",
               f"[claudesec] State directory {HOME}; your work manual {PROMPTS / 'secretary.md'}")]
@@ -11757,19 +11777,13 @@ def secretary_startup_briefing(watchdog_note=""):
                            f"The decision queue {queue} has {len(todo)} undecided (To ask, Waiting; ask the user one "
                            "at a time):"), *todo]
         if open_items.get("backlog"):
-            joined = tr("；", "; ").join(l.strip()[2:] for l in open_items["backlog"])
-            if len(joined) > 600:
-                joined = joined[:600].rstrip() + "…"
-            out += [tr(f"另有 {len(open_items['backlog'])} 件在「搁置」，用户提起前不问：",
-                       f"And {len(open_items['backlog'])} in Backlog, not to be asked about until the user brings them up: ")
-                    + joined]
+            out += ["", tr(f"另有 {len(open_items['backlog'])} 件在「搁置」，用户提起前不问：",
+                           f"And {len(open_items['backlog'])} in Backlog, not to be asked about until the user brings them up:"),
+                    *_briefing_queue_lines(open_items["backlog"])]
         if open_items.get("ideas"):
-            joined = tr("；", "; ").join(l.strip()[2:] for l in open_items["ideas"])
-            if len(joined) > 600:
-                joined = joined[:600].rstrip() + "…"
-            out += [tr(f"「记录」里 {len(open_items['ideas'])} 条是用户让记下的想法，不是要问的问题：",
-                       f"Ideas holds {len(open_items['ideas'])} notes the user asked to keep, not questions: ")
-                    + joined]
+            out += ["", tr(f"「记录」里 {len(open_items['ideas'])} 条是用户让记下的想法，不是要问的问题：",
+                           f"Ideas holds {len(open_items['ideas'])} notes the user asked to keep, not questions:"),
+                    *_briefing_queue_lines(open_items["ideas"])]
     notices = open_notices()
     if notices:
         out += ["", tr(f"待办事项 {HOME / 'notices.md'} 里有 {len(notices)} 件要用户去做的事（不是决策；用户做完 `claudesec notice done 编号`）：",

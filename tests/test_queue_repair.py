@@ -144,7 +144,8 @@ class QueueRepair(unittest.TestCase):
         title, blocks = self.cs.queue_blocks(40)
         self.assertIn("待问 2  待答 1", "".join(t for _, t in title))
         body = ["".join(t for _, t in l) for l in self.cs.unfold(blocks, set())[0]]
-        self.assertTrue(body[-1].startswith("记录 1"), body)
+        self.assertTrue(body[-2].startswith("记录 1"), body)
+        self.assertEqual(body[-1], "#84 [feature] 只记一下：隐私对话模式")
         self.queue("move", "84", to="todo")
         self.assertIn(("todo", 84), self.numbers())
 

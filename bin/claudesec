@@ -1805,8 +1805,9 @@ def item_age(num, section, note, meta=None):
 
 
 # A pane's body is a list of blocks (key, folded, unfolded): the lines of one item folded to one
-# line, and all of them. Headings and spacing have key None and don't fold. Everything starts
-# folded; a click on an item unfolds it, Tab does all of them, and a click on the title bar
+# line, and all of them. A qgroup's full value contains nested blocks, starting with its open
+# heading. Headings and spacing have key None and don't fold. Everything starts folded;
+# a click on an item or group unfolds it, Tab does all of them, and a click on the title bar
 # maximizes that pane (collapsing the others to 1 row) or restores equal heights.
 
 def fixed(*lines):
@@ -1870,17 +1871,22 @@ def queue_blocks(cols):
                 short += [("", " " * (cols - sum(width(t) for _, t in short) - len(age))), (age_color, age)]
             # with an age the folded line differs from the full one even when the item fits on one
             blocks.append((("q", num, tag, text), [short], full) if age else foldable(("q", num, tag, text), full, short))
-    # Keep questions first; passive sections use the remaining scrollable space, one row per item.
+    # Keep questions first. Passive groups each take one row until opened; their items then
+    # have separate rows and can still be unfolded individually.
     for key, group in (("backlog", later), ("ideas", ideas)):
         if not group:
             continue
-        blocks += [fixed([]), fixed(fit(heading(f"{section_name(key)} {len(group)}", cols), cols))]
+        if key == "backlog" or not later:
+            blocks.append(fixed([]))
+        label = f"{section_name(key)} ({len(group)})"
+        children = [fixed(fit(heading(f"▾ {label}", cols), cols))]
         for _, num, tag, text, note in group:
             prefix = (f"#{num} " if num else "· ") + (f"[{tag}] " if tag else "")
             segs = [(DIM, prefix + text + (paren(note) if note else ""))]
             lines = wrap(segs, cols, max(1, cols - 2))
             full = [lines[0]] + [[("", "  ")] + line for line in lines[1:]]
-            blocks.append(foldable(("q", num, tag, text), full, fit(segs, cols)))
+            children.append(foldable(("q", num, tag, text), full, fit(segs, cols)))
+        blocks.append((("qgroup", key), [fit(heading(f"▸ {label}", cols), cols)], children))
     return title, blocks
 
 
@@ -2105,11 +2111,26 @@ def reminders_blocks(cols):
     return title, blocks
 
 
+def visible_blocks(blocks, opened):
+    """Yield (key, lines) in screen order. None opens all groups, including hidden children."""
+    for key, folded, full in blocks:
+        is_open = opened is None or key in opened
+        if key and key[0] == "qgroup" and is_open:
+            yield key, full[0][1]  # the open heading belongs to the group, not its first item
+            yield from visible_blocks(full[1:], opened)
+        else:
+            yield key, full if is_open else folded
+
+
+def block_keys(blocks):
+    """All foldable keys, including items inside currently folded groups (for Tab)."""
+    return {key for key, _ in visible_blocks(blocks, None) if key}
+
+
 def unfold(blocks, opened):
     """The body lines with the blocks in opened unfolded, and each line's block key."""
     body, keys = [], []
-    for key, folded, full in blocks:
-        lines = full if key in opened else folded
+    for key, lines in visible_blocks(blocks, opened):
         body += lines
         keys += [key] * len(lines)
     return body, keys
@@ -2119,10 +2140,10 @@ def block_starts(blocks, opened):
     """The body line each block's title line is: a click there folds or unfolds the block, and a
     click below it (an unfolded one's content) goes somewhere."""
     starts, at = {}, 0
-    for key, folded, full in blocks:
+    for key, lines in visible_blocks(blocks, opened):
         if key is not None:
             starts[key] = at
-        at += len(full if key in opened else folded)
+        at += len(lines)
     return starts
 
 
@@ -2145,7 +2166,9 @@ def click_action(row, rowmap, keys, blocks, opened):
     title line, None where there is nothing to click."""
     if row == 0:
         return "focus", None
-    if row >= len(rowmap) or rowmap[row] is None:
+    if row < 0 or row >= len(rowmap) or rowmap[row] is None:
+        return None
+    if not 0 <= rowmap[row] < len(keys):
         return None
     key, at = keys[rowmap[row]], rowmap[row]
     if not key:
@@ -2306,7 +2329,7 @@ def show_dashboard(what):
             if scroll or clicks or everything:
                 dirty = True
             top += scroll
-            every = {key for key, _, _ in content[2] if key}
+            every = block_keys(content[2])
             for row in clicks:
                 action = click_action(row, rowmap, keys, content[2], opened)
                 if action is None:

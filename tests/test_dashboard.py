@@ -319,7 +319,10 @@ class Dashboard(unittest.TestCase):
         title, blocks = self.cs.queue_blocks(40)
         self.assertIn(self.cs.tr("待问 1  待答 0", "To ask 1  Waiting 0"), plain(title))
         text = [plain(l) for l in self.cs.unfold(blocks, set())[0]]
-        self.assertTrue(text[-4].startswith(self.cs.tr("搁置 3", "Backlog 3")))
+        self.assertTrue(text[-1].startswith(self.cs.tr("▸ 搁置 (3)", "▸ Backlog (3)")))
+        self.assertFalse(any(l.startswith("#") for l in text))
+        text = [plain(l) for l in self.cs.unfold(blocks, {("qgroup", "backlog")})[0]]
+        self.assertTrue(text[-4].startswith(self.cs.tr("▾ 搁置 (3)", "▾ Backlog (3)")))
         self.assertEqual(text[-3:], [f"#{i + 2} [t] 以后再说 {i}" for i in range(3)])
         self.assertFalse([l for l in text if l.startswith(self.cs.section_name("doing"))], text)
 
@@ -327,7 +330,10 @@ class Dashboard(unittest.TestCase):
         self.queue("add", "[t] 以后再说", later=True)
         body = [plain(l) for l in self.cs.unfold(self.cs.queue_blocks(40)[1], set())[0]]
         self.assertEqual(body[0], self.cs.tr("没有要你定的事。", "Nothing for you to decide."))
-        self.assertTrue(body[-2].startswith(self.cs.section_name("backlog") + " 1"))
+        self.assertTrue(body[-1].startswith("▸ " + self.cs.section_name("backlog") + " (1)"))
+        self.assertNotIn("#1 [t] 以后再说", body)
+        body = [plain(l) for l in self.cs.unfold(
+            self.cs.queue_blocks(40)[1], {("qgroup", "backlog")})[0]]
         self.assertEqual(body[-1], "#1 [t] 以后再说")
 
     def test_add_asked_dates_it_once(self):
@@ -613,7 +619,9 @@ class English(Dashboard):
         self.assertTrue(moved[1].startswith("Ask the user next: #1 [a] first"), moved)  # what is next
         title, blocks = self.cs.queue_blocks(40)
         body = [plain(l) for l in self.cs.unfold(blocks, set())[0]]
-        self.assertTrue(body[-2].startswith("Backlog 1"))
+        self.assertTrue(body[-1].startswith("▸ Backlog (1)"))
+        self.assertNotIn("#3 [c] some day", body)
+        body = [plain(l) for l in self.cs.unfold(blocks, {("qgroup", "backlog")})[0]]
         self.assertEqual(body[-1], "#3 [c] some day")
         self.assertEqual(blocks[1][1][0][0][0], f"{self.cs.BOLD};{self.cs.RED}")  # (high) is red
 
